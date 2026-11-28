@@ -1,5 +1,10 @@
 ﻿# Tiến độ triển khai VIDENTRA
 
+## 28/11/2026 — Ưu tiên thử nghiệm Full-chain sau Grounder v3
+
+- Trong 200 truy vấn ActivityNet Tune của Rules, có 160 ca đúng video top 1, trong đó 39 chuỗi đạt và 121 chuỗi trượt. Chuỗi 3 sự kiện đạt 32/86, chuỗi từ 4 sự kiện đạt 6/113. Given-Video đạt 47/200.
+- Cần kiểm tra độ phủ tra cứu clause của nhánh ba backbone và việc CrossEventSpanNet nén đầu vào về base_m rồi nội suy score map khi đổi lưới. Đề xuất giữ cố định candidate pool, đếm lỗi theo clause, sau đó thử tinh chỉnh biên theo PTS hoặc loss xếp hạng chuỗi trên train_clean tùy loại lỗi. Phân tích dùng kết quả đã lưu, chưa chạy benchmark mới.
+
 ## 28/11/2026 — Kế hoạch cải thiện Full-chain Hit@1
 
 - Đã ghi [kế hoạch tại thư mục gốc](../FULL_CHAIN_HIT_AT_1_PLAN.md), gồm sửa capture của Phase C, đối chiếu đầu vào Grounder trên chuỗi dài, đo lưới 48/128, phân tích fusion và đánh giá riêng hai vai trò của Qwen. Tài liệu nêu số liệu đối chiếu, thứ tự thử nghiệm và chỉ số chọn cấu hình.
