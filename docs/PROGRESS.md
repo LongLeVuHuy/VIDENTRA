@@ -1,5 +1,9 @@
 ﻿# Tiến độ triển khai VIDENTRA
 
+## 28/11/2026 — Bàn giao kế hoạch sửa Full-chain Hit@1 cho Antigravity
+
+- [Kế hoạch triển khai](../ANTIGRAVITY_FULL_CHAIN_PLAN.md) hướng dẫn tái lập baseline 39/200, phân loại 121 ca đúng video nhưng trượt chuỗi và chọn cách sửa backbone, biên thời gian hoặc DP theo kết quả. Đã đối chiếu số liệu với benchmark JSON và kiểm tra các đường dẫn mã nguồn, test. Chưa chạy thí nghiệm mới.
+
 ## 28/11/2026 — Ưu tiên thử nghiệm Full-chain sau Grounder v3
 
 - Trong 200 truy vấn ActivityNet Tune của Rules, có 160 ca đúng video top 1, trong đó 39 chuỗi đạt và 121 chuỗi trượt. Chuỗi 3 sự kiện đạt 32/86, chuỗi từ 4 sự kiện đạt 6/113. Given-Video đạt 47/200.
