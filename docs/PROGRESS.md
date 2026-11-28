@@ -1,5 +1,11 @@
 ﻿# Tiến độ triển khai VIDENTRA
 
+## 28/11/2026 — Đối chiếu Full-Chain Hit@1 với nghiên cứu và chọn thí nghiệm sau Grounder v4
+
+- Rules + v4 trên ActivityNet Tune local đạt 44/200 chuỗi, gồm 34/86 ở K=3 và 9/113 ở K≥4. Trong 159 ca đúng video, 115 ca còn trượt chuỗi. Để đạt 50% với cùng thứ hạng video cần đạt 100/159 chuỗi đúng video (62,89%), thêm 56 ca ròng. [Benchmark local](../benchmark/local_unified_benchmark_results.md)
+- Trên ActivityNet Captions, [DMR-JRG, bảng II và mục IV-A](https://arxiv.org/html/2411.17481v1) chấm từng câu trong các video top 10/100 (14,05%/48,04% tại IoU 0,5). [DepNet, bảng 1](https://ojs.aaai.org/index.php/AAAI/article/download/16175/15982) và [HSCNet, bảng 1](https://openaccess.thecvf.com/content/CVPR2023/papers/Tan_Hierarchical_Semantic_Correspondence_Networks_for_Video_Paragraph_Grounding_CVPR_2023_paper.pdf) chấm từng sự kiện khi đã biết video (55,91% và 66,57%). Muốn có đối chứng toàn chuỗi cần chấm dự đoán trên cùng split, pool và evaluator VIDENTRA, kiểm tra nguồn dữ liệu train của checkpoint đối chứng.
+- Đề xuất tái phân loại 115 lỗi v4 trên Tune, chọn checkpoint bằng scorer phục vụ đầy đủ, rồi ablate riêng feature SigLIP2-Base-224 native và hồi quy biên theo PTS. So sánh ghép cặp theo source_group_id, ghi số chuỗi cứu/mất cho K≥4 và toàn tập. Chỉ phân tích số liệu sẵn có trong lượt này.
+
 ## 28/11/2026 — Bàn giao kế hoạch sửa Full-chain Hit@1 cho Antigravity
 
 - [Kế hoạch triển khai](../ANTIGRAVITY_FULL_CHAIN_PLAN.md) hướng dẫn tái lập baseline 39/200, phân loại 121 ca đúng video nhưng trượt chuỗi và chọn cách sửa backbone, biên thời gian hoặc DP theo kết quả. Đã đối chiếu số liệu với benchmark JSON và kiểm tra các đường dẫn mã nguồn, test. Chưa chạy thí nghiệm mới.
