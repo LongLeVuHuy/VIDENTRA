@@ -1,5 +1,9 @@
 ﻿# Tiến độ triển khai VIDENTRA
 
+## 28/11/2026 — Bàn giao kế hoạch thí nghiệm cho 115 chuỗi trượt của Grounder v4
+
+- [Kế hoạch cho Antigravity](ANTIGRAVITY_GROUNDER_V4_PLAN.md) bắt đầu từ capture v4 44/200 bằng pipeline local, phân loại 115 ca theo độ phủ lưới, tính khả thi và điểm đường. Mỗi kết quả dẫn tới một đối chứng cụ thể. Kế hoạch bổ sung negative cùng video, đặc trưng chuyển động, HSCNet và rerank top 5, kèm tiêu chí xác nhận độc lập. Lượt này viết kế hoạch trên bằng chứng đã lưu.
+
 ## 28/11/2026 — Đối chiếu Full-Chain Hit@1 với nghiên cứu và chọn thí nghiệm sau Grounder v4
 
 - Rules + v4 trên ActivityNet Tune local đạt 44/200 chuỗi, gồm 34/86 ở K=3 và 9/113 ở K≥4. Trong 159 ca đúng video, 115 ca còn trượt chuỗi. Để đạt 50% với cùng thứ hạng video cần đạt 100/159 chuỗi đúng video (62,89%), thêm 56 ca ròng. [Benchmark local](../benchmark/local_unified_benchmark_results.md)
