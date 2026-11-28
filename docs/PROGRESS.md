@@ -1,5 +1,11 @@
 ﻿# Tiến độ triển khai VIDENTRA
 
+## 28/11/2026 — Chẩn đoán Full-chain Hit@1 trên ActivityNet Tune local
+
+- Đối chiếu `benchmark/local_unified_benchmark_results.json` với evaluator. Rules + Grounder v2 đạt 37/200 chuỗi đúng ở top 1 và 50/200 khi xét đúng video. Chuỗi 3 sự kiện đạt 30/86, chuỗi từ 4 sự kiện đạt 6/113. Video Hit@1 qua visual, pre-rerank và kết quả cuối lần lượt là 79,5%, 76,0% và 75,5%.
+- Phép kiểm tra hình học trên CPU dùng đúng 200 truy vấn captions Tune đã index, PTS của KeyframeMap và duration từ Videos. Giảm mẫu bằng linspace theo chỉ số như serving, dựng biên Voronoi, đánh dấu mọi span có tIoU >= 0,5 theo từng clause tại evaluator. Chạy lại solver với emission 0 cho span đạt, -inf cho span trượt, enforce_end_order=True, max_ov_ratio=0,65 và các penalty bằng 0. Đối chiếu đường đi bằng evaluator Full-chain. Với lưới tối đa 48/128 keyframe, lần lượt 158/200 và 171/200 truy vấn có đường đi đạt; riêng K>=4 là 76/113 và 87/113. Một video dưới ngưỡng 8 keyframe được tính trượt ở cả hai lưới. Đây là giới hạn biểu diễn có dùng nhãn tại evaluator, chưa đo hiệu quả inference khi tăng frame.
+- Grounder phục vụ chỉ nhận một curve dưới khóa sig400. Feature extractor sao chép curve đó cho hai kênh PE thiếu, khác đường train dùng ba backbone. Phase C gom moments bằng dict theo video_id nên cửa sổ phụ có thể ghi đè spans và score của cửa sổ chính; tác động lên slice 30 chưa được đo. Phân tích dùng báo cáo inference hiện có và phép kiểm tra hình học Tune, không chạy benchmark Test.
+
 <a id="laptop-handoff-20261125"></a>
 
 ## 25/11/2026 (c) — Điểm dừng chuyển máy (Laptop Handoff): Grounder v2 (Đã xong code, trích xuất Modal & train; sẵn sàng chạy `tune-and-lock` → `eval-tests`)
