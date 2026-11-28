@@ -1,5 +1,9 @@
 ﻿# Tiến độ triển khai VIDENTRA
 
+## 28/11/2026 — Kế hoạch cải thiện Full-chain Hit@1
+
+- Đã ghi [kế hoạch tại thư mục gốc](../FULL_CHAIN_HIT_AT_1_PLAN.md), gồm sửa capture của Phase C, đối chiếu đầu vào Grounder trên chuỗi dài, đo lưới 48/128, phân tích fusion và đánh giá riêng hai vai trò của Qwen. Tài liệu nêu số liệu đối chiếu, thứ tự thử nghiệm và chỉ số chọn cấu hình.
+
 ## 28/11/2026 — Chẩn đoán Full-chain Hit@1 trên ActivityNet Tune local
 
 - Đối chiếu `benchmark/local_unified_benchmark_results.json` với evaluator. Rules + Grounder v2 đạt 37/200 chuỗi đúng ở top 1 và 50/200 khi xét đúng video. Chuỗi 3 sự kiện đạt 30/86, chuỗi từ 4 sự kiện đạt 6/113. Video Hit@1 qua visual, pre-rerank và kết quả cuối lần lượt là 79,5%, 76,0% và 75,5%.
