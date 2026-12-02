@@ -1,0 +1,324 @@
+{
+  "date": "2026-12-02",
+  "code_commit": "f0407a4cc782f5ff538c392b212ebbd049070c98",
+  "hardware": "NVIDIA GeForce RTX 3060 Laptop GPU (6144 MiB)",
+  "python": "3.12.10",
+  "torch": "2.14.1+cu126",
+  "manifest_sha256": "092cd3176e653652a0463116735bdc7e7be563392d4a17f8d8e601a3a4f462eb",
+  "corpus": {
+    "total_indexed_videos": 220,
+    "activitynet_queries": 200,
+    "youcook2_queries": 20,
+    "split_source": "work\\activitynet_videocomp_20261124\\splits\\tune_manifest.json"
+  },
+  "checkpoints_sha256": {
+    "work/activitynet_videocomp_20261124/vpg_sota_v3/vpg_transformer_s102.pt": "505d2193b9c4f1640e72c294aa274bf2987597c89f560a8199ff19fab174ff1a",
+    "work/activitynet_videocomp_20261124/vpg_sota_v3/vpg_transformer_s202.pt": "f15aa9d595e2da90d13cfb6619158a5dfa8a33b8ce3541b56acccecc1667f735",
+    "work/activitynet_videocomp_20261124/vpg_sota_v3/vpg_transformer_s42.pt": "5e8c74afc2b55f1495b9dbb18219d578c495ac8be8201ab3eaa38973d142ba51",
+    "work/activitynet_videocomp_20261124/vpg_sota_v4/rl/vpg_transformer_s102.pt": "5caea78fed29b5cd3a9bc2211583961f0c0b27d85df11b2d3078e7a6b4984c7e",
+    "work/activitynet_videocomp_20261124/vpg_sota_v4/rl/vpg_transformer_s202.pt": "2b075982ea174c3de98cf8ea2fa2e5bb0cd5e46802527c5c528496dfc9590fe6",
+    "work/activitynet_videocomp_20261124/vpg_sota_v4/rl/vpg_transformer_s42.pt": "753a77c09c0d77687425f328a9d1255cb3cd2710a1114f7611ef419e1d1832f3"
+  },
+  "benchmark_argv": {
+    "v3": [
+      "scripts/benchmark_local_unified.py",
+      "--skip-llm-chunking",
+      "--rules-only-eval",
+      "--grounder-dir",
+      "work\\activitynet_videocomp_20261124\\vpg_sota_v3",
+      "--multibackbone-features-dir",
+      "work\\activitynet_videocomp_20261124\\features\\tune",
+      "--multibackbone-dense128-dir",
+      "work\\activitynet_videocomp_20261124\\features\\tune_dense128",
+      "--lean-vpg-cascade",
+      "--grounder-vpg-alpha",
+      "0.25",
+      "--grounder-vpg-rerank-weight",
+      "0.35",
+      "--run-vlm-slice",
+      "200",
+      "--vlm-margin-gate",
+      "0.32",
+      "--vlm-batch-size",
+      "1",
+      "--vlm-cache-path",
+      "work/audit_vpg_6488327f59/v3_observed_cache.jsonl",
+      "--out-json",
+      "work/audit_vpg_6488327f59/v3_observed.json",
+      "--out-md",
+      "work/audit_vpg_6488327f59/v3_observed.md"
+    ],
+    "v4": [
+      "scripts/benchmark_local_unified.py",
+      "--skip-llm-chunking",
+      "--rules-only-eval",
+      "--grounder-dir",
+      "work\\activitynet_videocomp_20261124\\vpg_sota_v4\\rl",
+      "--multibackbone-features-dir",
+      "work\\activitynet_videocomp_20261124\\features\\tune",
+      "--multibackbone-dense128-dir",
+      "work\\activitynet_videocomp_20261124\\features\\tune_dense128",
+      "--lean-vpg-cascade",
+      "--grounder-vpg-alpha",
+      "0.25",
+      "--grounder-vpg-rerank-weight",
+      "0.35",
+      "--run-vlm-slice",
+      "200",
+      "--vlm-margin-gate",
+      "0.32",
+      "--vlm-batch-size",
+      "1",
+      "--vlm-cache-path",
+      "work/audit_vpg_6488327f59/v4_observed_cache.jsonl",
+      "--out-json",
+      "work/audit_vpg_6488327f59/v4_observed.json",
+      "--out-md",
+      "work/audit_vpg_6488327f59/v4_observed.md",
+      "--coarse-to-fine-top-k",
+      "5",
+      "--vlm-refine-weakest"
+    ]
+  },
+  "score_cache_at_start": "absent for each run",
+  "runs": {
+    "v4": {
+      "report_path": "work/audit_vpg_6488327f59/v4.json",
+      "report_sha256": "e7d6c00d464f24b79519acdec6240cf85c2a39d05d41d8fbf54f1883e510eddc",
+      "pre_vlm_prediction_parity": true,
+      "before_vlm": {
+        "queries": 200,
+        "video_hit_at_1": 0.885,
+        "full_chain_hits": 59,
+        "per_event": 0.552359,
+        "by_chain_length": {
+          "2": {
+            "queries": 1,
+            "full_chain_hit_at_1": 0.0,
+            "events": 2,
+            "per_event_tiou_05_rate": 0.0
+          },
+          "3": {
+            "queries": 86,
+            "full_chain_hit_at_1": 0.476744,
+            "events": 258,
+            "per_event_tiou_05_rate": 0.662791
+          },
+          ">=4": {
+            "queries": 113,
+            "full_chain_hit_at_1": 0.159292,
+            "events": 609,
+            "per_event_tiou_05_rate": 0.507389
+          }
+        }
+      },
+      "after_vlm": {
+        "queries": 200,
+        "video_hit_at_1": 0.94,
+        "full_chain_hits": 61,
+        "per_event": 0.583429,
+        "by_chain_length": {
+          "2": {
+            "queries": 1,
+            "full_chain_hit_at_1": 0.0,
+            "events": 2,
+            "per_event_tiou_05_rate": 0.0
+          },
+          "3": {
+            "queries": 86,
+            "full_chain_hit_at_1": 0.5,
+            "events": 258,
+            "per_event_tiou_05_rate": 0.70155
+          },
+          ">=4": {
+            "queries": 113,
+            "full_chain_hit_at_1": 0.159292,
+            "events": 609,
+            "per_event_tiou_05_rate": 0.535304
+          }
+        }
+      },
+      "e2e_latency": {
+        "count": 200,
+        "mean_ms": 1433.96,
+        "std_ms": 1661.64,
+        "median_ms": 363.36,
+        "iqr_ms": 2512.84,
+        "p95_ms": 3037.92,
+        "p99_ms": 4181.85
+      },
+      "phase_c_resources": {
+        "peak_ram_rss_mb": 6758.6,
+        "peak_vram_allocated_mb": 3053.7,
+        "peak_vram_reserved_mb": 4210.0
+      }
+    },
+    "v3_observed": {
+      "report_path": "work/audit_vpg_6488327f59/v3_observed.json",
+      "report_sha256": "a10a02742b226fd90298d3720f0fc169a3ad8931d9ab4c8c8d122cc7938ef2f7",
+      "pre_vlm_prediction_parity": true,
+      "before_vlm": {
+        "queries": 200,
+        "video_hit_at_1": 0.885,
+        "full_chain_hits": 57,
+        "per_event": 0.56962,
+        "by_chain_length": {
+          "2": {
+            "queries": 1,
+            "full_chain_hit_at_1": 0.0,
+            "events": 2,
+            "per_event_tiou_05_rate": 0.0
+          },
+          "3": {
+            "queries": 86,
+            "full_chain_hit_at_1": 0.465116,
+            "events": 258,
+            "per_event_tiou_05_rate": 0.678295
+          },
+          ">=4": {
+            "queries": 113,
+            "full_chain_hit_at_1": 0.150442,
+            "events": 609,
+            "per_event_tiou_05_rate": 0.525452
+          }
+        }
+      },
+      "after_vlm": {
+        "queries": 200,
+        "video_hit_at_1": 0.915,
+        "full_chain_hits": 55,
+        "per_event": 0.576525,
+        "by_chain_length": {
+          "2": {
+            "queries": 1,
+            "full_chain_hit_at_1": 0.0,
+            "events": 2,
+            "per_event_tiou_05_rate": 0.0
+          },
+          "3": {
+            "queries": 86,
+            "full_chain_hit_at_1": 0.44186,
+            "events": 258,
+            "per_event_tiou_05_rate": 0.666667
+          },
+          ">=4": {
+            "queries": 113,
+            "full_chain_hit_at_1": 0.150442,
+            "events": 609,
+            "per_event_tiou_05_rate": 0.54023
+          }
+        }
+      },
+      "e2e_latency": {
+        "count": 200,
+        "mean_ms": 1162.19,
+        "std_ms": 1326.63,
+        "median_ms": 364.57,
+        "iqr_ms": 2283.96,
+        "p95_ms": 2751.58,
+        "p99_ms": 2901.49
+      },
+      "phase_c_resources": {
+        "peak_ram_rss_mb": 6702.9,
+        "peak_vram_allocated_mb": 3053.7,
+        "peak_vram_reserved_mb": 4052.0
+      }
+    },
+    "v4_observed": {
+      "report_path": "work/audit_vpg_6488327f59/v4_observed.json",
+      "report_sha256": "6800b92187a7ec1450bdfba3e9e7716bb285e308285540e2b57adf37e2072a43",
+      "pre_vlm_prediction_parity": true,
+      "before_vlm": {
+        "queries": 200,
+        "video_hit_at_1": 0.885,
+        "full_chain_hits": 59,
+        "per_event": 0.552359,
+        "by_chain_length": {
+          "2": {
+            "queries": 1,
+            "full_chain_hit_at_1": 0.0,
+            "events": 2,
+            "per_event_tiou_05_rate": 0.0
+          },
+          "3": {
+            "queries": 86,
+            "full_chain_hit_at_1": 0.476744,
+            "events": 258,
+            "per_event_tiou_05_rate": 0.662791
+          },
+          ">=4": {
+            "queries": 113,
+            "full_chain_hit_at_1": 0.159292,
+            "events": 609,
+            "per_event_tiou_05_rate": 0.507389
+          }
+        }
+      },
+      "after_vlm": {
+        "queries": 200,
+        "video_hit_at_1": 0.94,
+        "full_chain_hits": 61,
+        "per_event": 0.583429,
+        "by_chain_length": {
+          "2": {
+            "queries": 1,
+            "full_chain_hit_at_1": 0.0,
+            "events": 2,
+            "per_event_tiou_05_rate": 0.0
+          },
+          "3": {
+            "queries": 86,
+            "full_chain_hit_at_1": 0.5,
+            "events": 258,
+            "per_event_tiou_05_rate": 0.70155
+          },
+          ">=4": {
+            "queries": 113,
+            "full_chain_hit_at_1": 0.159292,
+            "events": 609,
+            "per_event_tiou_05_rate": 0.535304
+          }
+        }
+      },
+      "e2e_latency": {
+        "count": 200,
+        "mean_ms": 1255.46,
+        "std_ms": 1268.42,
+        "median_ms": 335.39,
+        "iqr_ms": 2201.6,
+        "p95_ms": 2730.63,
+        "p99_ms": 3791.48
+      },
+      "phase_c_resources": {
+        "peak_ram_rss_mb": 6757.7,
+        "peak_vram_allocated_mb": 3053.7,
+        "peak_vram_reserved_mb": 4210.0
+      }
+    }
+  },
+  "paired_e2e_v4_minus_v3": {
+    "metric": "full_chain_hit_at_1",
+    "seed": 20261124,
+    "n_resamples": 2000,
+    "groups": 200,
+    "both_pass": 51,
+    "both_fail": 135,
+    "n_queries": 200,
+    "n_groups": 200,
+    "delta": 0.03,
+    "ci95_low": -0.005,
+    "ci95_high": 0.065,
+    "rescued": 10,
+    "lost": 4,
+    "net": 6,
+    "significant_gt_zero": false,
+    "bit_order": "one query per group, ascending source_group_id",
+    "v3_hits": "00000000100000011100010000101000100010100001000000101000010101001001010000001000001100000000000000000010101100100000000001011000101111100000000100101001110100100110000010000000000101100000011010010010",
+    "v4_hits": "00000000100000010100010000101000100010100101000000101000010111001001010000001000001100000000011001000010101100100010001001011100100111100000000100101001110110100110000010000000000101100000000110010010"
+  },
+  "v4_refinement_calls": {
+    "all_events_confident": 186,
+    "no_refined_span": 10,
+    "applied": 4
+  }
+}

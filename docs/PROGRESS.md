@@ -1,4 +1,12 @@
-﻿# Tiến độ triển khai VIDENTRA
+# Tiến độ triển khai VIDENTRA
+
+## 02/12/2026 (g) — Chạy lại v3/v4 trên RTX 3060 và kiểm chứng so sánh liên hệ thống
+
+- Chạy scripts/benchmark_local_unified.py trên 200 truy vấn ActivityNet thuộc Tune với 220 video trong index, 1 lượt v3 và 2 lượt v4, cache điểm VLM trống đầu mỗi lượt. Lệnh và hash checkpoint nằm trong [receipt đối chứng](../benchmark/vpg_upgrade_audit_20261202.json). Trước VLM, v3 và v4 đúng lần lượt 57 và 59 chuỗi. Sau VLM, v3 đạt 183/200 video và 55/200 chuỗi, v4 đạt 188/200 video và 61/200 chuỗi trong cả hai lượt. Lượt v4 đầu có median E2E 363,36 ms và p99 4.181,85 ms. Lượt v4 thứ hai ghi nhận chỉnh biên cho 4/200 truy vấn.
+- Ghép theo query_id, bootstrap theo 200 source groups (2.000 lần, seed 20261124). V4 sửa 10 ca, mất 4 ca, tăng ròng 3,0 điểm phần trăm với CI 95% [−0,5, +6,5]. Trên receipt Valid-Confirm 400q, cấu hình 3-backbone 48f của v4 RL đúng 122 chuỗi và v3 đúng 123. Tập Test và fresh_test không được chạy lại.
+- Sửa mục 5–7 trong README, đối chiếu HSCNet, DMR-JRG, thể thức VBS và Bảng 2 của VideoComp theo nguồn tác giả. Số liệu hiện tại xác nhận các so sánh nội bộ. Cần dự đoán trên cùng split, corpus và evaluator để xếp hạng với hệ bên ngoài.
+- Chạy Web Workstation local với v4 RL + coarse-to-fine top-5. GET /health trả ok trên CUDA với 220 video, 36.643 vectors, VLM tắt theo mặc định của server. POST /v1/search với truy vấn tự viết về gọt, thái cà rốt rồi cho vào chảo trả 3 kết quả và 3 event spans ở top-1 qua lean cascade. Truy vấn này chỉ kiểm tra đường chạy.
+- Kiểm thử evaluator riêng đạt 5/5. Full pytest qua .venv/Scripts/python.exe -B -m pytest -q có 694 passed, 3 failed. Ba lỗi trùng nhật ký trước đó gồm import resolve_canonical_source_group, thiếu ffmpeg trên PATH và audio preroll nhận 0 thay vì −200.000 µs.
 
 ## 02/12/2026 (f) — Nâng cấp Toàn diện `vpg_sota_v4` (Motion Tokens + Multi-Res `48f<->128f`), Coarse-to-Fine, VLM Boundary Refinement, Online Open-Vocab & Đối chứng SOTA (`README.md`)
 - **Stage 1 — `CrossModalVPGTransformer` Motion Tokens + Multi-Res & Coarse-to-Fine (`src/videntra/localization/vpg_transformer.py`, `scripts/train_vpg_transformer.py`):**

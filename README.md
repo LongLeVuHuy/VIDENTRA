@@ -18,7 +18,7 @@
 ---
 
 > **Điểm nhấn VIDENTRA (Cập nhật Kiến trúc Lean 3-Stage VPG Cascade + Online Open-Vocabulary):**
-> - **Hiệu năng End-to-End Local trên RTX 3060 6GB (`Tune 200q`):** Đạt **`94.00%` Video Hit@1 (`188/200`)**, **`0.9632` MRR@20**, **`30.50%` Full-Chain Hit@1 (`tIoU ≥ 0.5` đồng thời cho cả chuỗi)**, **`58.34%` Per-Event `tIoU ≥ 0.5`** (`70.16%` với `K=3`), tốc độ trung vị **`336.4 ms`** (trung bình **`1,339.0 ms`**, **`p95 = 2,866.0 ms`**, **`p99 = 3,885.9 ms`**, peak VRAM **`3,053.7 MiB`** alloc) nhờ **Lean 3-Stage VPG Cascade** + **Temporal Motion Tokens + Multi-Res (`48f <-> 128f`)** + **Coarse-to-Fine Top-5 (`48f -> 128f`)** + **Weakest-Event VLM Storyboard & Boundary Refinement (`Qwen2.5-VL-3B NF4`)**.
+> - **Hiệu năng End-to-End Local trên RTX 3060 6GB (`Tune 200q`):** Đạt **`94.00%` Video Hit@1 (`188/200`)**, **`0.9632` MRR@20**, **`30.50%` Full-Chain Hit@1 (`tIoU ≥ 0.5` đồng thời cho cả chuỗi)**, **`58.34%` Per-Event `tIoU ≥ 0.5`** (`70.16%` với `K=3`), tốc độ trung vị **`336.4 ms`** (trung bình **`1,339.0 ms`**, **`p95 = 2,866.0 ms`**, **`p99 = 3,885.9 ms`**, peak VRAM **`3,053.7 MiB`** alloc) với cấu hình **Lean 3-Stage VPG Cascade** + **Temporal Motion Tokens + Multi-Res (`48f <-> 128f`)** + **Coarse-to-Fine Top-5 (`48f -> 128f`)** + **Weakest-Event VLM Storyboard & Boundary Refinement (`Qwen2.5-VL-3B NF4`)**.
 > - **Đối chứng 3-Backbone Độc Lập (`Tune 400q` & `Valid-Confirm 400q`):** **CrossModalVPGTransformer (`9.2K` video sạch + PR-DETR Prior + CCL)** đạt **`33.25%`** (`Tune 400q`, `K=3: 51.34%`) và **`30.75%`** (`Valid-Confirm 400q`, vượt `BiGRU+LGBM` **+6.00 pp**, `95% CI = [+2.50%, +10.00%]`). Phiên bản bổ sung **Temporal Motion Tokens + Multi-Res Training** (`vpg_sota_v4`) đẩy chuỗi dài `K ≥ 4` lên **`18.18%`** và `Per-Event tIoU ≥ 0.5` lên **`59.67%`**, đạt **`91.75%` Video Hit@1** khi kết hợp Ensemble.
 > - **Sealed Test (Zero Leakage `seed = 20261124`):** Baseline 2D Semi-Markov DP đạt **`24.50%` Full-Chain Hit@1 (`49/200`)** trên ActivityNet Captions (`100.00%` Recall@20) và **3-Axis Compositional Scorer** đạt **`47.97%` `All`** (**`64.64%` `YouCook2-Comp`**, **`71.89%` Temporal Reordering**, **`85.65%` Segment Mismatch**) trên **VideoComp** (`628` cặp). Tập `Test` và `fresh_test` được niêm phong tuyệt đối theo quy tắc Zero Leakage.
 > - **Truy vấn Open-Vocabulary Trực Tuyến & Web Workstation Chuẩn VBS/HCMC:** Tích hợp **OnlineMultiBackboneTextEncoder** (`google/siglip2-so400m-patch14-384` `1152-d`, parity **`mean cosine = 0.999999`**) cho phép người dùng gõ bất kỳ câu truy vấn đa sự kiện tự nhiên nào chưa từng có trong từ điển offline, duyệt lưới `N×N`, nhảy nhanh theo chuỗi `E1..EK` và xuất CSV chuẩn **`AIC TRAKE`** / **`VBS CSV`**.
@@ -146,10 +146,11 @@ VIDENTRA/
 | **`CrossModalVPGTransformer` (`9.2K` + PR-DETR + CCL) + Solo VLM Top-5 (Chưa Batch)** | 93.00% | 0.9567 | 28.00% (`56/200`) | 46.51% | 14.16% | 58.34% | 4,657.1 ms *(med)* | 5,901.8 / 6,810.7 ms |
 | **Batch VPG (`9.2K`) + Calibrated VLM Margin Gate (`0.20`)** | 93.50% | 0.9592 | 28.00% (`56/200`) | 46.51% | 14.16% | **58.69%** | **281.9** / 1,108.8 ms | **2,795.4 / 3,179.8 ms** |
 | **Lean 3-Stage VPG Cascade (`9.2K`, Stage-1+2 Chỉ 48f/128f Thích Ứng)** | 88.50% | 0.9320 | 28.50% (`57/200`) | 46.51% | 15.04% | 56.96% | 310.0 ms | 567.3 ms *(S1+2)* |
+| **Lean 3-Stage VPG Cascade v3 + VLM** | 91.50% | 0.9482 | 27.50% (`55/200`) | 44.19% | 15.04% | 57.65% | 381.0 / 1,239.5 ms | 2,909.4 / 3,138.4 ms |
 | **Lean 3-Stage VPG Cascade (`vpg_sota_v4` Motion + RL) + Coarse-to-Fine Top-5 (Không VLM)** | 88.50% | 0.9320 | 29.50% (`59/200`) | 47.67% | **15.93%** | 55.24% | 323.2 / 325.8 ms | **347.1 / 371.3 ms** |
 | **Lean 3-Stage VPG Cascade (`vpg_sota_v4` + C2F Top-5) + Weakest-Event VLM Storyboard & Boundary Refine** | **94.00%** | **0.9632** | **30.50%** (`61/200`) | **50.00%** | **15.93%** | 58.34% | 336.4 / 1,339.0 ms | 2,866.0 / 3,885.9 ms |
 
-- **Độ tin cậy E2E `< 5s`:** Toàn bộ hệ thống nâng cấp mới đều duy trì **`p99 = 3,885.9 ms` (`< 3.9s`)**, trong khi nâng **`Video Hit@1 = 94.00%` (`MRR@20 = 0.9632`)** và **`Full-Chain Hit@1 = 30.50%`** (`+2.50 pp` đến `+3.00 pp` so với mốc E2E trước đó) ở mức VRAM đỉnh **`3,053.7 MiB` alloc** trên RTX 3060 6GB.
+Chạy lại trên cùng 200 truy vấn Tune cho kết quả v3 đúng 55 chuỗi và v4 đúng 61 chuỗi. V4 sửa được 10 ca và mất 4 ca. Chênh lệch +3,0 điểm phần trăm có khoảng tin cậy 95% [−0,5, +6,5] theo paired bootstrap trên 200 source groups. Hai lượt v4 đều đạt 188/200 video đúng và 61/200 chuỗi đúng, với p99 lần lượt 4,18 s và 3,79 s. Ở lượt ghi nhận theo truy vấn, bước VLM chỉnh biên thực sự áp dụng cho 4/200 ca. [Receipt chạy lại](benchmark/vpg_upgrade_audit_20261202.json)
 
 ### 5.2. Đối Chứng 3-Backbone Độc Lập (`Tune 400q` & `Valid-Confirm 400q`, `Test` & `fresh_test` Niêm Phong)
 
@@ -212,49 +213,34 @@ Chi tiết lưu tại [benchmark/activitynet_videocomp_benchmark_results.md](ben
 
 ## 6. So Sánh Với Các Hệ Thống Cuộc Thi (VBS 2024–2025 & AI Challenge HCMC)
 
-Để định vị rõ hướng đi riêng của **VIDENTRA** so với các hệ thống đoạt giải hàng đầu tại **Video Browser Showdown (VBS 2024–2025)** và **AI Challenge HCMC (AIC)**, bảng dưới đây đối chiếu kiến trúc, thế mạnh và giới hạn của từng nhóm:
-
-| Phương pháp / Hệ thống Cuộc thi | Thành tích & Nguồn công khai | Kiến trúc Cốt lõi | Thế mạnh Nổi bật | Hạn chế & Điểm khác biệt của VIDENTRA |
-| :--- | :--- | :--- | :--- | :--- |
-| **NII-UIT** *(UIT HCMC & NII Japan)* | **Vô địch VBS 2025**, nhóm top **AI Challenge HCMC** | LLM viết lại / mở rộng truy vấn + CLIP / OpenCLIP / BLIP-2 + Co-DETR object detection + Milvus Vector DB + UI lọc thời gian | Truy hồi frame đơn/cặp *Ad-hoc KIS* cực nhanh dưới sự điều khiển của chuyên gia con người; lọc đối tượng/OCR tốt | Tối ưu cho người điều khiển tay lọc sự kiện đơn; **chưa tự động định vị chặt chuỗi dài `K ≥ 4` sự kiện (`PTS`)** hay kiểm chứng thứ tự phản chứng |
-| **VISIONE 5.0** *([`aimh-lab/visione`](https://github.com/aimh-lab/visione), ISTI-CNR)* | **Vô địch VBS 2024** | Hai nhánh Text-Image (CLIP/OpenCLIP) + chỉ mục đảo ngược Apache Lucene cho object/color/spatial + UI phân trang | Tìm kiếm tổ hợp từ khóa, màu sắc, vị trí vật thể 2D và duyệt hàng trăm kết quả mượt mà | Dựa nặng vào kỹ năng đặt truy vấn thủ công nhiều vòng; không có bộ giải đầu-cuối biên `tIoU` cho cả đoạn văn bản |
-| **Vibro** *(HTW Berlin)* & **PraK Tool** *(Charles Univ.)* | **VBS 2024 Best Textual KIS (`Vibro`)** & **Best Visual KIS (`PraK Tool`)** | Truy vấn hình ảnh/văn bản kết hợp bản đồ lưới (*SOM / grid*) và lọc độ tương đồng lân cận | Xếp hạng trực quan để mắt người "quét" phát hiện khung hình đích trong vài giây | Thiết kế cho tác vụ *Interactive Known-Item Search*, không đánh giá *Full-Chain Autonomous Grounding* |
-| **vitrivr** *(Univ. of Basel)* & **SOMHunter** *(SIRET)* | Các hệ thống chuẩn học thuật lâu đời tại **VBS** | Kiến trúc phân tán đa đặc trưng + Bayesian relevance feedback (*SOMHunter*) | Cơ chế phản hồi tương tác vòng lặp rất mạnh trên kho hàng nghìn giờ video | Tối ưu cho phiên tìm kiếm nhiều bước có người bấm phản hồi, độ chính xác vòng đơn (*single-shot*) không đánh trên chuỗi `K ≥ 4` |
-| **Hệ thống HCMC Phổ biến (Hạng trung/thấp)** | Cộng đồng **AI Challenge HCMC** | Bi-encoder đơn (`CLIP-ViT-B` / `SigLIP`), ghép heuristic ASR/OCR rời rạc + FAISS thô | Cài đặt đơn giản, tốc độ phản hồi `< 500 ms` | Bị mờ tín hiệu khi ghép quá nhiều bộ lọc tay; không giải quyết thứ tự hành động (*after/before*), rơi mạnh khi câu dài `> 64 tokens` |
-| **VIDENTRA** *(Dự án này)* | **`94.00%` Video Hit@1**, **`30.50%` E2E Full-Chain**, **`1.34s` mean** trên RTX 3060 6GB | **Lean 3-Stage VPG Cascade** (3-BB Shortlist + `CrossModalVPGTransformer` `K×M` Motion/C2F + Margin-Gated `Qwen2.5-VL-3B NF4` Boundary Refine) + **Online Open-Vocab `SigLIP2-400M`** + Dark OLED Web UI xuất `AIC TRAKE` / `VBS CSV` | Tự động khoanh biên `E1..EK` cho chuỗi dài `K ≥ 4`, kiểm chứng thứ tự nhân quả (**VideoComp `71.89%` Temporal Reordering**), giữ nguyên tốc độ UI phím tắt & export `AIC TRAKE` chuẩn thi đấu | Kho index multi-backbone 3 nhánh hiện khóa gọn cho bài toán nghiên cứu `40/40/20`; truy vấn *unseen* live tự động fallback qua `SigLIP2-SO400M` (`~58 ms`), chưa nối trực tiếp online encoder cho `PE-Core-bigG` vì giới hạn 6GB VRAM |
+NII-UIT thắng chung cuộc VBS 2025. VBS chấm kết quả của người dùng và công cụ trong một phiên thi có giới hạn thời gian. VIDENTRA đo một lần truy vấn tự động trên corpus local. Khả năng duyệt timeline và xuất `AIC TRAKE` giúp mô tả quy trình sử dụng VIDENTRA. Để xếp hạng với NII-UIT, VISIONE hoặc các đội HCMC, cần kết quả trên cùng bộ đề và quy tắc thi. [Kết quả chính thức VBS](https://videobrowsershowdown.org/hall-of-fame/) · [Mô tả kỳ thi 2025 của ban tổ chức](https://itec.aau.at/itec-organized-the-14th-international-video-retrieval-competition-and-scored-well/)
 
 ---
 
 ## 7. So Sánh Với Các Công Bố Khoa Học & Mã Nguồn Công Khai
 
-> [!IMPORTANT]
-> **Khác biệt giao thức đo (*Protocol Scope*) — Tránh so sánh khập khiễng:**
-> 1. Các bài báo học thuật trên **ActivityNet Captions** dưới đây hầu hết đo ở thiết lập **Oracle Ground-Truth Video** (*đã biết trước video đúng*, chỉ khoanh biên **từng câu đơn lẻ** `R@0.5` hoặc trên từng đoạn video cho sẵn). Ngược lại, **VIDENTRA** thực hiện **End-to-End Corpus Retrieval + Full-Chain Multi-Event Grounding**: hệ thống phải tự tìm ra đúng video trong kho (`220`–`1.078` video) **và** dự đoán **toàn bộ `K` đoạn `[start, end]` đồng thời đạt `tIoU ≥ 0.5`** (`Full-Chain Hit@1`, khắt khe hơn gấp nhiều lần vì $p_{\text{chain}} \approx \prod_{k=1}^K p_k$). Chỉ số **Per-Event `tIoU ≥ 0.5`** của VIDENTRA (`58.34%`–`59.67%`) là thước đo gần nhất với `R@0.5` trên từng sự kiện (dù vẫn chịu thêm độ khó tìm nhầm video!).
-> 2. Trên **VideoComp** ([`arXiv:2504.03970`](https://arxiv.org/abs/2504.03970)), bảng gốc báo **Binary Accuracy (%)** trung bình theo từng cặp loại, còn VIDENTRA báo thêm tích chặt cả 3 loại (**`All`**) trên tập niêm phong hoàn toàn *Zero-Shot* theo trọng số compositional không fine-tune trên VideoComp.
-
 ### 7.1. Trên Tập Dữ Liệu ActivityNet Captions
 
-| Phương pháp / Công bố | Mã nguồn công khai | Thiết lập Đánh giá | Metric Gốc Công bố (`R@0.5` / `mIoU`) | Chỉ số VIDENTRA Tương ứng (Có Cả Truy Hồi Kho Video!) |
-| :--- | :--- | :--- | :---: | :--- |
-| **VTimeLLM** *(CVPR 2024)* | [`huangb23/VTimeLLM`](https://github.com/huangb23/VTimeLLM) | Oracle Video · Single-Event *Zero-Shot* | `R@0.3 = 44.0%`, **`R@0.5 = 27.8%`**, `R@0.7 = 14.3%` | **VIDENTRA Per-Event `tIoU≥0.5`: `58.34%` (E2E) / `59.67%` (`Tune 400q`)** |
-| **HawkEye** *(2024)* | Công bố MLLM | Oracle Video · Single-Event | **`R@0.5 = 29.3%`** | —nt— (`+29.0`–`30.4 pp` ở mức từng sự kiện) |
-| **TRACE** *(ICLR 2025)* | Công bố Causal Event LLM | Oracle Video · Single-Event *Zero-Shot* | **`R@0.5 = 37.7%`** | —nt— |
-| **TimeChat** *(CVPR 2024)* | [`RenShuhuai-Andy/TimeChat`](https://github.com/RenShuhuai-Andy/TimeChat) | Oracle Video · Single-Event | `R@0.7 = 10.7%` | **VIDENTRA Full-Chain Hit@1 (Cả chuỗi K=2..8 + Tìm Video): `33.25%` (`Tune`) / `30.50%` (E2E)** |
-| **SSRN** | Công bố Temporal Grounding | Oracle Video · Single-Event *Supervised* | **`R@0.5 = 54.5%`** | **VIDENTRA Per-Event `tIoU≥0.5`: `59.67%` (`Tune 400q`)** |
-| **Time-R1** *(2025)* | [`xiaomi-research/time-r1`](https://github.com/xiaomi-research/time-r1) | Oracle Video · Single-Event (*Zero-Shot RL / Fine-Tuned RL*) | Zero-Shot RL `R@0.5 = 39.0%`; Fine-Tuned RL `R@0.3 = 73.3%`, **`R@0.5 = 55.6%`**, `R@0.7 = 34.0%` | **VIDENTRA Per-Event `tIoU≥0.5`: `59.67%`** (*đã gồm lỗi tìm video*; **RTX 3060 6GB** thay vì MLLM 7B) |
-| **DepNet** *(AAAI 2021)* | [`75995038/DepNet`](https://github.com/75995038/DepNet) | Oracle Video · Paragraph Grounding (*VPG*) | **`R@0.5 = 55.91%`** | **VIDENTRA Per-Event `tIoU≥0.5`: `59.67%` (`Tune 400q`)**, `57.34%` (`Valid-Confirm`) |
-| **PRVG** *(CVIU 2024)* | [`MCG-NJU/PRVG`](https://github.com/MCG-NJU/PRVG) | Oracle Video · Paragraph Grounding (*VPG*) | **`R@0.5 = 61.15%`**, `mIoU = 55.62%` | **VIDENTRA `K=3` Per-Event: `70.16%` (E2E `Tune 200q`)**, toàn tập `59.67%` (`Tune 400q`) |
-| **SVPTR** *(CVPR 2022)* | Công bố Transformer VPG | Oracle Video · Paragraph Grounding (*VPG*) | **`R@0.5 = 61.70%`**, `mIoU = 55.91%` | —nt— |
-| **HSCNet** *(CVPR 2023)* | Công bố Hierarchical VPG | Oracle Video · Paragraph Grounding (*VPG*) | **`R@0.5 = 66.57%`**, `mIoU = 59.71%` | **VIDENTRA** tích hợp tư tưởng HSCNet Paragraph Discourse + Motion Tokens + C2F chạy **End-to-End Retrieval + VLM 3B** trong `~1.34s` trên **6GB VRAM** |
+Một truy vấn VIDENTRA được 1 điểm **Full-Chain Hit@1** khi video đứng đầu đúng, mỗi mệnh đề có span tương ứng đạt `tIoU ≥ 0.5`, và các cặp sự kiện có ràng buộc thời gian giữ đúng thứ tự. Sai một mệnh đề làm cả truy vấn được 0 điểm. **Per-Event** đếm từng mệnh đề đúng trên tổng số sự kiện, tính cả các truy vấn tìm nhầm video. Không thể suy ra tỉ lệ đúng cả chuỗi bằng cách nhân các tỉ lệ biên vì các lỗi trong cùng video có thể phụ thuộc nhau. [Evaluator](src/videntra/evaluation/multievent_evaluator.py)
 
-### 7.2. Trên Tập Dữ Liệu VideoComp (`arXiv:2504.03970`, CVPR 2025)
+| Phương pháp | Đầu vào và tập chấm | Đơn vị tính điểm |
+| --- | --- | --- |
+| VIDENTRA, v4 E2E | Đoạn văn, 200 truy vấn Tune, 220 video ứng viên | 61/200 truy vấn đúng cả chuỗi ở top-1. [Receipt](benchmark/vpg_sota_v4_upgrade_results.json) |
+| HSCNet | Đoạn văn và video đã cho, ActivityNet Captions theo split của tác giả | HSCNet cùng lúc dùng ngữ cảnh nhiều câu. Bài báo chấm recall của từng câu, đạt 66.57% ở ngưỡng IoU 0.5. [HSCNet, Bảng 1](https://openaccess.thecvf.com/content/CVPR2023/papers/Tan_Hierarchical_Semantic_Correspondence_Networks_for_Video_Paragraph_Grounding_CVPR_2023_paper.pdf) |
+| DMR-JRG | Tìm video bằng đoạn văn và định vị các sự kiện. Tác giả dùng ActivityNet Captions val2 để kiểm tra | Chấm từng câu ở top-10 và top-100 video. Đây là đối chứng gần về tác vụ. Để so độ chính xác toàn chuỗi, cần chấm dự đoán hai hệ trên cùng truy vấn, corpus và evaluator. [DMR-JRG, mục IV-A](https://arxiv.org/html/2411.17481v1) |
 
-| Phương pháp / Công bố | Nguồn | Thiết lập Huấn luyện | Binary Accuracy `ActivityNet-Comp` | Binary Accuracy `YouCook2-Comp` | Nhận xét đối chiếu |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| **VidCLIP-base Zero-Shot** | [`google-deepmind/video_comp`](https://github.com/google-deepmind/video_comp) *(Table 2)* | Không fine-tune VideoComp | ~50.5% – 54.2% | ~62.8% – 63.9% | Mô hình nền khó phân biệt đảo thứ tự hành động (*gần mức ngẫu nhiên 50% trên AN-Comp*) |
-| **VidCLIP-base Finetuned / `CompLoss`** | [`arXiv:2504.03970`](https://arxiv.org/abs/2504.03970) | Fine-tune / Compositional Loss trên VideoComp | 67.4% – 68.8% | 63.9% – 68.5% | Học tương phản cặp đối kháng chuyên biệt |
-| **VidCLIP-base `CompPretrain + CompLoss`** | [`arXiv:2504.03970`](https://arxiv.org/abs/2504.03970) | Tiền huấn luyện + Fine-tune Compositional | **70.3%** | **69.5%** | Mốc tham chiếu SOTA fine-tuned cho cặp nhị phân |
-| **VIDENTRA 3-Axis Compositional Scorer** *(Sealed Test)* | Dự án này *(Table 5.3B)* | **Zero-Shot** (chỉ dùng Semi-Markov Order DP + CoM + Coverage trên feature đóng băng) | **`61.86%` Order / `73.00%` Replace / `81.06%` Mismatch** (`All = 36.61%`) | **`83.84%` Order / `83.95%` Replace / `91.84%` Mismatch** (`All = 64.64%`) | Dù **không fine-tune trên VideoComp**, trung bình 3 trục trên `YouCook2-Comp` đạt **`86.54%`** (`Order = 83.84%`) và vượt hoàn toàn `Global Mean Cosine` (`45.62% -> 71.89%` Temporal Reordering tổng hợp) |
+### 7.2. Trên Tập Dữ Liệu VideoComp
+
+VideoComp cho một video cùng một mô tả đúng và một mô tả bị sửa. Chỉ số `Order`, `Replace`, `Mismatch` lần lượt đo khả năng phân biệt đảo thứ tự, thay hành động và ghép sai đoạn. Cột `All` yêu cầu chọn đúng cả ba loại. Bảng 2 của bài gốc đã báo đủ bốn chỉ số. Phân vùng niêm phong của VIDENTRA là phân vùng riêng, nên các hàng dưới đây chỉ mô tả kết quả theo từng giao thức. [VideoComp, Bảng 2](https://openaccess.thecvf.com/content/CVPR2025/papers/Kim_VideoComp_Advancing_Fine-Grained_Compositional_and_Temporal_Alignment_in_Video-Text_Models_CVPR_2025_paper.pdf) · [Receipt VIDENTRA](benchmark/activitynet_videocomp_benchmark_results.md)
+
+| Phương pháp | Phân vùng | Order | Replace | Mismatch | All |
+| --- | --- | ---: | ---: | ---: | ---: |
+| VidCLIP-base zero-shot | ActivityNet-Comp, bài gốc | 52.0% | 62.1% | 58.4% | 18.9% |
+| VidCLIP CompPretrain + CompLoss | ActivityNet-Comp, bài gốc | 68.2% | 75.4% | 68.0% | 35.0% |
+| VIDENTRA 3-Axis | ActivityNet-Comp, Test nội bộ | 61.86% | 73.00% | 81.06% | 36.61% |
+| VidCLIP-base zero-shot | YouCook2-Comp, bài gốc | 50.5% | 62.8% | 67.4% | 21.4% |
+| VidCLIP CompPretrain + CompLoss | YouCook2-Comp, bài gốc | 58.2% | 70.3% | 69.5% | 28.4% |
+| VIDENTRA 3-Axis | YouCook2-Comp, Test nội bộ | 83.84% | 83.95% | 91.84% | 64.64% |
 
 ---
 
