@@ -168,10 +168,12 @@ Chạy lại trên cùng 200 truy vấn Tune cho kết quả v3 đúng 55 chuỗ
 | **Ensemble `vpg_sota_v3` + `vpg_sota_v4` + Coarse-to-Fine Top-5** | `Tune` (`400q`) | **91.75%** | 32.75% (`131/400`) | 36.25% | 49.73% | 17.22% | 59.61% | 281.8 MiB |
 | **BiGRU + LightGBM + K-Scaled Soft-Overlap DP** | `Valid-Confirm` (`400q`) | — | 24.75% (`99/400`) | 27.00% | 35.50% | 12.89% | 49.06% | — |
 | **CrossModalVPGTransformer (`2.4K` + GIRL-RL)** | `Valid-Confirm` (`400q`) | 92.25% | 26.25% (`105/400`) | 29.25% | 41.50% | 9.79% | 52.00% | **80.9 MiB** |
-| **CrossModalVPGTransformer (`9.2K` + PR-DETR Prior + CCL, 48f)** | `Valid-Confirm` (`400q`) | **92.50%** | **30.75%** (`123/400`) | **34.00%** | **45.00%** | **15.46%** | **57.34%** | 83.9 MiB |
-| **CrossModalVPGTransformer (`9.2K` + Motion + Multi-Res + RL, 48f)** | `Valid-Confirm` (`400q`) | 92.25% | 30.50% (`122/400`) | 33.50% | **45.00%** | 14.95% | 55.76% | 173.0 MiB |
+| **CrossModalVPGTransformer (`9.2K` + PR-DETR Prior + CCL, 48f)** | `Valid-Confirm` (`400q`) | **92.50%** | **30.75%** (`123/400`) | **34.00%** | **45.00%** | **15.46%** | **57.34%** | 83.9–210.0 MiB |
+| **CrossModalVPGTransformer (`9.2K` + Motion + Multi-Res + RL, 48f)** | `Valid-Confirm` (`400q`) | 92.25% | 30.50% (`122/400`) | 33.50% | **45.00%** | 14.95% | 55.76% | 172.7–224.0 MiB |
+| **CrossModalVPGTransformer (`9.2K` + Motion + Multi-Res + RL + Coarse-to-Fine Top-5)** | `Valid-Confirm` (`400q`) | 92.25% | 30.25% (`121/400`) | 33.50% | 44.00% | **15.46%** | 56.82% | 235.8–352.0 MiB |
+| **DMR-JRG (`X7J92/DMR-JRG`, C3D + GloVe huấn luyện sạch `9.2K` videos)** | `Valid-Confirm` (`400q`) | 0.50% | 0.00% (`0/400`) | 0.00% | 0.00% | 0.00% | 0.00% | 513.7–622.0 MiB |
 
-*(Ghi chú Zero Leakage: Đợt ablation khử thiên lệch độ dài trên `Tune 400q` rút `dur_ratio` trung vị từ `1.2017×` xuống `1.1165×–1.1314×` nhưng giảm `Full-Chain Hit@1` xuống `31.00%–32.50%`, nên giữ nguyên `CrossModalVPGTransformer (9.2K + PR-DETR Prior + CCL, 48f)` làm Champion và không mở lại `Valid-Confirm`; xem [Receipt chẩn đoán & ablation](benchmark/vpg_overlength_debias_ablation_20261202.md).)*
+*(Ghi chú Zero Leakage: Đợt ablation khử thiên lệch độ dài và đợt ablation cắt chồng lấn biên theo đồng kích hoạt / tổng hợp median trên `Tune 400q` không vượt điều kiện `K≥4` của Champion, nên giữ nguyên `CrossModalVPGTransformer (9.2K + PR-DETR Prior + CCL, 48f)` làm Champion và không mở lại `Valid-Confirm` cho cải tiến mới; xem [Receipt chẩn đoán & ablation](benchmark/vpg_overlength_debias_ablation_20261202.md) và [Đối chứng sạch DMR-JRG vs. VIDENTRA](benchmark/dmr_jrg_vs_videntra_comparison_20261202.md).)*
 
 ### 5.3. ActivityNet Captions & VideoComp — Sealed Test (`Zero Leakage`, `seed = 20261124`)
 

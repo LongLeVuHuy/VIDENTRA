@@ -587,4 +587,117 @@ def test_attention_alignment_sharp_targets_no_dilation() -> None:
     assert ps.grad is not None and torch.isfinite(ps.grad).all()
 
 
+def test_resolve_adjacent_span_overlaps_trims_spurious_bleed_only() -> None:
+    from videntra.localization.vpg_transformer import resolve_adjacent_span_overlaps
+
+    ts = np.linspace(0.0, 99.0, 100, dtype=np.float64)
+    dur = 100.0
+    spans = np.array([[5.0, 65.0], [35.0, 90.0]], dtype=np.float64)
+
+    # Case 1: Low co-activation inside overlap [35, 65] with clear transition at t*=48
+    pin_bleed = np.full((2, 100), 0.05, dtype=np.float64)
+    pin_bleed[0, ts <= 48.0] = 0.90
+    pin_bleed[1, ts > 48.0] = 0.90
+
+    trimmed_half = resolve_adjacent_span_overlaps(
+        spans, pin_bleed, ts, dur, alpha=0.5, coactive_thresh=0.55, min_overlap_sec=0.25, min_dur_sec=0.5
+    )
+    assert trimmed_half[0, 1] < 60.0 and trimmed_half[0, 1] > 50.0
+    assert trimmed_half[1, 0] > 38.0 and trimmed_half[1, 0] < 46.0
+
+    trimmed_full = resolve_adjacent_span_overlaps(
+        spans, pin_bleed, ts, dur, alpha=1.0, coactive_thresh=0.55, min_overlap_sec=0.25, min_dur_sec=0.5
+    )
+    assert abs(float(trimmed_full[0, 1]) - 48.0) <= 1.5
+    assert abs(float(trimmed_full[1, 0]) - 48.0) <= 1.5
+    assert np.all(trimmed_full[:, 0] >= 0.0)
+    assert np.all(trimmed_full[:, 1] <= dur)
+    assert np.all(trimmed_full[:, 1] - trimmed_full[:, 0] >= 0.5)
+    assert np.all(np.diff(trimmed_full[:, 0]) >= -1e-6)
+
+    # Case 2: High co-activation (>= 0.55) in overlap [35, 65] -> preserve true overlap
+    pin_coact = np.full((2, 100), 0.05, dtype=np.float64)
+    pin_coact[0, (ts >= 5.0) & (ts <= 65.0)] = 0.85
+    pin_coact[1, (ts >= 35.0) & (ts <= 90.0)] = 0.85
+    preserved_coact = resolve_adjacent_span_overlaps(
+        spans, pin_coact, ts, dur, alpha=1.0, coactive_thresh=0.55
+    )
+    assert np.allclose(preserved_coact, spans, atol=1e-5)
+
+    # Case 3: Simultaneous relation -> preserve overlap even when co-activation is low
+    preserved_sim = resolve_adjacent_span_overlaps(
+        spans,
+        pin_bleed,
+        ts,
+        dur,
+        relations_to_prev=["start", "simultaneous"],
+        alpha=1.0,
+        coactive_thresh=0.55,
+    )
+    assert np.allclose(preserved_sim, spans, atol=1e-5)
+
+
+def test_joint_vpg_grounder_median_and_gated_overlap_decoding() -> None:
+    dims = {"sig400": 64}
+    batch = _make_synthetic_inputs(k_events=3, m_frames=48, backbone_dims=dims, seed=77)
+    models = []
+    for seed in (11, 22, 33):
+        torch.manual_seed(seed)
+        models.append(CrossModalVPGTransformer(backbone_dims=dims, d_model=64, d_grid=32, n_heads=2, n_enc_layers=1, n_dec_layers=1))
+
+    ts_np = batch["pts_sec"][0].numpy().astype(np.float64)
+    dur_val = float(batch["duration_sec"][0].item())
+    f_np = {"sig400": batch["frame_embs"]["sig400"][0].numpy()}
+    c_np = {"sig400": batch["clause_embs"]["sig400"][0].numpy()}
+    cids = ["e0", "e1", "e2"]
+    txts = ["first event happens", "second event happens", "third event happens"]
+    rels = ["start", "before", "before"]
+
+    # Default behavior unchanged (`span_agg="mean"`, `overlap_trim_alpha=0.0`)
+    g_default = JointVPGTransformerGrounder(models, device="cpu")
+    res_def_1, vm1 = g_default.localize_with_score(
+        ts_np, dur_val, f_np, c_np, clause_ids=cids, clause_texts=txts, relations_to_prev=rels
+    )
+    res_def_b, _, _ = g_default.localize_batch_with_signals(
+        [{"timestamps_sec": ts_np, "duration_sec": dur_val, "frame_embeddings_by_backbone": f_np}],
+        c_np,
+        clause_ids=cids,
+        clause_texts=txts,
+        relations_to_prev=rels,
+    )[0]
+    for s1, s2 in zip(res_def_1.spans, res_def_b.spans):
+        assert s1.start_sec == pytest.approx(s2.start_sec, abs=1e-4)
+        assert s1.end_sec == pytest.approx(s2.end_sec, abs=1e-4)
+
+    # Median + overlap resolution mode matches between single and batch APIs
+    g_cons = JointVPGTransformerGrounder(
+        models,
+        device="cpu",
+        span_agg="median",
+        overlap_trim_alpha=0.5,
+        overlap_coactive_thresh=0.55,
+    )
+    res_c1, _ = g_cons.localize_with_score(
+        ts_np, dur_val, f_np, c_np, clause_ids=cids, clause_texts=txts, relations_to_prev=rels
+    )
+    res_cb, _, _ = g_cons.localize_batch_with_signals(
+        [{"timestamps_sec": ts_np, "duration_sec": dur_val, "frame_embeddings_by_backbone": f_np}],
+        c_np,
+        clause_ids=cids,
+        clause_texts=txts,
+        relations_to_prev=rels,
+    )[0]
+    for sc1, scb in zip(res_c1.spans, res_cb.spans):
+        assert sc1.start_sec == pytest.approx(scb.start_sec, abs=1e-4)
+        assert sc1.end_sec == pytest.approx(scb.end_sec, abs=1e-4)
+        assert 0.0 <= sc1.start_sec < sc1.end_sec <= dur_val
+    starts_c = [s.start_sec for s in res_c1.spans]
+    assert all(starts_c[i] <= starts_c[i + 1] + 1e-6 for i in range(len(starts_c) - 1))
+    assert any(
+        abs(a.start_sec - b.start_sec) > 1e-3 or abs(a.end_sec - b.end_sec) > 1e-3
+        for a, b in zip(res_def_1.spans, res_c1.spans)
+    )
+
+
+
 

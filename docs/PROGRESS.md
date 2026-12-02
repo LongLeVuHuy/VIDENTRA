@@ -1,5 +1,20 @@
 # Tiến độ triển khai VIDENTRA
 
+## 02/12/2026 (i) — Đối chứng Zero-Leakage VIDENTRA vs. DMR-JRG (`X7J92/DMR-JRG`) & Ablation Consensus Decoding (RTX 3060 6GB)
+
+- **Kiểm chứng mã nguồn & tài sản `X7J92/DMR-JRG` (commit `b9223edd329ca3e9123d344c8061ab09efb23194` tại `COMPARISON/DMR-JRG`):**
+  - Kho gốc thiếu `LICENSE`, `0` checkpoint, `0` feature và đã xóa `moment_localization/best_test.py` (`7ad5fe02...`). Áp dụng patch tương thích runtime tối giản tại `COMPARISON/dmr_jrg_minimal_fixes.patch`, cài adapter `src/videntra/evaluation/dmr_jrg_adapter.py` (`tests/evaluation/test_dmr_jrg_adapter.py`: `5 passed`) + trainer/runner `scripts/dmr_jrg_runner.py`.
+  - Chuẩn bị bộ `C3D 500-d` (`sub_activitynet_v1-3.c3d.hdf5`, `19,994` videos) + `glove.6B.300d.txt` + vocab idempotent `dmr_jrg_vocab_clean9207.pkl` (`8,000` từ, `0` trùng với `Tune`/`Valid-Confirm`/`Test`/`fresh_test`, `new_duplicates_created=0`) tại `data/processed/DMR-JRG embedding/`.
+  - Chạy huấn luyện sạch `8` epochs (`bs=8` BF16 AMP, `2,632.4 / 3,396.0 MiB` VRAM, ~45 phút, lưu `dmr_jrg_clean9207_best.pt`) giữ 100% nguyên bản kiến trúc/loss upstream: phát hiện 2 lỗi cấu trúc trong chính mã tác giả (`dense_train.py` không đưa `p_values_tensor_z/f` vào loss khiến `pred_layer2/3` grad = `0`; `tan.py` đưa `vis_h std=0.020` cùng `vl_pos_embed3 std=1.0` vào Post-LN `vl_transformer1` gây sụp `vg_hs_video`, `val_r1=0.0067`, `val_pe=0.1455`, `val_gv_fc=0.0000`).
+- **Kết quả đối chứng Zero-Leakage (`clean_valid_confirm_400q`, `0` overlap, `Test` & `fresh_test` giữ niêm phong):**
+  - **Retrieval:** VIDENTRA `vpg_sota_v3 (48f)` đạt **`370/400` (`92.50%`)** Hit@1 (`100.00%` R@20; `v4` đạt `369/400 = 92.25%`) vs. DMR-JRG `2/400` (`0.50%`, `7.00%` R@20); chênh lệch **`+92.00 pp`**.
+  - **Grounding:** Giao 2 hệ cùng đúng Top-1 (`n=2`): VIDENTRA `0/2` chain (`4/7 = 57.14%` events) vs. DMR-JRG `0/2` (`0/7 = 0.00%`). Given-Video `400/400`: VIDENTRA `v3_48f` **`136/400` (`34.00%`)** (`K=3: 50.50%`, `K≥4: 15.98%`, `PE: 61.99%`) vs. DMR-JRG `0/400` (`0.00%`, `PE: 12.46%`), CI95 `[+29.50%, +38.75%]`.
+  - **End-to-End Full-Chain Hit@1:** VIDENTRA `v3_48f` **`123/400` (`30.75%`)** (`v4_48f`: `122/400 = 30.50%`, `v4_c2f5`: `121/400 = 30.25%`) vs. DMR-JRG `0/400` (`0.00%`), bảng 4 ô `[0, 123, 0, 277]`, CI95 `[+26.25%, +35.50%]`. Diagnostic `Tune 200q`: VIDENTRA `v4` `188/200` VH@1 / `61/200` FC@1 vs. DMR-JRG `1/200` VH@1 / `0/200` FC@1.
+- **TDD & Ablation 1 cải tiến (`Co-Activation-Gated Adjacent Overlap Resolution + Median Seed Consensus`):**
+  - Thêm `resolve_adjacent_span_overlaps` & `span_agg="mean|median"`, `overlap_trim_alpha`, `overlap_coactive_thresh` (mặc định tắt tương thích ngược 100%) vào `src/videntra/localization/vpg_transformer.py` + `tests/localization/test_vpg_transformer.py` (`28 passed`).
+  - Ablation `scripts/ablate_vpg_consensus_decoding.py` trên `Tune 400q`: `vpg_sota_v3` không vượt baseline (`net = -2`..`-10`); `vpg_sota_v4_rl` với `span_agg="median", alpha=0.0` tăng tổng lên `136/400` (`net = +4`, `+12/-8`, `PE 0.6004`) nhưng làm `K≥4` giảm 3 ca (`18.18% -> 16.75%`), không vượt cổng `Tune`. Giữ `Valid-Confirm` gate đóng và **giữ nguyên Champion** (`vpg_sota_v3` `48f` & `vpg_sota_v4 + C2F Top-5`).
+- **Tài liệu & Receipt:** lưu tại `benchmark/dmr_jrg_vs_videntra_comparison_20261202.{md,json}`, cập nhật `benchmark/README.md`, `README.md`, `docs/PROGRESS.md`; kiểm thử targeted `tests/evaluation/test_dmr_jrg_adapter.py` + `tests/localization/test_vpg_transformer.py` đạt **`33 passed`**; full `pytest -q` đạt **`704 passed, 3 pre-existing unrelated failures`** (`tests/evaluation/test_split_lock.py::test_canonical_avc_pair_and_multitarget_connected_components`, `tests/sampling/test_keyframe_upgrades.py::test_offline_processor_pts_preservation_cli_compare_and_api_ts`, `tests/timeline/test_extended_fixtures.py::test_audio_preroll_negative_origin`).
+
 ## 02/12/2026 (h) — Chẩn đoán lỗi Over-Length & VLM Refine Gate, triển khai Ablation có đối chứng (RTX 3060 6GB)
 
 - **Chẩn đoán lỗi `v4` E2E (`Tune 200q`, `220` video, GT-isolated qua `scripts/diagnose_vpg_v4_errors.py`):**

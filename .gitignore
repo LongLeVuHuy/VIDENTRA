@@ -134,3 +134,8 @@ ui/dist/
 *.mkv
 *.mov
 *.webm
+*.hdf5
+*.h5
+
+# Third-party comparison baselines (e.g. X7J92/DMR-JRG with LICENSE: None)
+COMPARISON/
