@@ -14,6 +14,7 @@
 - **Kiểm chứng đơn lần trên `Valid-Confirm 400q` & Thăng hạng Champion 3-BB `48f`:**
   - Mở `Valid-Confirm 400q` duy nhất 1 lần cho `vpg_sota_v3_span2d (gated, g=0.20, b=1.0)`: tăng **`123/400 -> 124/400` (`31,00%`, `+1 rescued anet_cap_train_DVZCBD8-y2I / 0 lost`)**, `VH@1 = 371/400`, `GV = 137/400`, `K=4 = 26/91 (+1)`, `K≥4 = 31/194 (+1)`, `PE = 57,70%`, `lat p99 = 133,71 ms`, `286,67 MiB` VRAM. Giữ nguyên `Test` và `fresh_test` niêm phong; lưu báo cáo [`benchmark/vpg_chain_upgrade_ablation_20261203.md`](../benchmark/vpg_chain_upgrade_ablation_20261203.md) & [`.json`](../benchmark/vpg_chain_upgrade_ablation_20261203.json).
 - **Kiểm thử & Graphify sau chỉnh sửa cuối:** `pytest -q tests/localization/test_vpg_transformer.py` đạt **`32 passed in 9.80s`**; toàn bộ `.\.venv\Scripts\python.exe -B -m pytest -q` đạt **`703 passed, 3 failed`** (chỉ 3 lỗi tiền tồn tại không liên quan: `tests/evaluation/test_split_lock.py`, `tests/sampling/test_keyframe_upgrades.py` thiếu `ffmpeg`, `tests/timeline/test_extended_fixtures.py` `audio_delay_us`).
+- **Chốt cấu hình phục vụ cuối & Push GitHub:** Cập nhật `src/videntra/cli.py` (`serve` ưu tiên mặc định `vpg_sota_v3_span2d` với `--span2d-mode gated --span2d-gain-thresh 0.2 --span2d-blend 1.0`, bổ sung `--c2f-multiscale-fusion`, mặc định tắt `--vlm-refine-weakest`), đồng bộ `README.md` & `PROJECT.md` trước khi push lên GitHub.
 
 ## 02/12/2026 (i) — Đối chứng Zero-Leakage VIDENTRA vs. DMR-JRG (`X7J92/DMR-JRG`) & Ablation Consensus Decoding (RTX 3060 6GB)
 

@@ -8,7 +8,7 @@
 
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Video Hit@1](https://img.shields.io/badge/Video%20Hit%401-94.00%25%20(E2E%20Tune)-brightgreen)](benchmark/vpg_sota_v4_upgrade_results.md)
-[![Full-Chain Hit@1](https://img.shields.io/badge/Full--Chain%20Hit%401-30.50%25%20E2E%20%7C%2033.25%25%203--BB-blue)](benchmark/vpg_sota_v4_upgrade_results.json)
+[![Full-Chain Hit@1](https://img.shields.io/badge/Full--Chain%20Hit%401-30.50%25%20E2E%20%7C%2034.00%25%203--BB-blue)](benchmark/vpg_chain_upgrade_ablation_20261203.md)
 [![VideoComp All](https://img.shields.io/badge/VideoComp%20All-47.97%25%20(Sealed)-blueviolet)](benchmark/activitynet_videocomp_benchmark_results.json)
 [![Latency RTX 3060](https://img.shields.io/badge/Latency%20RTX%203060-336ms%20med%20%7C%201.34s%20mean-success)](benchmark/vpg_sota_v4_upgrade_results.md)
 [![Protocol](https://img.shields.io/badge/Protocol-40%2F40%2F20%20Zero%20Leakage-informational)](AGENTS.md)
@@ -273,11 +273,11 @@ pip install --no-build-isolation --no-deps -e .
 .\.venv\Scripts\python.exe -B -m videntra dataset verify
 .\.venv\Scripts\python.exe -B -m pytest -q
 
-# Mặc định tự nạp Champion vpg_sota_v3 + Coarse-to-Fine Top-5 + Online SigLIP2-SO400M Open-Vocab:
+# Mặc định tự nạp Champion 3-BB mới vpg_sota_v3_span2d (gated g=0.20, b=1.0) + Coarse-to-Fine Top-5 + Online SigLIP2-SO400M Open-Vocab:
 .\.venv\Scripts\python.exe -B -m videntra serve --backend unified --host 127.0.0.1 --port 8000
 
-# Tùy chọn chạy với vpg_sota_v4 RL (mạnh cho chuỗi dài K>=4) & VLM Weakest-Event Boundary Refinement:
-.\.venv\Scripts\python.exe -B -m videntra serve --backend unified --grounder-dir work/activitynet_videocomp_20261124/vpg_sota_v4/rl --coarse-to-fine-top-k 5 --vlm-refine-weakest --host 127.0.0.1 --port 8000
+# Tùy chọn chạy với vpg_sota_v4 RL (mạnh cho chuỗi dài K>=4) + Seed-Consensus Multi-Scale Fusion 48f+128f:
+.\.venv\Scripts\python.exe -B -m videntra serve --backend unified --grounder-dir work/activitynet_videocomp_20261124/vpg_sota_v4/rl --coarse-to-fine-top-k 5 --c2f-multiscale-fusion --host 127.0.0.1 --port 8000
 ```
 
 ### Huấn luyện & Chạy Benchmark Local RTX 3060 6GB
@@ -285,8 +285,11 @@ pip install --no-build-isolation --no-deps -e .
 # Huấn luyện CrossModalVPGTransformer (+Motion Tokens + Multi-Res 48f<->128f + PR-DETR + CCL + RL)
 .\.venv\Scripts\python.exe -B scripts/train_vpg_transformer.py --train-splits train_clean,train_clean_ext --cpu-buckets --out-dir work/activitynet_videocomp_20261124/vpg_sota_v4 --epochs 20 --batch-size 24 --bk-cap 160 --neg-every 6 --seeds 42,102,202 --use-relation-prior --use-motion-tokens --multi-res-128 --use-ccl --rl-posttrain --rl-epochs 5 --eval-split tune --top-k-rerank 8 --alpha-list 0.0,0.25,0.5 --beta-list 0.0,0.5,1.0
 
-# Benchmark End-to-End Local trên Tune 200q (RTX 3060 6GB)
-.\.venv\Scripts\python.exe -B scripts/benchmark_local_unified.py --skip-llm-chunking --rules-only-eval --grounder-dir work/activitynet_videocomp_20261124/vpg_sota_v4/rl --multibackbone-features-dir work/activitynet_videocomp_20261124/features/tune --multibackbone-dense128-dir work/activitynet_videocomp_20261124/features/tune_dense128 --lean-vpg-cascade --coarse-to-fine-top-k 5 --grounder-vpg-alpha 0.25 --grounder-vpg-rerank-weight 0.35 --run-vlm-slice 200 --vlm-margin-gate 0.32 --vlm-batch-size 1 --vlm-refine-weakest --out-json benchmark/vpg_sota_v4_upgrade_results.json --out-md benchmark/vpg_sota_v4_upgrade_results.md
+# Huấn luyện riêng Frozen-Grid span2d_head từ Champion vpg_sota_v3 (chỉ tốn ~450 MiB VRAM)
+.\.venv\Scripts\python.exe -B scripts/train_vpg_transformer.py --init-from-dir work/activitynet_videocomp_20261124/vpg_sota_v3 --out-dir work/activitynet_videocomp_20261124/vpg_sota_v3_span2d --train-span2d-only --epochs 10 --lr 1e-3 --cpu-buckets --eval-split tune
+
+# Benchmark End-to-End Local trên Tune 200q (Cấu hình E2E RTX 3060 6GB chốt: 61/200, p99=2.79s)
+.\.venv\Scripts\python.exe -B scripts/benchmark_local_unified.py --skip-llm-chunking --rules-only-eval --grounder-dir work/activitynet_videocomp_20261124/vpg_sota_v4/rl --multibackbone-features-dir work/activitynet_videocomp_20261124/features/tune --multibackbone-dense128-dir work/activitynet_videocomp_20261124/features/tune_dense128 --lean-vpg-cascade --coarse-to-fine-top-k 5 --grounder-vpg-alpha 0.25 --grounder-vpg-rerank-weight 0.35 --run-vlm-slice 200 --vlm-margin-gate 0.32 --vlm-batch-size 1 --out-json benchmark/vpg_sota_v4_upgrade_results.json --out-md benchmark/vpg_sota_v4_upgrade_results.md
 
 # Pipeline Sealed Test ActivityNet Captions & VideoComp (Chấm đơn lần)
 .\.venv\Scripts\python.exe -B scripts/run_activitynet_videocomp_pipeline.py eval-sealed-test

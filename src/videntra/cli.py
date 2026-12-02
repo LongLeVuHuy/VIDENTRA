@@ -405,7 +405,9 @@ def handle_serve(args):
                 raise FileNotFoundError(f"Unified backend input not found: {path}")
 
         from .encoders.multibackbone_text import OnlineMultiBackboneTextEncoder, resolve_local_sig400_dir
-        default_gdir = Path("work/activitynet_videocomp_20261124/vpg_sota_v3")
+        default_gdir_s2d = Path("work/activitynet_videocomp_20261124/vpg_sota_v3_span2d")
+        default_gdir_legacy = Path("work/activitynet_videocomp_20261124/vpg_sota_v3")
+        default_gdir = default_gdir_s2d if default_gdir_s2d.is_dir() else default_gdir_legacy
         default_mb48 = Path("work/activitynet_videocomp_20261124/features/tune")
         default_mb128 = Path("work/activitynet_videocomp_20261124/features/tune_dense128")
         grounder_dir = args.grounder_dir if getattr(args, "grounder_dir", None) is not None else (default_gdir if default_gdir.is_dir() else None)
@@ -415,6 +417,11 @@ def handle_serve(args):
         lean_flag = bool(lean_arg) if lean_arg is not None else bool(grounder_dir is not None and mb48_dir is not None)
         c2f_arg = getattr(args, "coarse_to_fine_top_k", None)
         c2f_k = int(c2f_arg) if c2f_arg is not None else (5 if (lean_flag and mb128_dir is not None) else 0)
+        s2d_arg = getattr(args, "span2d_mode", None)
+        span2d_mode = str(s2d_arg) if s2d_arg is not None else ("gated" if (grounder_dir is not None and "span2d" in str(grounder_dir).lower()) else "off")
+        span2d_gain_thresh = float(getattr(args, "span2d_gain_thresh", 0.2))
+        span2d_blend = float(getattr(args, "span2d_blend", 1.0))
+        c2f_fusion_flag = bool(getattr(args, "c2f_multiscale_fusion", False))
         vlm_refine_flag = bool(getattr(args, "vlm_refine_weakest", False))
         online_mb_enc = (
             OnlineMultiBackboneTextEncoder(device=resolved_device)
@@ -435,6 +442,10 @@ def handle_serve(args):
             multibackbone_dense128_dir=mb128_dir,
             lean_vpg_cascade=lean_flag,
             coarse_to_fine_top_k=c2f_k,
+            c2f_multiscale_fusion=c2f_fusion_flag,
+            span2d_mode=span2d_mode,
+            span2d_gain_thresh=span2d_gain_thresh,
+            span2d_blend=span2d_blend,
             vlm_refine_weakest=vlm_refine_flag,
             online_mb_text_encoder=online_mb_enc,
             grounder_vpg_rerank_weight=0.35 if lean_flag else 0.0,
@@ -822,6 +833,10 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--multibackbone-dense128-dir", type=Path, default=None)
     serve_parser.add_argument("--lean-vpg-cascade", action=argparse.BooleanOptionalAction, default=None)
     serve_parser.add_argument("--coarse-to-fine-top-k", type=int, default=None)
+    serve_parser.add_argument("--c2f-multiscale-fusion", action="store_true", default=False)
+    serve_parser.add_argument("--span2d-mode", type=str, default=None, choices=("off", "gated", "dp"))
+    serve_parser.add_argument("--span2d-gain-thresh", type=float, default=0.2)
+    serve_parser.add_argument("--span2d-blend", type=float, default=1.0)
     serve_parser.add_argument("--vlm-refine-weakest", action="store_true", default=False)
     serve_parser.add_argument("--rules-only", action=argparse.BooleanOptionalAction, default=True)
 

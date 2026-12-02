@@ -934,6 +934,36 @@ def test_joint_vpg_grounder_span2d_gated_mode_parity() -> None:
         assert 0.0 <= s1.start_sec < s1.end_sec <= dur_val
 
 
+def test_cli_serve_defaults_and_span2d_flags() -> None:
+    from videntra.cli import build_parser
+
+    parser = build_parser()
+    ns_default = parser.parse_args(["serve", "--backend", "unified"])
+    assert ns_default.span2d_mode is None
+    assert ns_default.span2d_gain_thresh == pytest.approx(0.2)
+    assert ns_default.span2d_blend == pytest.approx(1.0)
+    assert ns_default.c2f_multiscale_fusion is False
+    assert ns_default.vlm_refine_weakest is False
+
+    ns_custom = parser.parse_args([
+        "serve",
+        "--backend",
+        "unified",
+        "--span2d-mode",
+        "gated",
+        "--span2d-gain-thresh",
+        "0.15",
+        "--span2d-blend",
+        "0.5",
+        "--c2f-multiscale-fusion",
+    ])
+    assert ns_custom.span2d_mode == "gated"
+    assert ns_custom.span2d_gain_thresh == pytest.approx(0.15)
+    assert ns_custom.span2d_blend == pytest.approx(0.5)
+    assert ns_custom.c2f_multiscale_fusion is True
+
+
+
 
 
 
