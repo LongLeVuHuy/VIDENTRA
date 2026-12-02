@@ -1,5 +1,20 @@
 # Tiến độ triển khai VIDENTRA
 
+## 03/12/2026 — Dọn Tài Sản DMR-JRG, Chẩn Đoán Theo `K`, Nâng Cấp Frozen-Grid `span2d_head` (RTX 3060 6GB)
+
+- **Dọn tài sản DMR-JRG & kiểm tra Smoke VIDENTRA (`work/experiments/vpg_chain_upgrade_20261203/cleanup_and_smoke.json`):**
+  - Xóa sạch 3 thư mục (`data/processed/DMR-JRG embedding`, `COMPARISON`, `work/experiments/dmr_jrg_comparison_20261202`) và 7 tệp nguồn/script/test chỉ phục vụ DMR-JRG; tách inline `BACKBONE_DIMS_3BB` & `_stats_ms` vào `scripts/ablate_vpg_consensus_decoding.py`; bảo toàn nguyên vẹn báo cáo `benchmark/dmr_jrg_vs_videntra_comparison_20261202.{md,json}`, 4 split manifests và toàn bộ dữ liệu/checkpoint VIDENTRA (`0` hardlinks/symlinks).
+  - Đo ổ `D:`: trống trước `338.818.945.024 B` (`315,550 GiB`) -> sau `373.171.240.960 B` (`347,543 GiB`), **thu hồi thực `34.352.295.936 B` (`31,9931 GiB` / `34,3523 GB`)**.
+  - Smoke test `vpg_sota_v3` + `vpg_sota_v4/rl` trên `cuda:0` và `pytest -q tests/localization/test_vpg_transformer.py tests/evaluation/test_multievent_evaluator.py`: **`33 passed in 9.24s`**.
+- **Chẩn đoán baseline đóng băng (`scripts/diagnose_chain_buckets.py`, `baseline_diagnosis.json`):**
+  - `Tune 200q v4 E2E`: `K=3` đạt `43/86 (50,00%)`, `K=4` đạt `13/57 (22,81%)`, `K≥5` đạt `5/56 (8,93%)`, gộp `K≥4` đạt `18/113 (15,93%)`. Trong `127` ca đúng video trượt chuỗi (`49` `1-miss`, `78` `multi-miss`, `0` `order-only`), `42/49` bị kéo dài `> 1,25×` (`24/49` là sự kiện `< 10s`); `186/200` ca bị VLM gate bỏ qua đều có `match ≥ 0,85` trong khi `AUROC` bất đồng giữa các seed đạt **`0,7273`** (vượt `-match = 0,6238`).
+- **TDD & Ablation 2 giả thuyết (RTX 3060 6GB, tuần tự `1 model/pha`):**
+  - **H1 (`compute_seed_consensus_scores` + `fuse_multiscale_event_chains`):** Trên `Tune 400q`, `vpg_sota_v4_rl + H1 (t=4.0, bf=0.5, b4=0.15)` tăng `132 -> 135/400` (`net = +3`, `K≥4: 38 -> 42/209`, `GV: 147 -> 151/400`), nhưng trên `Tune 200q` E2E đạt `61/200` (`net = 0` vs `v4`).
+  - **H2 (`refine_spans_with_2d_iou_map` + `--train-span2d-only`, peak train VRAM `450,14 / 450,34 MiB`):** Kiểm thử đơn vị `tests/localization/test_vpg_transformer.py` đạt **`32 passed`**. Trên `Tune 400q`, `span2d_mode="dp"` làm vỡ nhiều ca sẵn có (`+17/-16` ở `v3`, `+20/-22` ở `v4`), còn **`vpg_sota_v3_span2d` với `gated (g=0.20, b=1.0)`** đạt **`136/400` (`34,00%`, `+3 rescued / 0 newly broken`, `K≥4: 35 -> 36/209`, `GV: 151/400`, `lat p99 = 133,21 ms`, `286,92 MiB`)**. Trên `Tune 200q` E2E, `v3_span2d` nâng `v3` từ `57 -> 58/200` trước VLM và `55 -> 56/200` (`PE 58,34%`, `p99 = 3.512,56 ms`) sau VLM.
+- **Kiểm chứng đơn lần trên `Valid-Confirm 400q` & Thăng hạng Champion 3-BB `48f`:**
+  - Mở `Valid-Confirm 400q` duy nhất 1 lần cho `vpg_sota_v3_span2d (gated, g=0.20, b=1.0)`: tăng **`123/400 -> 124/400` (`31,00%`, `+1 rescued anet_cap_train_DVZCBD8-y2I / 0 lost`)**, `VH@1 = 371/400`, `GV = 137/400`, `K=4 = 26/91 (+1)`, `K≥4 = 31/194 (+1)`, `PE = 57,70%`, `lat p99 = 133,71 ms`, `286,67 MiB` VRAM. Giữ nguyên `Test` và `fresh_test` niêm phong; lưu báo cáo [`benchmark/vpg_chain_upgrade_ablation_20261203.md`](../benchmark/vpg_chain_upgrade_ablation_20261203.md) & [`.json`](../benchmark/vpg_chain_upgrade_ablation_20261203.json).
+- **Kiểm thử & Graphify sau chỉnh sửa cuối:** `pytest -q tests/localization/test_vpg_transformer.py` đạt **`32 passed in 9.80s`**; toàn bộ `.\.venv\Scripts\python.exe -B -m pytest -q` đạt **`703 passed, 3 failed`** (chỉ 3 lỗi tiền tồn tại không liên quan: `tests/evaluation/test_split_lock.py`, `tests/sampling/test_keyframe_upgrades.py` thiếu `ffmpeg`, `tests/timeline/test_extended_fixtures.py` `audio_delay_us`).
+
 ## 02/12/2026 (i) — Đối chứng Zero-Leakage VIDENTRA vs. DMR-JRG (`X7J92/DMR-JRG`) & Ablation Consensus Decoding (RTX 3060 6GB)
 
 - **Kiểm chứng mã nguồn & tài sản `X7J92/DMR-JRG` (commit `b9223edd329ca3e9123d344c8061ab09efb23194` tại `COMPARISON/DMR-JRG`):**

@@ -642,6 +642,13 @@ class UnifiedMultimodalSearchPipeline:
         lean_vpg_cascade: bool = False,
         multibackbone_dense128_dir: Path | str | None = None,
         coarse_to_fine_top_k: int = 0,
+        c2f_multiscale_fusion: bool = False,
+        c2f_fusion_temp: float = 4.0,
+        c2f_base_fine_weight: float = 0.5,
+        c2f_k4_fine_bonus: float = 0.0,
+        span2d_mode: str = "off",
+        span2d_gain_thresh: float = 0.10,
+        span2d_blend: float = 1.0,
         vlm_refine_weakest: bool = False,
         online_mb_text_encoder: Any | None = None,
         grounder_vpg_abrr_weight: float = 0.0,
@@ -917,6 +924,13 @@ class UnifiedMultimodalSearchPipeline:
         self.grounder_stage6_fallback_top_k = max(0, int(grounder_stage6_fallback_top_k))
         self.lean_vpg_cascade = bool(lean_vpg_cascade)
         self.coarse_to_fine_top_k = max(0, int(coarse_to_fine_top_k))
+        self.c2f_multiscale_fusion = bool(c2f_multiscale_fusion)
+        self.c2f_fusion_temp = float(c2f_fusion_temp)
+        self.c2f_base_fine_weight = float(c2f_base_fine_weight)
+        self.c2f_k4_fine_bonus = float(c2f_k4_fine_bonus)
+        self.span2d_mode = str(span2d_mode).strip().lower()
+        self.span2d_gain_thresh = float(span2d_gain_thresh)
+        self.span2d_blend = float(span2d_blend)
         self.vlm_refine_weakest = bool(vlm_refine_weakest)
         self.online_mb_text_encoder = online_mb_text_encoder
         self.grounder_vpg_abrr_weight = float(grounder_vpg_abrr_weight)
@@ -1883,7 +1897,13 @@ class UnifiedMultimodalSearchPipeline:
             if self.grounder_v2_dir.is_dir() and any(self.grounder_v2_dir.glob("vpg_transformer*.pt")):
                 from videntra.localization.vpg_transformer import JointVPGTransformerGrounder
 
-                self._grounder_v2 = JointVPGTransformerGrounder.from_dir(self.grounder_v2_dir, device=g_dev)
+                self._grounder_v2 = JointVPGTransformerGrounder.from_dir(
+                    self.grounder_v2_dir,
+                    device=g_dev,
+                    span2d_mode=self.span2d_mode,
+                    span2d_gain_thresh=self.span2d_gain_thresh,
+                    span2d_blend=self.span2d_blend,
+                )
                 return self._grounder_v2
 
             from videntra.localization.span_grounder import JointMultiEventGrounder
@@ -2121,6 +2141,7 @@ class UnifiedMultimodalSearchPipeline:
         fallback_mb_store: Mapping[str, Any] | None = None,
         cl_embs_override: Mapping[str, np.ndarray] | None = None,
         active_backbones: Sequence[str] | None = None,
+        seed_consensus_out: dict[str, np.ndarray] | None = None,
     ) -> dict[str, EventChainLocalizationResult]:
         """Batch-localize multiple candidate videos in one GPU pass via `JointVPGTransformerGrounder`."""
         if not cvids or len(sub_clauses) < 2 or self.multibackbone_features_dir is None:
@@ -2183,11 +2204,14 @@ class UnifiedMultimodalSearchPipeline:
             self._degraded_channels["grounder_mb_batch_infer"] = str(exc)
             return {}
 
+        batch_cons_list = list(getattr(grounder, "last_batch_seed_consensus", []) or [])
         out_map: dict[str, EventChainLocalizationResult] = {}
-        for cvid, m_len, d_tag, (res_mb, v_match, sp_align) in zip(valid_vids, m_counts, density_tags, batch_out):
+        for idx_v, (cvid, m_len, d_tag, (res_mb, v_match, sp_align)) in enumerate(zip(valid_vids, m_counts, density_tags, batch_out)):
             out_map[cvid] = res_mb
             if vpg_signals_out is not None:
                 vpg_signals_out[cvid] = (float(v_match), float(sp_align))
+            if seed_consensus_out is not None and idx_v < len(batch_cons_list):
+                seed_consensus_out[cvid] = batch_cons_list[idx_v]
             tel_entry = {
                 "stage": stage_tag,
                 "rank_hint": int(rank_hints[cvid]) if (rank_hints and cvid in rank_hints) else -1,
@@ -2539,6 +2563,7 @@ class UnifiedMultimodalSearchPipeline:
         grounder_backend_telemetry: list[dict[str, Any]] = []
         grounder_traces: dict[str, dict[str, Any]] = {}
         vpg_signals: dict[str, tuple[float, float]] = {}
+        coarse_cons_map: dict[str, np.ndarray] = {}
         rank_hints = {cvid: i for i, cvid in enumerate(cand_vids)}
 
         vpg_chains = self._batch_localize_with_grounder_v2(
@@ -2555,6 +2580,7 @@ class UnifiedMultimodalSearchPipeline:
             fallback_mb_store=loc_fallback,
             cl_embs_override=cl_embs_mb,
             active_backbones=active_bbs,
+            seed_consensus_out=coarse_cons_map if self.c2f_multiscale_fusion else None,
         )
         if not vpg_chains:
             return None
@@ -2583,6 +2609,8 @@ class UnifiedMultimodalSearchPipeline:
                 if (f"full::{v}" in mb128["frame_data"] or v in mb128["frame_data"])
             ]
             if top_c2f:
+                fine_cons_map: dict[str, np.ndarray] = {}
+                coarse_sig_backup = {v: vpg_signals[v] for v in top_c2f if v in vpg_signals}
                 refined = self._batch_localize_with_grounder_v2(
                     top_c2f,
                     sub_clause_ids,
@@ -2597,9 +2625,47 @@ class UnifiedMultimodalSearchPipeline:
                     fallback_mb_store=mb48,
                     cl_embs_override=cl_embs_mb,
                     active_backbones=active_bbs,
+                    seed_consensus_out=fine_cons_map if self.c2f_multiscale_fusion else None,
                 )
                 if refined:
-                    vpg_chains.update(refined)
+                    if self.c2f_multiscale_fusion:
+                        from videntra.localization.vpg_transformer import (
+                            JointVPGTransformerGrounder,
+                            fuse_multiscale_event_chains,
+                        )
+                        grounder_obj = self._ensure_grounder_v2()
+                        bb_names = tuple(grounder_obj.backbone_names) if grounder_obj is not None else tuple(active_bbs)
+                        for vid_f, res_fine in refined.items():
+                            res_coarse = vpg_chains.get(vid_f)
+                            if res_coarse is not None and vid_f in coarse_cons_map and vid_f in fine_cons_map:
+                                v_dur_f = float(self.video_durations.get(vid_f, max(res_coarse.overall_end_sec, res_fine.overall_end_sec, 60.0)))
+                                fused_res = fuse_multiscale_event_chains(
+                                    res_coarse,
+                                    res_fine,
+                                    coarse_consensus=coarse_cons_map[vid_f],
+                                    fine_consensus=fine_cons_map[vid_f],
+                                    duration_sec=v_dur_f,
+                                    temp=self.c2f_fusion_temp,
+                                    base_fine_weight=self.c2f_base_fine_weight,
+                                    k4_fine_bonus=self.c2f_k4_fine_bonus,
+                                )
+                                vpg_chains[vid_f] = fused_res
+                                fd_sa = mb128["frame_data"].get(f"full::{vid_f}") or mb128["frame_data"].get(vid_f) or mb48["frame_data"].get(f"full::{vid_f}")
+                                if fd_sa is not None and vid_f in vpg_signals:
+                                    sa_fused = JointVPGTransformerGrounder._compute_span_align_score(
+                                        fd_sa["pts_sec"].astype(np.float64),
+                                        fused_res.spans,
+                                        {b: fd_sa[b] for b in bb_names if b in fd_sa},
+                                        cl_embs_mb,
+                                        bb_names,
+                                    )
+                                    vm_c = coarse_sig_backup.get(vid_f, vpg_signals[vid_f])[0]
+                                    vm_f = vpg_signals[vid_f][0]
+                                    vpg_signals[vid_f] = (0.5 * (vm_c + vm_f), float(sa_fused))
+                            else:
+                                vpg_chains[vid_f] = res_fine
+                    else:
+                        vpg_chains.update(refined)
                     c2f_applied = True
 
         vals_3bb = [base_3bb_map.get(v, 0.0) for v in cand_vids]

@@ -18,7 +18,6 @@ if str(_REPO_ROOT) not in sys.path:
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from scripts.export_videntra_comparison_preds import BACKBONE_DIMS_3BB, _stats_ms
 from scripts.run_activitynet_grounder_upgrade import (
     _build_or_load_tune_query_bank,
     _compute_stage1_calibrated_rankings,
@@ -38,6 +37,26 @@ from videntra.localization.vpg_transformer import (
     enforce_monotonic_start_order,
     resolve_adjacent_span_overlaps,
 )
+
+BACKBONE_DIMS_3BB: dict[str, int] = {
+    "pe_bigg": 1280,
+    "pe_l": 1024,
+    "sig400": 1152,
+}
+
+
+def _stats_ms(vals: Sequence[float], warmup: int = 5) -> dict[str, Any]:
+    arr = np.asarray(list(vals[warmup:]) if len(vals) > warmup else list(vals), dtype=np.float64)
+    if arr.size == 0:
+        return {"count": 0, "warmup_excluded": warmup, "median_ms": 0.0, "mean_ms": 0.0, "p95_ms": 0.0, "p99_ms": 0.0}
+    return {
+        "count": int(arr.size),
+        "warmup_excluded": int(min(warmup, len(vals))),
+        "median_ms": round(float(np.median(arr)), 2),
+        "mean_ms": round(float(np.mean(arr)), 2),
+        "p95_ms": round(float(np.percentile(arr, 95)), 2),
+        "p99_ms": round(float(np.percentile(arr, 99)), 2),
+    }
 
 
 GRID_CONFIGS: list[tuple[str, float, float]] = [

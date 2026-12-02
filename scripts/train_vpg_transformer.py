@@ -799,6 +799,194 @@ def _rl_posttrain_seed(
 
 
 @torch.no_grad()
+def _eval_span2d_packed(
+    model: CrossModalVPGTransformer,
+    buckets: Mapping[int, Mapping[str, Any]],
+    *,
+    device: torch.device,
+) -> dict[str, float]:
+    """Evaluate 2D top-1 chain Hit@1 & BCE loss on packed validation buckets."""
+    model.eval()
+    chain_hits = 0
+    total_q = 0
+    ev_hits = 0
+    ev_tot = 0
+    k4_hits = 0
+    k4_tot = 0
+    loss_sum = 0.0
+    n_batches = 0
+    pos_w = torch.tensor(4.0, device=device)
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+
+    for k_ev, bk in buckets.items():
+        n_bk = int(bk["count"])
+        for st in range(0, n_bk, 64):
+            en = min(n_bk, st + 64)
+            idx = torch.arange(st, en, dtype=torch.long)
+            batch = _slice_gpu_batch(bk, idx, augment=False, target_device=device)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                out = model(
+                    frame_embs=batch["frame_embs"],
+                    clause_embs=batch["clause_embs"],
+                    pts_sec=batch["pts_sec"],
+                    duration_sec=batch["duration_sec"],
+                    word_shares=batch["word_shares"],
+                    rel_ids=batch["rel_ids"],
+                )
+            tiou_l, p05_l, ta, tb = model.predict_2d_span_maps(out["grid"].float(), out["tau"].float())
+            gt = batch["gt_spans"].float()
+            y_iou = _compute_2d_gt_iou(out["tau"].float(), gt, ta, tb)
+            y_p05 = (y_iou >= 0.5).float()
+            l_2d = F.binary_cross_entropy_with_logits(tiou_l.float(), y_iou) + 0.4 * F.binary_cross_entropy_with_logits(
+                p05_l.float(), y_p05, pos_weight=pos_w
+            )
+            loss_sum += float(l_2d.item())
+            n_batches += 1
+
+            q = 0.5 * torch.sigmoid(tiou_l.float()) + 0.5 * torch.sigmoid(p05_l.float())
+            best_cell = torch.argmax(q, dim=-1)  # (B, K)
+            tau_np = out["tau"].float().cpu().numpy()
+            ta_np = ta.cpu().numpy()
+            tb_np = tb.cpu().numpy()
+            best_np = best_cell.cpu().numpy()
+
+            for i in range(en - st):
+                it = bk["items"][st + i]
+                dur = float(it["duration_sec"])
+                tv = tau_np[i]
+                mids = 0.5 * (tv[:-1] + tv[1:])
+                le = np.concatenate([[0.0], mids]) * dur
+                re = np.concatenate([mids, [1.0]]) * dur
+                bc = best_np[i]
+                sp_sec = np.stack([le[ta_np[bc]], re[tb_np[bc]]], axis=-1).astype(np.float64)
+                sp_sec = enforce_monotonic_start_order(sp_sec, dur)
+                gt_evs = it["gt_events"]
+                order_pairs = _extract_gt_strict_order_pairs(gt_evs)
+                pred_dicts = [
+                    {
+                        "clause_id": str(gt_evs[k]["clause_id"]),
+                        "start_sec": float(sp_sec[k, 0]),
+                        "end_sec": float(sp_sec[k, 1]),
+                        "status": "supported",
+                    }
+                    for k in range(k_ev)
+                ]
+                ok, m_cnt, _ = _check_candidate_full_chain(gt_evs, order_pairs, pred_dicts, tiou_threshold=0.5)
+                total_q += 1
+                ev_tot += k_ev
+                ev_hits += m_cnt
+                chain_hits += int(ok)
+                if k_ev >= 4:
+                    k4_tot += 1
+                    k4_hits += int(ok)
+
+    return {
+        "val_2d_loss": round(loss_sum / max(1, n_batches), 6),
+        "val_2d_chain_hit_at_1": round(chain_hits / max(1, total_q), 6),
+        "val_2d_pe": round(ev_hits / max(1, ev_tot), 6),
+        "val_2d_k4_hit_at_1": round(k4_hits / max(1, k4_tot), 6),
+    }
+
+
+def _train_span2d_head_seed(
+    ckpt_in: Path,
+    ckpt_out: Path,
+    tr_buckets: Mapping[int, Mapping[str, Any]],
+    va_buckets: Mapping[int, Mapping[str, Any]],
+    *,
+    seed: int = 42,
+    epochs: int = 10,
+    batch_size: int = 32,
+    bk_cap: int = 192,
+    lr: float = 1e-3,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Train only `span2d_*` parameters while keeping the axial backbone & 1D heads frozen."""
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    model = load_vpg_checkpoint(ckpt_in, device=device)
+
+    trainable_params: list[torch.nn.Parameter] = []
+    for name, param in model.named_parameters():
+        is_s2d = name.startswith("span2d_")
+        param.requires_grad_(is_s2d)
+        if is_s2d:
+            trainable_params.append(param)
+    if not trainable_params:
+        raise RuntimeError(f"No span2d_* parameters found in checkpoint {ckpt_in}")
+
+    opt = torch.optim.AdamW(trainable_params, lr=float(lr), weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, int(epochs)))
+    pos_w = torch.tensor(4.0, device=device)
+
+    base_val = _eval_span2d_packed(model, va_buckets, device=device)
+    best_score = base_val["val_2d_chain_hit_at_1"] + 0.30 * base_val["val_2d_pe"]
+    best_report = {"seed": seed, "source_ckpt": ckpt_in.name, "best_epoch": 0, **base_val}
+    save_vpg_checkpoint(model, ckpt_out, extra_meta=best_report)
+    print(
+        f"[span2d] {ckpt_in.name} init loss={base_val['val_2d_loss']:.4f} "
+        f"2d_chain={base_val['val_2d_chain_hit_at_1']:.4f} 2d_pe={base_val['val_2d_pe']:.4f} "
+        f"2d_k4={base_val['val_2d_k4_hit_at_1']:.4f}",
+        flush=True,
+    )
+
+    for ep in range(int(epochs)):
+        model.eval()
+        batches: list[tuple[int, torch.Tensor]] = []
+        for k_ev, bk in tr_buckets.items():
+            eff_bs = max(8, min(batch_size, int(bk_cap) // max(1, k_ev)))
+            perm = rng.permutation(int(bk["count"]))
+            for st in range(0, len(perm), eff_bs):
+                batches.append((k_ev, torch.from_numpy(perm[st : st + eff_bs]).to(dtype=torch.long)))
+        b_ord = rng.permutation(len(batches))
+        ep_loss = 0.0
+
+        for bi in b_ord:
+            k_ev, idx = batches[int(bi)]
+            batch = _slice_gpu_batch(tr_buckets[k_ev], idx, augment=False, target_device=device)
+            opt.zero_grad(set_to_none=True)
+            with torch.no_grad():
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    out = model(
+                        frame_embs=batch["frame_embs"],
+                        clause_embs=batch["clause_embs"],
+                        pts_sec=batch["pts_sec"],
+                        duration_sec=batch["duration_sec"],
+                        word_shares=batch["word_shares"],
+                        rel_ids=batch["rel_ids"],
+                    )
+            grid_det = out["grid"].detach().float()
+            tau_det = out["tau"].detach().float()
+            tiou_l, p05_l, ta, tb = model.predict_2d_span_maps(grid_det, tau_det)
+            y_iou = _compute_2d_gt_iou(tau_det, batch["gt_spans"].float(), ta, tb)
+            y_p05 = (y_iou >= 0.5).float()
+            loss = F.binary_cross_entropy_with_logits(tiou_l.float(), y_iou) + 0.4 * F.binary_cross_entropy_with_logits(
+                p05_l.float(), y_p05, pos_weight=pos_w
+            )
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+            opt.step()
+            ep_loss += float(loss.detach().item())
+
+        sched.step()
+        val_m = _eval_span2d_packed(model, va_buckets, device=device)
+        sel = val_m["val_2d_chain_hit_at_1"] + 0.30 * val_m["val_2d_pe"]
+        print(
+            f"[span2d] {ckpt_in.name} ep={ep+1}/{epochs} tr_loss={ep_loss/max(1,len(b_ord)):.4f} "
+            f"val_loss={val_m['val_2d_loss']:.4f} 2d_chain={val_m['val_2d_chain_hit_at_1']:.4f} "
+            f"2d_pe={val_m['val_2d_pe']:.4f} 2d_k4={val_m['val_2d_k4_hit_at_1']:.4f}",
+            flush=True,
+        )
+        if sel > best_score:
+            best_score = sel
+            best_report = {"seed": seed, "source_ckpt": ckpt_in.name, "best_epoch": ep + 1, **val_m}
+            save_vpg_checkpoint(model, ckpt_out, extra_meta=best_report)
+
+    return best_report
+
+
+@torch.no_grad()
 def _hybrid_dp_localize(
     grounder: JointVPGTransformerGrounder,
     ts: np.ndarray,
@@ -1186,6 +1374,7 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--rl-posttrain", action="store_true")
     parser.add_argument("--rl-epochs", type=int, default=8)
+    parser.add_argument("--train-span2d-only", action="store_true", help="Freeze axial VPG and train only span2d_head from --init-from-dir.")
     parser.add_argument("--skip-train", action="store_true")
     parser.add_argument("--extra-model-dirs", default="")
     parser.add_argument("--eval-split", default="tune", choices=("tune", "valid_confirm"))
@@ -1243,43 +1432,67 @@ def main() -> None:
             torch.cuda.reset_peak_memory_stats(0)
 
         seed_reports = []
-        for s in seeds:
-            rep = _train_single_seed(
-                s,
-                tr_buckets,
-                va_buckets,
-                out_dir,
-                epochs=args.epochs,
-                batch_size=args.batch_size,
-                d_model=args.d_model,
-                d_grid=args.d_grid,
-                n_heads=args.n_heads,
-                n_enc_layers=args.n_enc_layers,
-                n_dec_layers=args.n_dec_layers,
-                dropout=args.dropout,
-                weight_decay=args.weight_decay,
-                min_span_dur=args.min_span_dur,
-                adapter_bottleneck=args.adapter_bottleneck,
-                peak_window_radius=args.peak_window_radius,
-                use_relation_prior=args.use_relation_prior,
-                use_motion_tokens=args.use_motion_tokens,
-                multi_res_128=args.multi_res_128,
-                use_ccl=args.use_ccl,
-                ccl_weight=args.ccl_weight,
-                use_2d_aux=args.use_2d_aux,
-                bk_cap=args.bk_cap,
-                neg_every=args.neg_every,
-                lr=args.lr,
-                device=device,
-                init_from_dir=args.init_from_dir,
-                override_peak_radius=args.override_peak_radius,
-                dur_loss_weight=args.dur_loss_weight,
-                dur_w_over=args.dur_w_over,
-                dur_w_under=args.dur_w_under,
-                sharp_targets=args.sharp_targets,
-            )
-            seed_reports.append(rep)
-            _free_cuda()
+        if args.train_span2d_only:
+            if args.init_from_dir is None:
+                raise ValueError("--train-span2d-only requires --init-from-dir pointing to existing checkpoints")
+            init_dir = Path(args.init_from_dir)
+            if init_dir.resolve() == out_dir.resolve():
+                raise ValueError("--out-dir must differ from --init-from-dir so source checkpoints are never overwritten")
+            for s in seeds:
+                src_ckpt = init_dir / f"vpg_transformer_s{s}.pt"
+                dst_ckpt = out_dir / f"vpg_transformer_s{s}.pt"
+                rep = _train_span2d_head_seed(
+                    src_ckpt,
+                    dst_ckpt,
+                    tr_buckets,
+                    va_buckets,
+                    seed=s,
+                    epochs=args.epochs,
+                    batch_size=args.batch_size,
+                    bk_cap=args.bk_cap,
+                    lr=args.lr,
+                    device=device,
+                )
+                seed_reports.append(rep)
+                _free_cuda()
+        else:
+            for s in seeds:
+                rep = _train_single_seed(
+                    s,
+                    tr_buckets,
+                    va_buckets,
+                    out_dir,
+                    epochs=args.epochs,
+                    batch_size=args.batch_size,
+                    d_model=args.d_model,
+                    d_grid=args.d_grid,
+                    n_heads=args.n_heads,
+                    n_enc_layers=args.n_enc_layers,
+                    n_dec_layers=args.n_dec_layers,
+                    dropout=args.dropout,
+                    weight_decay=args.weight_decay,
+                    min_span_dur=args.min_span_dur,
+                    adapter_bottleneck=args.adapter_bottleneck,
+                    peak_window_radius=args.peak_window_radius,
+                    use_relation_prior=args.use_relation_prior,
+                    use_motion_tokens=args.use_motion_tokens,
+                    multi_res_128=args.multi_res_128,
+                    use_ccl=args.use_ccl,
+                    ccl_weight=args.ccl_weight,
+                    use_2d_aux=args.use_2d_aux,
+                    bk_cap=args.bk_cap,
+                    neg_every=args.neg_every,
+                    lr=args.lr,
+                    device=device,
+                    init_from_dir=args.init_from_dir,
+                    override_peak_radius=args.override_peak_radius,
+                    dur_loss_weight=args.dur_loss_weight,
+                    dur_w_over=args.dur_w_over,
+                    dur_w_under=args.dur_w_under,
+                    sharp_targets=args.sharp_targets,
+                )
+                seed_reports.append(rep)
+                _free_cuda()
 
         if args.rl_posttrain:
             rl_dir = out_dir / "rl"

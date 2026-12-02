@@ -699,5 +699,241 @@ def test_joint_vpg_grounder_median_and_gated_overlap_decoding() -> None:
     )
 
 
+def test_seed_consensus_scores_and_multiscale_fusion_prefers_tighter_agreement() -> None:
+    from videntra.localization.vpg_transformer import (
+        compute_seed_consensus_scores,
+        fuse_multiscale_event_chains,
+    )
+    from videntra.retrieval.alignment import EventChainLocalizationResult, EventSpanPrediction
+
+    seed_spans = [
+        np.array([[10.0, 20.0], [30.0, 40.0]], dtype=np.float64),
+        np.array([[10.5, 20.5], [25.0, 60.0]], dtype=np.float64),
+        np.array([[9.8, 19.8], [48.0, 72.0]], dtype=np.float64),
+    ]
+    cons = compute_seed_consensus_scores(seed_spans)
+    assert cons.shape == (2,)
+    assert float(cons[0]) > 0.85
+    assert float(cons[1]) < 0.35
+
+    coarse = EventChainLocalizationResult(
+        total_score=1.5,
+        avg_score=0.75,
+        reverse_avg_score=0.0,
+        directional_order_margin=0.1,
+        spans=(
+            EventSpanPrediction("e0", "a", "start", 10.0, 20.0, 0, 15.0, 0, 1, 0.8, "supported"),
+            EventSpanPrediction("e1", "b", "before", 30.0, 60.0, 2, 45.0, 2, 3, 0.7, "supported"),
+        ),
+        overall_start_sec=10.0,
+        overall_end_sec=60.0,
+        all_supported=True,
+    )
+    fine = EventChainLocalizationResult(
+        total_score=1.5,
+        avg_score=0.75,
+        reverse_avg_score=0.0,
+        directional_order_margin=0.1,
+        spans=(
+            EventSpanPrediction("e0", "a", "start", 6.0, 34.0, 0, 20.0, 0, 1, 0.8, "supported"),
+            EventSpanPrediction("e1", "b", "before", 42.0, 50.0, 2, 46.0, 2, 3, 0.7, "supported"),
+        ),
+        overall_start_sec=6.0,
+        overall_end_sec=50.0,
+        all_supported=True,
+    )
+    fused = fuse_multiscale_event_chains(
+        coarse,
+        fine,
+        coarse_consensus=[0.95, 0.20],
+        fine_consensus=[0.20, 0.95],
+        duration_sec=80.0,
+        temp=6.0,
+        base_fine_weight=0.5,
+    )
+    # Clause 0 leans toward coarse [10, 20]; Clause 1 leans toward fine [42, 50]
+    assert abs(fused.spans[0].start_sec - 10.0) < abs(fused.spans[0].start_sec - 6.0)
+    assert abs(fused.spans[0].end_sec - 20.0) < abs(fused.spans[0].end_sec - 34.0)
+    assert abs(fused.spans[1].start_sec - 42.0) < abs(fused.spans[1].start_sec - 30.0)
+    assert abs(fused.spans[1].end_sec - 50.0) < abs(fused.spans[1].end_sec - 60.0)
+    assert 0.0 <= fused.spans[0].start_sec <= fused.spans[1].start_sec
+
+
+def test_lean_vpg_cascade_c2f_multiscale_fusion_flag(tmp_path: Path) -> None:
+    import json
+    import faiss
+    from videntra.localization.vpg_transformer import CrossModalVPGTransformer, save_vpg_checkpoint
+    from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
+
+    vpg_dir = tmp_path / "vpg_c2f_fuse"
+    for seed in (42, 102):
+        torch.manual_seed(seed)
+        mdl = CrossModalVPGTransformer(
+            backbone_dims={"pe_bigg": 16, "pe_l": 12, "sig400": 8},
+            d_model=32,
+            d_grid=32,
+            n_heads=4,
+            n_dec_layers=2,
+            use_relation_prior=True,
+            use_motion_tokens=True,
+        )
+        save_vpg_checkpoint(mdl, vpg_dir / f"vpg_transformer_s{seed}.pt")
+
+    mb_48 = tmp_path / "mb_48"
+    mb_128 = tmp_path / "mb_128"
+    mb_48.mkdir(parents=True, exist_ok=True)
+    mb_128.mkdir(parents=True, exist_ok=True)
+    clauses = ["man enters", "man sits", "man drinks"]
+    (mb_48 / "text_vocab.json").write_text(
+        json.dumps([{"text_id": f"t_{i}", "text": t} for i, t in enumerate(clauses)]),
+        encoding="utf-8",
+    )
+    rng = np.random.default_rng(109)
+    t_pb = rng.normal(size=(3, 16)).astype(np.float32)
+    t_pl = rng.normal(size=(3, 12)).astype(np.float32)
+    t_sg = rng.normal(size=(3, 8)).astype(np.float32)
+    for root, n_f, sc_noise in ((mb_48, 16, 0.2), (mb_128, 32, 1.0)):
+        np.savez(
+            root / "shard_s000.npz",
+            video_item_ids=np.array(["full::v_a", "full::v_b"]),
+            video_frame_counts=np.array([n_f, n_f], dtype=np.int32),
+            video_durations_sec=np.array([40.0, 45.0], dtype=np.float32),
+            video_frame_ordinals=np.stack([np.arange(n_f, dtype=np.int32), np.arange(n_f, dtype=np.int32)]),
+            video_frame_pts_sec=np.stack([
+                np.linspace(0.5, 39.5, n_f, dtype=np.float32),
+                np.linspace(0.5, 44.5, n_f, dtype=np.float32),
+            ]),
+            text_ids=np.array([f"t_{i}" for i in range(3)]),
+            pe_bigg_frames=rng.normal(scale=sc_noise, size=(2 * n_f, 16)).astype(np.float32),
+            pe_l_frames=rng.normal(scale=sc_noise, size=(2 * n_f, 12)).astype(np.float32),
+            sig400_frames=rng.normal(scale=sc_noise, size=(2 * n_f, 8)).astype(np.float32),
+            pe_bigg_texts=t_pb,
+            pe_l_texts=t_pl,
+            sig400_texts=t_sg,
+        )
+
+    def _run_pipe(fuse_flag: bool):
+        pipe = UnifiedMultimodalSearchPipeline(
+            lazy_load=True,
+            rules_only=True,
+            device="cpu",
+            enable_grounder_v2=True,
+            grounder_v2_dir=vpg_dir,
+            multibackbone_features_dir=mb_48,
+            multibackbone_dense128_dir=mb_128,
+            lean_vpg_cascade=True,
+            coarse_to_fine_top_k=2,
+            c2f_multiscale_fusion=fuse_flag,
+            c2f_fusion_temp=4.0,
+            c2f_base_fine_weight=0.5,
+            grounder_vpg_rerank_weight=0.35,
+            grounder_vpg_alpha=0.25,
+        )
+        raw_768 = rng.normal(size=(4, 768)).astype(np.float32)
+        raw_768 /= np.linalg.norm(raw_768, axis=1, keepdims=True)
+        aug_864 = np.zeros((4, 864), dtype=np.float32)
+        aug_864[:, :768] = raw_768
+        pipe.all_embeddings = raw_768
+        pipe.augmented_embeddings = aug_864
+        pipe.index = faiss.IndexFlatIP(768); pipe.index.add(raw_768)
+        pipe.aug_index = faiss.IndexFlatIP(864); pipe.aug_index.add(aug_864)
+        pipe.keyframe_map = {
+            0: {"video_id": "v_a", "pts_time": 1.0, "source_frame_index": 0},
+            1: {"video_id": "v_a", "pts_time": 20.0, "source_frame_index": 20},
+            2: {"video_id": "v_b", "pts_time": 1.0, "source_frame_index": 0},
+            3: {"video_id": "v_b", "pts_time": 22.0, "source_frame_index": 22},
+        }
+        pipe.video_keyframes = {
+            "v_a": [{"faiss_id": 0, "pts_time": 1.0, "source_frame_index": 0}, {"faiss_id": 1, "pts_time": 20.0, "source_frame_index": 20}],
+            "v_b": [{"faiss_id": 2, "pts_time": 1.0, "source_frame_index": 0}, {"faiss_id": 3, "pts_time": 22.0, "source_frame_index": 22}],
+        }
+        pipe.video_durations = {"v_a": 40.0, "v_b": 45.0}
+        pipe.encode_texts = lambda texts, **kw: np.tile(raw_768[0:1], (len(texts), 1))  # type: ignore[method-assign]
+        return pipe.search_with_metadata(snapshot_id="s", query="man enters. man sits. man drinks.", top_k=5, mode="accurate")
+
+    res_no = _run_pipe(False)
+    res_fuse = _run_pipe(True)
+    sp_no = res_no["moments"][0].event_spans
+    sp_fuse = res_fuse["moments"][0].event_spans
+    assert any(abs(a["start_sec"] - b["start_sec"]) > 1e-3 or abs(a["end_sec"] - b["end_sec"]) > 1e-3 for a, b in zip(sp_no, sp_fuse))
+
+
+def test_refine_spans_with_2d_iou_map_snaps_hedged_span_and_preserves_confident_span() -> None:
+    from videntra.localization.vpg_transformer import refine_spans_with_2d_iou_map
+
+    m_v = 10
+    dur = 100.0
+    ts = np.linspace(5.0, 95.0, m_v, dtype=np.float64)
+    ta, tb = np.triu_indices(m_v)
+    n_s = len(ta)
+    reg_spans = np.array([[10.0, 60.0], [70.0, 90.0]], dtype=np.float64)
+
+    tiou_2d = np.full((2, n_s), 0.15, dtype=np.float64)
+    p05_2d = np.full((2, n_s), 0.10, dtype=np.float64)
+
+    # Event 0: hedged reg span (bin 1..5 -> ~[10,60]) has low 2D score (0.20), while tight bin (2,2 -> [20,30]) has high score (0.88)
+    idx_reg0 = int(np.where((ta == 1) & (tb == 5))[0][0])
+    idx_tight0 = int(np.where((ta == 2) & (tb == 2))[0][0])
+    tiou_2d[0, idx_reg0] = 0.25; p05_2d[0, idx_reg0] = 0.15
+    tiou_2d[0, idx_tight0] = 0.90; p05_2d[0, idx_tight0] = 0.86
+
+    # Event 1: reg span (bin 7..8 -> ~[70,90]) already has high score (0.80), best cell (0.84) gain <= 0.10 -> preserve reg span
+    idx_reg1 = int(np.where((ta == 7) & (tb == 8))[0][0])
+    idx_other1 = int(np.where((ta == 6) & (tb == 9))[0][0])
+    tiou_2d[1, idx_reg1] = 0.82; p05_2d[1, idx_reg1] = 0.78
+    tiou_2d[1, idx_other1] = 0.85; p05_2d[1, idx_other1] = 0.83
+
+    refined = refine_spans_with_2d_iou_map(
+        reg_spans, tiou_2d, p05_2d, ta, tb, ts, dur, gain_thresh=0.10, blend_alpha=1.0
+    )
+    assert refined[0, 1] - refined[0, 0] < 20.0
+    assert abs(float(refined[0, 0]) - 20.0) <= 5.0
+    assert abs(float(refined[0, 1]) - 30.0) <= 5.0
+    assert refined[1, 0] == pytest.approx(70.0, abs=1e-4)
+    assert refined[1, 1] == pytest.approx(90.0, abs=1e-4)
+    assert 0.0 <= refined[0, 0] <= refined[1, 0] and refined[1, 1] <= dur
+
+    dp_spans = refine_spans_with_2d_iou_map(
+        reg_spans, tiou_2d, p05_2d, ta, tb, ts, dur, use_pairwise_dp=True, blend_alpha=1.0
+    )
+    assert dp_spans.shape == (2, 2)
+    assert 0.0 <= dp_spans[0, 0] <= dp_spans[1, 0] and dp_spans[1, 1] <= dur
+    assert np.all(dp_spans[:, 1] - dp_spans[:, 0] >= 0.5)
+
+
+def test_joint_vpg_grounder_span2d_gated_mode_parity() -> None:
+    dims = {"sig400": 64}
+    batch = _make_synthetic_inputs(k_events=3, m_frames=32, backbone_dims=dims, seed=88)
+    models = []
+    for seed in (10, 20):
+        torch.manual_seed(seed)
+        models.append(CrossModalVPGTransformer(backbone_dims=dims, d_model=64, d_grid=32, n_heads=2, n_enc_layers=1, n_dec_layers=1))
+
+    ts_np = batch["pts_sec"][0].numpy().astype(np.float64)
+    dur_val = float(batch["duration_sec"][0].item())
+    f_np = {"sig400": batch["frame_embs"]["sig400"][0].numpy()}
+    c_np = {"sig400": batch["clause_embs"]["sig400"][0].numpy()}
+    cids = ["e0", "e1", "e2"]
+    txts = ["first event", "second event", "third event"]
+    rels = ["start", "before", "before"]
+
+    g_2d = JointVPGTransformerGrounder(
+        models, device="cpu", span2d_mode="gated", span2d_gain_thresh=0.0, span2d_blend=1.0
+    )
+    r_single, _ = g_2d.localize_with_score(ts_np, dur_val, f_np, c_np, clause_ids=cids, clause_texts=txts, relations_to_prev=rels)
+    r_batch, _, _ = g_2d.localize_batch_with_signals(
+        [{"timestamps_sec": ts_np, "duration_sec": dur_val, "frame_embeddings_by_backbone": f_np}],
+        c_np,
+        clause_ids=cids,
+        clause_texts=txts,
+        relations_to_prev=rels,
+    )[0]
+    for s1, s2 in zip(r_single.spans, r_batch.spans):
+        assert s1.start_sec == pytest.approx(s2.start_sec, abs=1e-4)
+        assert s1.end_sec == pytest.approx(s2.end_sec, abs=1e-4)
+        assert 0.0 <= s1.start_sec < s1.end_sec <= dur_val
+
+
+
 
 

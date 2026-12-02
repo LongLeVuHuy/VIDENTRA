@@ -23,6 +23,8 @@ import torch.nn.functional as F
 from videntra.retrieval.alignment import (
     EventChainLocalizationResult,
     EventSpanPrediction,
+    _solve_pairwise_soft_dp,
+    _voronoi_frame_edges,
 )
 
 RELATION_TO_ID: dict[str, int] = {
@@ -1067,6 +1069,170 @@ def resolve_adjacent_span_overlaps(
     return enforce_monotonic_start_order(arr, dur, min_dur_sec=min_dur_sec)
 
 
+def compute_seed_consensus_scores(seed_spans_list: Sequence[np.ndarray]) -> np.ndarray:
+    """Compute per-clause mean pairwise 1D tIoU across ensemble seeds (`(K,)` or `(B, K)`)."""
+    if not seed_spans_list:
+        raise ValueError("seed_spans_list must be non-empty")
+    arr = np.asarray(seed_spans_list, dtype=np.float64)
+    if arr.shape[0] <= 1:
+        return np.ones(arr.shape[1:-1], dtype=np.float64)
+    n_seeds = int(arr.shape[0])
+    pair_sum = np.zeros(arr.shape[1:-1], dtype=np.float64)
+    pair_cnt = 0
+    for i in range(n_seeds):
+        si, ei = arr[i, ..., 0], arr[i, ..., 1]
+        di = np.maximum(1e-6, ei - si)
+        for j in range(i + 1, n_seeds):
+            sj, ej = arr[j, ..., 0], arr[j, ..., 1]
+            dj = np.maximum(1e-6, ej - sj)
+            inter = np.maximum(0.0, np.minimum(ei, ej) - np.maximum(si, sj))
+            union = np.maximum(1e-6, di + dj - inter)
+            pair_sum += inter / union
+            pair_cnt += 1
+    return pair_sum / float(max(1, pair_cnt))
+
+
+def fuse_multiscale_event_chains(
+    coarse: EventChainLocalizationResult,
+    fine: EventChainLocalizationResult,
+    *,
+    coarse_consensus: Sequence[float] | np.ndarray,
+    fine_consensus: Sequence[float] | np.ndarray,
+    duration_sec: float,
+    temp: float = 4.0,
+    base_fine_weight: float = 0.5,
+    k4_fine_bonus: float = 0.0,
+    min_dur_sec: float = 0.5,
+) -> EventChainLocalizationResult:
+    """Fuse coarse (48f) and fine (128f) spans per clause weighted by seed consensus."""
+    k_ev = len(fine.spans)
+    if k_ev == 0 or len(coarse.spans) != k_ev:
+        return fine
+    c_cons = np.asarray(coarse_consensus, dtype=np.float64)
+    f_cons = np.asarray(fine_consensus, dtype=np.float64)
+    dur = max(float(min_dur_sec) + 0.1, float(duration_sec))
+    bias = float(base_fine_weight) + (float(k4_fine_bonus) if k_ev >= 4 else 0.0)
+    bias = float(np.clip(bias, 1e-4, 1.0 - 1e-4))
+    logit_bias = float(np.log(bias / (1.0 - bias)))
+
+    raw_spans = np.zeros((k_ev, 2), dtype=np.float64)
+    for k in range(k_ev):
+        diff = float(f_cons[k] - c_cons[k]) if (k < len(f_cons) and k < len(c_cons)) else 0.0
+        w_f = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, float(temp) * diff + logit_bias))))
+        sc, ec = float(coarse.spans[k].start_sec), float(coarse.spans[k].end_sec)
+        sf, ef = float(fine.spans[k].start_sec), float(fine.spans[k].end_sec)
+        raw_spans[k, 0] = (1.0 - w_f) * sc + w_f * sf
+        raw_spans[k, 1] = (1.0 - w_f) * ec + w_f * ef
+
+    proj = enforce_monotonic_start_order(raw_spans, dur, min_dur_sec=min_dur_sec)
+    new_spans: list[EventSpanPrediction] = []
+    for k, sp_f in enumerate(fine.spans):
+        st_s, et_s = round(float(proj[k, 0]), 4), round(float(proj[k, 1]), 4)
+        new_spans.append(
+            EventSpanPrediction(
+                clause_id=sp_f.clause_id,
+                clause_text=sp_f.clause_text,
+                relation_to_prev=sp_f.relation_to_prev,
+                start_sec=st_s,
+                end_sec=et_s,
+                anchor_index=sp_f.anchor_index,
+                anchor_sec=round(0.5 * (st_s + et_s), 4),
+                start_frame_index=sp_f.start_frame_index,
+                end_frame_index=sp_f.end_frame_index,
+                score=float(0.5 * (coarse.spans[k].score + sp_f.score)),
+                status=sp_f.status,
+            )
+        )
+    overall_s = min(sp.start_sec for sp in new_spans)
+    overall_e = max(sp.end_sec for sp in new_spans)
+    scores = [sp.score for sp in new_spans]
+    return EventChainLocalizationResult(
+        total_score=float(sum(scores)),
+        avg_score=float(np.mean(scores)),
+        reverse_avg_score=fine.reverse_avg_score,
+        directional_order_margin=fine.directional_order_margin,
+        spans=tuple(new_spans),
+        overall_start_sec=overall_s,
+        overall_end_sec=overall_e,
+        all_supported=all(sp.status == "supported" for sp in new_spans),
+    )
+
+
+def refine_spans_with_2d_iou_map(
+    reg_spans_sec: np.ndarray,
+    tiou_2d_probs: np.ndarray,
+    p05_2d_probs: np.ndarray,
+    ta: np.ndarray,
+    tb: np.ndarray,
+    timestamps_sec: np.ndarray | Sequence[float],
+    duration_sec: float,
+    *,
+    gain_thresh: float = 0.10,
+    blend_alpha: float = 1.0,
+    p05_weight: float = 0.5,
+    use_pairwise_dp: bool = False,
+    max_ov_ratio: float = 0.50,
+    min_dur_sec: float = 0.5,
+) -> np.ndarray:
+    """Refine continuous `(K, 2)` span predictions using IoU-aware 2D upper-triangular quality maps."""
+    reg = np.asarray(reg_spans_sec, dtype=np.float64)
+    k_ev = int(reg.shape[0]) if reg.ndim == 2 else 0
+    dur = max(float(min_dur_sec) + 0.1, float(duration_sec))
+    ts = np.asarray(timestamps_sec, dtype=np.float64)
+    m_v = int(ts.size)
+    if k_ev == 0 or m_v == 0:
+        return enforce_monotonic_start_order(reg, dur, min_dur_sec=min_dur_sec)
+
+    t2d = np.asarray(tiou_2d_probs, dtype=np.float64)
+    p05 = np.asarray(p05_2d_probs, dtype=np.float64)
+    ta_i = np.asarray(ta, dtype=np.int64)
+    tb_i = np.asarray(tb, dtype=np.int64)
+    if t2d.shape != (k_ev, ta_i.size) or p05.shape != (k_ev, ta_i.size) or ta_i.size == 0:
+        return enforce_monotonic_start_order(reg, dur, min_dur_sec=min_dur_sec)
+
+    pw = float(np.clip(p05_weight, 0.0, 1.0))
+    q = (1.0 - pw) * t2d + pw * p05
+    alpha = float(np.clip(blend_alpha, 0.0, 1.0))
+    le_l, re_l = _voronoi_frame_edges(ts.tolist(), v_dur_sec=dur)
+    le = np.asarray(le_l, dtype=np.float64)
+    re = np.asarray(re_l, dtype=np.float64)
+    cell_starts = le[ta_i]
+    cell_ends = np.maximum(cell_starts + float(min_dur_sec), re[tb_i])
+
+    out = reg.copy()
+    if use_pairwise_dp:
+        emit = np.full((k_ev, m_v, m_v), -1e4, dtype=np.float64)
+        emit[:, ta_i, tb_i] = q
+        dp_res = _solve_pairwise_soft_dp(
+            emit,
+            timestamps_sec=ts.tolist(),
+            v_dur_sec=dur,
+            use_pts_space=True,
+            max_ov_ratio=float(max_ov_ratio),
+        )
+        if dp_res is not None:
+            _, idxs = dp_res
+            for k, (a_k, b_k) in enumerate(idxs):
+                ds = float(le[a_k])
+                de = max(ds + float(min_dur_sec), float(re[b_k]))
+                out[k, 0] = (1.0 - alpha) * float(reg[k, 0]) + alpha * ds
+                out[k, 1] = (1.0 - alpha) * float(reg[k, 1]) + alpha * de
+        return enforce_monotonic_start_order(out, dur, min_dur_sec=min_dur_sec)
+
+    for k in range(k_ev):
+        rs, re_val = float(reg[k, 0]), float(reg[k, 1])
+        inter = np.maximum(0.0, np.minimum(re_val, cell_ends) - np.maximum(rs, cell_starts))
+        union = np.maximum(1e-6, (re_val - rs) + (cell_ends - cell_starts) - inter)
+        dist2 = (cell_starts - rs) ** 2 + (cell_ends - re_val) ** 2
+        reg_idx = int(np.argmax((inter / union) - 1e-6 * dist2))
+        best_idx = int(np.argmax(q[k]))
+        if float(q[k, best_idx] - q[k, reg_idx]) > float(gain_thresh):
+            out[k, 0] = (1.0 - alpha) * rs + alpha * float(cell_starts[best_idx])
+            out[k, 1] = (1.0 - alpha) * re_val + alpha * float(cell_ends[best_idx])
+
+    return enforce_monotonic_start_order(out, dur, min_dur_sec=min_dur_sec)
+
+
 def save_vpg_checkpoint(
     model: CrossModalVPGTransformer,
     path: str | Path,
@@ -1132,20 +1298,31 @@ class JointVPGTransformerGrounder:
         span_agg: str = "mean",
         overlap_trim_alpha: float = 0.0,
         overlap_coactive_thresh: float = 0.55,
+        span2d_mode: str = "off",
+        span2d_gain_thresh: float = 0.10,
+        span2d_blend: float = 1.0,
     ) -> None:
         if not models:
             raise ValueError("JointVPGTransformerGrounder requires at least one model")
         agg = str(span_agg).strip().lower()
         if agg not in ("mean", "median"):
             raise ValueError(f"Unsupported span_agg={span_agg!r}; expected 'mean' or 'median'")
+        s2d = str(span2d_mode).strip().lower()
+        if s2d not in ("off", "gated", "dp"):
+            raise ValueError(f"Unsupported span2d_mode={span2d_mode!r}; expected 'off', 'gated', or 'dp'")
         self.device = torch.device(device)
         self.models = [m.to(self.device).eval() for m in models]
         self.apply_order_projection = bool(apply_order_projection)
         self.span_agg = agg
         self.overlap_trim_alpha = float(overlap_trim_alpha)
         self.overlap_coactive_thresh = float(overlap_coactive_thresh)
+        self.span2d_mode = s2d
+        self.span2d_gain_thresh = float(span2d_gain_thresh)
+        self.span2d_blend = float(span2d_blend)
         self.backbone_names = self.models[0].backbone_names
         self.last_boundary_precision: float = 0.0
+        self.last_seed_consensus: np.ndarray | None = None
+        self.last_batch_seed_consensus: list[np.ndarray] = []
 
     @classmethod
     def from_dir(
@@ -1157,6 +1334,9 @@ class JointVPGTransformerGrounder:
         span_agg: str = "mean",
         overlap_trim_alpha: float = 0.0,
         overlap_coactive_thresh: float = 0.55,
+        span2d_mode: str = "off",
+        span2d_gain_thresh: float = 0.10,
+        span2d_blend: float = 1.0,
     ) -> "JointVPGTransformerGrounder":
         return cls.from_dirs(
             [model_dir],
@@ -1165,6 +1345,9 @@ class JointVPGTransformerGrounder:
             span_agg=span_agg,
             overlap_trim_alpha=overlap_trim_alpha,
             overlap_coactive_thresh=overlap_coactive_thresh,
+            span2d_mode=span2d_mode,
+            span2d_gain_thresh=span2d_gain_thresh,
+            span2d_blend=span2d_blend,
         )
 
     @classmethod
@@ -1177,6 +1360,9 @@ class JointVPGTransformerGrounder:
         span_agg: str = "mean",
         overlap_trim_alpha: float = 0.0,
         overlap_coactive_thresh: float = 0.55,
+        span2d_mode: str = "off",
+        span2d_gain_thresh: float = 0.10,
+        span2d_blend: float = 1.0,
     ) -> "JointVPGTransformerGrounder":
         ckpts: list[Path] = []
         for md in model_dirs:
@@ -1192,6 +1378,9 @@ class JointVPGTransformerGrounder:
             span_agg=span_agg,
             overlap_trim_alpha=overlap_trim_alpha,
             overlap_coactive_thresh=overlap_coactive_thresh,
+            span2d_mode=span2d_mode,
+            span2d_gain_thresh=span2d_gain_thresh,
+            span2d_blend=span2d_blend,
         )
 
     def _aggregate_seed_spans(self, seed_spans: Sequence[np.ndarray]) -> np.ndarray:
@@ -1252,10 +1441,33 @@ class JointVPGTransformerGrounder:
         eff_ords: Sequence[int],
         *,
         inside_probs: np.ndarray | None = None,
+        tiou_2d_probs: np.ndarray | None = None,
+        p05_2d_probs: np.ndarray | None = None,
+        span2d_ta: np.ndarray | None = None,
+        span2d_tb: np.ndarray | None = None,
     ) -> EventChainLocalizationResult:
-        """Apply optional co-activation overlap trimming & PAVA order projection."""
+        """Apply optional 2D IoU refinement, co-activation overlap trimming & PAVA order projection."""
         m_v = len(ts)
         k_ev = len(eff_cids)
+        if (
+            self.span2d_mode != "off"
+            and tiou_2d_probs is not None
+            and p05_2d_probs is not None
+            and span2d_ta is not None
+            and span2d_tb is not None
+        ):
+            spans_sec = refine_spans_with_2d_iou_map(
+                spans_sec,
+                tiou_2d_probs,
+                p05_2d_probs,
+                span2d_ta,
+                span2d_tb,
+                ts,
+                dur,
+                gain_thresh=self.span2d_gain_thresh,
+                blend_alpha=self.span2d_blend,
+                use_pairwise_dp=(self.span2d_mode == "dp"),
+            )
         if self.overlap_trim_alpha > 0.0 and inside_probs is not None:
             spans_sec = resolve_adjacent_span_overlaps(
                 spans_sec,
@@ -1383,6 +1595,7 @@ class JointVPGTransformerGrounder:
             groups.setdefault((len(ts_it), bb_sig), []).append(idx)
 
         results: list[tuple[EventChainLocalizationResult, float, float] | None] = [None] * len(items)
+        batch_cons_out: list[np.ndarray | None] = [None] * len(items)
         n_m = float(len(self.models))
 
         for (m_v, bb_sig), grp_idxs in groups.items():
@@ -1398,6 +1611,11 @@ class JointVPGTransformerGrounder:
                         clause_texts=clause_texts,
                         relations_to_prev=relations_to_prev,
                         frame_ordinals=it.get("frame_ordinals"),
+                    )
+                    batch_cons_out[idx] = (
+                        self.last_seed_consensus.copy()
+                        if self.last_seed_consensus is not None
+                        else np.ones((k_ev,), dtype=np.float64)
                     )
                 continue
 
@@ -1421,6 +1639,10 @@ class JointVPGTransformerGrounder:
 
             seed_spans_list: list[np.ndarray] = []
             inside_prob_acc: np.ndarray | None = None
+            t2d_prob_acc: np.ndarray | None = None
+            p05_prob_acc: np.ndarray | None = None
+            ta_np: np.ndarray | None = None
+            tb_np: np.ndarray | None = None
             clause_score_acc = np.zeros((b_sz, k_ev), dtype=np.float64)
             vid_score_acc = np.zeros((b_sz,), dtype=np.float64)
             prec_acc = 0.0
@@ -1436,6 +1658,15 @@ class JointVPGTransformerGrounder:
                     rel_ids=rel_b,
                 )
                 seed_spans_list.append(out["pred_spans"].detach().cpu().numpy().astype(np.float64) * durs_arr)
+                if self.span2d_mode != "off":
+                    t2d_l, p05_l, ta_t, tb_t = mdl.predict_2d_span_maps(out["grid"], out["tau"])
+                    t2d_p = torch.sigmoid(t2d_l).detach().cpu().numpy().astype(np.float64)
+                    p05_p = torch.sigmoid(p05_l).detach().cpu().numpy().astype(np.float64)
+                    t2d_prob_acc = t2d_p if t2d_prob_acc is None else (t2d_prob_acc + t2d_p)
+                    p05_prob_acc = p05_p if p05_prob_acc is None else (p05_prob_acc + p05_p)
+                    if ta_np is None:
+                        ta_np = ta_t.detach().cpu().numpy()
+                        tb_np = tb_t.detach().cpu().numpy()
                 if self.overlap_trim_alpha > 0.0:
                     pin = torch.sigmoid(out["inside_logits"]).detach().cpu().numpy().astype(np.float64)
                     inside_prob_acc = pin if inside_prob_acc is None else (inside_prob_acc + pin)
@@ -1445,8 +1676,11 @@ class JointVPGTransformerGrounder:
                     prec_acc += float(out["boundary_precision"].mean().item())
 
             self.last_boundary_precision = float(prec_acc / n_m)
+            cons_batch = compute_seed_consensus_scores(seed_spans_list)
             spans_batch = self._aggregate_seed_spans(seed_spans_list)
             inside_probs_batch = (inside_prob_acc / n_m) if inside_prob_acc is not None else None
+            t2d_probs_batch = (t2d_prob_acc / n_m) if t2d_prob_acc is not None else None
+            p05_probs_batch = (p05_prob_acc / n_m) if p05_prob_acc is not None else None
             clause_scores_batch = clause_score_acc / n_m
             vid_scores_batch = vid_score_acc / n_m
 
@@ -1464,6 +1698,10 @@ class JointVPGTransformerGrounder:
                     eff_rels,
                     eff_ords,
                     inside_probs=(inside_probs_batch[bi] if inside_probs_batch is not None else None),
+                    tiou_2d_probs=(t2d_probs_batch[bi] if t2d_probs_batch is not None else None),
+                    p05_2d_probs=(p05_probs_batch[bi] if p05_probs_batch is not None else None),
+                    span2d_ta=ta_np,
+                    span2d_tb=tb_np,
                 )
                 sp_align = self._compute_span_align_score(
                     ts_list[bi],
@@ -1473,7 +1711,11 @@ class JointVPGTransformerGrounder:
                     self.backbone_names,
                 )
                 results[idx] = (res, float(vid_scores_batch[bi]), sp_align)
+                batch_cons_out[idx] = cons_batch[bi]
 
+        self.last_batch_seed_consensus = [
+            c if c is not None else np.ones((k_ev,), dtype=np.float64) for c in batch_cons_out
+        ]
         return [r for r in results if r is not None]
 
     @torch.no_grad()
@@ -1523,6 +1765,10 @@ class JointVPGTransformerGrounder:
 
         seed_spans_list: list[np.ndarray] = []
         inside_prob_acc: np.ndarray | None = None
+        t2d_prob_acc: np.ndarray | None = None
+        p05_prob_acc: np.ndarray | None = None
+        ta_np: np.ndarray | None = None
+        tb_np: np.ndarray | None = None
         clause_score_acc = np.zeros((k_ev,), dtype=np.float64)
         vid_score_acc = 0.0
         prec_acc = 0.0
@@ -1537,6 +1783,15 @@ class JointVPGTransformerGrounder:
                 rel_ids=rel_ids,
             )
             seed_spans_list.append(out["pred_spans"][0].detach().cpu().numpy().astype(np.float64) * dur)
+            if self.span2d_mode != "off":
+                t2d_l, p05_l, ta_t, tb_t = mdl.predict_2d_span_maps(out["grid"], out["tau"])
+                t2d_p = torch.sigmoid(t2d_l[0]).detach().cpu().numpy().astype(np.float64)
+                p05_p = torch.sigmoid(p05_l[0]).detach().cpu().numpy().astype(np.float64)
+                t2d_prob_acc = t2d_p if t2d_prob_acc is None else (t2d_prob_acc + t2d_p)
+                p05_prob_acc = p05_p if p05_prob_acc is None else (p05_prob_acc + p05_p)
+                if ta_np is None:
+                    ta_np = ta_t.detach().cpu().numpy()
+                    tb_np = tb_t.detach().cpu().numpy()
             if self.overlap_trim_alpha > 0.0:
                 pin = torch.sigmoid(out["inside_logits"][0]).detach().cpu().numpy().astype(np.float64)
                 inside_prob_acc = pin if inside_prob_acc is None else (inside_prob_acc + pin)
@@ -1547,8 +1802,11 @@ class JointVPGTransformerGrounder:
 
         n_m = float(len(self.models))
         self.last_boundary_precision = float(prec_acc / n_m)
+        self.last_seed_consensus = compute_seed_consensus_scores(seed_spans_list)
         spans_sec = self._aggregate_seed_spans(seed_spans_list)
         inside_probs = (inside_prob_acc / n_m) if inside_prob_acc is not None else None
+        t2d_probs = (t2d_prob_acc / n_m) if t2d_prob_acc is not None else None
+        p05_probs = (p05_prob_acc / n_m) if p05_prob_acc is not None else None
         clause_scores = clause_score_acc / n_m
         vid_score = vid_score_acc / n_m
 
@@ -1562,6 +1820,10 @@ class JointVPGTransformerGrounder:
             eff_rels,
             eff_ords,
             inside_probs=inside_probs,
+            tiou_2d_probs=t2d_probs,
+            p05_2d_probs=p05_probs,
+            span2d_ta=ta_np,
+            span2d_tb=tb_np,
         )
         return res, float(vid_score)
 

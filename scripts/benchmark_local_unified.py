@@ -466,6 +466,13 @@ def main() -> None:
     parser.add_argument("--multibackbone-dense128-dir", type=Path, default=None)
     parser.add_argument("--lean-vpg-cascade", action="store_true", default=False)
     parser.add_argument("--coarse-to-fine-top-k", type=int, default=0)
+    parser.add_argument("--c2f-multiscale-fusion", action="store_true", default=False)
+    parser.add_argument("--c2f-fusion-temp", type=float, default=4.0)
+    parser.add_argument("--c2f-base-fine-weight", type=float, default=0.5)
+    parser.add_argument("--c2f-k4-fine-bonus", type=float, default=0.0)
+    parser.add_argument("--span2d-mode", type=str, default="off", choices=("off", "gated", "dp"))
+    parser.add_argument("--span2d-gain-thresh", type=float, default=0.10)
+    parser.add_argument("--span2d-blend", type=float, default=1.0)
     parser.add_argument("--vlm-refine-weakest", action="store_true", default=False)
     parser.add_argument("--grounder-vpg-rerank-weight", type=float, default=0.0)
     parser.add_argument("--grounder-vpg-alpha", type=float, default=0.25)
@@ -560,6 +567,13 @@ def main() -> None:
         "multibackbone_dense128_dir": args.multibackbone_dense128_dir,
         "lean_vpg_cascade": bool(args.lean_vpg_cascade),
         "coarse_to_fine_top_k": int(args.coarse_to_fine_top_k),
+        "c2f_multiscale_fusion": bool(args.c2f_multiscale_fusion),
+        "c2f_fusion_temp": float(args.c2f_fusion_temp),
+        "c2f_base_fine_weight": float(args.c2f_base_fine_weight),
+        "c2f_k4_fine_bonus": float(args.c2f_k4_fine_bonus),
+        "span2d_mode": str(args.span2d_mode),
+        "span2d_gain_thresh": float(args.span2d_gain_thresh),
+        "span2d_blend": float(args.span2d_blend),
         "grounder_vpg_rerank_weight": float(args.grounder_vpg_rerank_weight),
         "grounder_vpg_alpha": float(args.grounder_vpg_alpha),
         "grounder_dp_rerank_weight": float(args.grounder_dp_rerank_weight),
