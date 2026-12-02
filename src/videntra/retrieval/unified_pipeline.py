@@ -641,6 +641,9 @@ class UnifiedMultimodalSearchPipeline:
         grounder_stage6_fallback_top_k: int = 5,
         lean_vpg_cascade: bool = False,
         multibackbone_dense128_dir: Path | str | None = None,
+        coarse_to_fine_top_k: int = 0,
+        vlm_refine_weakest: bool = False,
+        online_mb_text_encoder: Any | None = None,
         grounder_vpg_abrr_weight: float = 0.0,
     ):
         self.db_path = resolve_env_db_path(db_path)
@@ -913,6 +916,9 @@ class UnifiedMultimodalSearchPipeline:
         self.grounder_vpg_beta = float(grounder_vpg_beta)
         self.grounder_stage6_fallback_top_k = max(0, int(grounder_stage6_fallback_top_k))
         self.lean_vpg_cascade = bool(lean_vpg_cascade)
+        self.coarse_to_fine_top_k = max(0, int(coarse_to_fine_top_k))
+        self.vlm_refine_weakest = bool(vlm_refine_weakest)
+        self.online_mb_text_encoder = online_mb_text_encoder
         self.grounder_vpg_abrr_weight = float(grounder_vpg_abrr_weight)
         self.multibackbone_features_dir: Path | None = (
             Path(multibackbone_features_dir) if multibackbone_features_dir is not None else None
@@ -2069,6 +2075,36 @@ class UnifiedMultimodalSearchPipeline:
                 t_idxs.append(int(ti))
         return t_idxs, missing_clauses
 
+    def _resolve_or_encode_mb_clauses(
+        self,
+        mb: Mapping[str, Any],
+        sub_clauses: Sequence[str],
+    ) -> tuple[dict[str, np.ndarray] | None, tuple[str, ...], bool]:
+        """Resolve cached 3-BB clause vectors or fall back to online open-vocabulary encoding."""
+        t_idxs, missing_clauses = self._resolve_mb_clause_indices(mb, sub_clauses)
+        if not missing_clauses and len(t_idxs) >= 2:
+            tvecs = mb.get("tvecs") or {}
+            cl_embs = {b: tvecs[b][t_idxs] for b in ("pe_bigg", "pe_l", "sig400") if b in tvecs}
+            if cl_embs:
+                return cl_embs, tuple(cl_embs.keys()), False
+        if self.online_mb_text_encoder is not None and len(sub_clauses) >= 2:
+            try:
+                enc_map = self.online_mb_text_encoder.encode_clauses(sub_clauses)
+            except Exception as exc:
+                self._degraded_channels["online_mb_text_encode"] = str(exc)
+                return None, (), False
+            if enc_map:
+                fd_map = mb.get("frame_data") or {}
+                sample_fd = next(iter(fd_map.values()), {})
+                valid_map = {
+                    str(b): np.asarray(v, dtype=np.float32)
+                    for b, v in enc_map.items()
+                    if str(b) in sample_fd
+                }
+                if valid_map:
+                    return valid_map, tuple(valid_map.keys()), True
+        return None, (), False
+
     def _batch_localize_with_grounder_v2(
         self,
         cvids: Sequence[str],
@@ -2083,6 +2119,8 @@ class UnifiedMultimodalSearchPipeline:
         stage_tag: str = "stage2",
         mb_store_override: Mapping[str, Any] | None = None,
         fallback_mb_store: Mapping[str, Any] | None = None,
+        cl_embs_override: Mapping[str, np.ndarray] | None = None,
+        active_backbones: Sequence[str] | None = None,
     ) -> dict[str, EventChainLocalizationResult]:
         """Batch-localize multiple candidate videos in one GPU pass via `JointVPGTransformerGrounder`."""
         if not cvids or len(sub_clauses) < 2 or self.multibackbone_features_dir is None:
@@ -2093,11 +2131,18 @@ class UnifiedMultimodalSearchPipeline:
         mb = mb_store_override if mb_store_override is not None else self._ensure_multibackbone_store()
         if mb is None:
             return {}
-        t_idxs, missing_clauses = self._resolve_mb_clause_indices(mb, sub_clauses)
-        if missing_clauses or len(t_idxs) < 2:
+        if cl_embs_override is not None:
+            req_bbs = tuple(active_backbones) if active_backbones else tuple(cl_embs_override.keys())
+            cl_embs_mb = {b: np.asarray(cl_embs_override[b], dtype=np.float32) for b in req_bbs if b in cl_embs_override}
+        else:
+            t_idxs, missing_clauses = self._resolve_mb_clause_indices(mb, sub_clauses)
+            if missing_clauses or len(t_idxs) < 2:
+                return {}
+            req_bbs = tuple(active_backbones) if active_backbones else ("pe_bigg", "pe_l", "sig400")
+            cl_embs_mb = {b: mb["tvecs"][b][t_idxs] for b in req_bbs if b in mb.get("tvecs", {})}
+        if not cl_embs_mb:
             return {}
-
-        cl_embs_mb = {b: mb["tvecs"][b][t_idxs] for b in ("pe_bigg", "pe_l", "sig400")}
+        eff_bbs = tuple(cl_embs_mb.keys())
         batch_items: list[dict[str, Any]] = []
         valid_vids: list[str] = []
         m_counts: list[int] = []
@@ -2116,7 +2161,7 @@ class UnifiedMultimodalSearchPipeline:
             batch_items.append({
                 "timestamps_sec": ts_mb,
                 "duration_sec": dur_mb,
-                "frame_embeddings_by_backbone": {b: fd_mb[b] for b in ("pe_bigg", "pe_l", "sig400")},
+                "frame_embeddings_by_backbone": {b: fd_mb[b] for b in eff_bbs if b in fd_mb},
                 "frame_ordinals": fd_mb["ordinals"].tolist(),
             })
             valid_vids.append(str(cvid))
@@ -2180,10 +2225,12 @@ class UnifiedMultimodalSearchPipeline:
         t_idxs: Sequence[int],
         filters: dict[str, Any] | None,
         *,
+        cl_embs_override: Mapping[str, np.ndarray] | None = None,
+        active_backbones: Sequence[str] | None = None,
         top_k: int = 24,
     ) -> list[tuple[str, float]]:
-        """Score videos via vectorized 3-backbone frame-to-clause cosine similarity (<2ms)."""
-        if not t_idxs:
+        """Score videos via vectorized multi-backbone frame-to-clause cosine similarity (<2ms)."""
+        if not t_idxs and not cl_embs_override:
             return []
         fd_map = mb["frame_data"]
         cache = mb.get("_packed_cache")
@@ -2224,13 +2271,25 @@ class UnifiedMultimodalSearchPipeline:
 
         if not cache["vids"]:
             return []
-        n_rows = int(cache["pe_bigg"].shape[0])
-        s_sum = np.zeros((n_rows, len(t_idxs)), dtype=np.float32)
-        for b in ("pe_bigg", "pe_l", "sig400"):
-            q_b = np.asarray(mb["tvecs"][b][t_idxs], dtype=np.float32)
+        req_bbs = tuple(active_backbones) if active_backbones else ("pe_bigg", "pe_l", "sig400")
+        if cl_embs_override is not None:
+            eff_bbs = [b for b in req_bbs if b in cl_embs_override and b in cache]
+            n_q = int(cl_embs_override[eff_bbs[0]].shape[0]) if eff_bbs else 0
+        else:
+            tvecs = mb.get("tvecs") or {}
+            eff_bbs = [b for b in req_bbs if b in tvecs and b in cache]
+            n_q = len(t_idxs)
+        if not eff_bbs or n_q == 0:
+            return []
+
+        n_rows = int(cache[eff_bbs[0]].shape[0])
+        s_sum = np.zeros((n_rows, n_q), dtype=np.float32)
+        for b in eff_bbs:
+            q_src = cl_embs_override[b] if cl_embs_override is not None else mb["tvecs"][b][t_idxs]
+            q_b = np.asarray(q_src, dtype=np.float32)
             q_b = q_b / np.maximum(np.linalg.norm(q_b, axis=1, keepdims=True), 1e-8)
             s_sum += cache[b] @ q_b.T
-        s_mean = s_sum * np.float32(1.0 / 3.0)
+        s_mean = s_sum * np.float32(1.0 / float(len(eff_bbs)))
         vid_clause_max = np.maximum.reduceat(s_mean, cache["reduce_starts"], axis=0)
         vid_scores = 0.70 * vid_clause_max.mean(axis=1) + 0.30 * vid_clause_max.min(axis=1)
 
@@ -2316,43 +2375,89 @@ class UnifiedMultimodalSearchPipeline:
             focus_weights_by_id=focus_weights_by_id or None,
             keyframes_by_id=keyframes_by_id or None,
         )
-        if not vlm_rerank_stats.get("applied"):
-            return final_results, cand_moments, vlm_rerank_stats
+        out_final = list(final_results)
+        out_cand = list(cand_moments)
+        if vlm_rerank_stats.get("applied"):
+            k_rerank = max(2, int(vlm_rerank_stats.get("top_k_rerank") or self.vlm_reranker.fusion_config.top_k_rerank))
+            reranked_head = [str(v) for v in new_vid_order[: min(len(new_vid_order), k_rerank)]]
+            head_set = set(reranked_head)
+            tail_max = max(
+                [float(m.ranking_score) for m in final_results if str(m.video_id) not in head_set]
+                + [float(m.ranking_score) for m in cand_moments if str(m.video_id) not in head_set],
+                default=0.0,
+            )
+            pre_head_max = max(
+                [float(m.ranking_score) for m in final_results if str(m.video_id) in head_set],
+                default=tail_max,
+            )
+            step_delta = 0.05
+            ceiling_score = max(tail_max + step_delta * len(reranked_head), pre_head_max + 0.01)
+            post_vlm_score_by_vid = {
+                vid_s: round(ceiling_score - rank_i * step_delta, 5)
+                for rank_i, vid_s in enumerate(reranked_head)
+            }
 
-        k_rerank = max(2, int(vlm_rerank_stats.get("top_k_rerank") or self.vlm_reranker.fusion_config.top_k_rerank))
-        reranked_head = [str(v) for v in new_vid_order[: min(len(new_vid_order), k_rerank)]]
-        head_set = set(reranked_head)
-        tail_max = max(
-            [float(m.ranking_score) for m in final_results if str(m.video_id) not in head_set]
-            + [float(m.ranking_score) for m in cand_moments if str(m.video_id) not in head_set],
-            default=0.0,
-        )
-        pre_head_max = max(
-            [float(m.ranking_score) for m in final_results if str(m.video_id) in head_set],
-            default=tail_max,
-        )
-        step_delta = 0.05
-        ceiling_score = max(tail_max + step_delta * len(reranked_head), pre_head_max + 0.01)
-        post_vlm_score_by_vid = {
-            vid_s: round(ceiling_score - rank_i * step_delta, 5)
-            for rank_i, vid_s in enumerate(reranked_head)
-        }
+            def _rewrite_moments_post_vlm(seq: Sequence[RankedMoment]) -> list[RankedMoment]:
+                out_seq: list[RankedMoment] = []
+                for m in seq:
+                    vid_s = str(m.video_id)
+                    if vid_s in post_vlm_score_by_vid:
+                        base_vlm_sc = post_vlm_score_by_vid[vid_s]
+                        is_sec = "+multi_window" in str(m.match_status)
+                        adj_sc = round(base_vlm_sc - (1e-4 if is_sec else 0.0), 5)
+                        out_seq.append(dataclass_replace(m, ranking_score=adj_sc, score_type="vlm_reranked"))
+                    else:
+                        out_seq.append(m)
+                out_seq.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id), float(m.moment_start_seconds)))
+                return out_seq
 
-        def _rewrite_moments_post_vlm(seq: Sequence[RankedMoment]) -> list[RankedMoment]:
-            out_seq: list[RankedMoment] = []
-            for m in seq:
-                vid_s = str(m.video_id)
-                if vid_s in post_vlm_score_by_vid:
-                    base_vlm_sc = post_vlm_score_by_vid[vid_s]
-                    is_sec = "+multi_window" in str(m.match_status)
-                    adj_sc = round(base_vlm_sc - (1e-4 if is_sec else 0.0), 5)
-                    out_seq.append(dataclass_replace(m, ranking_score=adj_sc, score_type="vlm_reranked"))
-                else:
-                    out_seq.append(m)
-            out_seq.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id), float(m.moment_start_seconds)))
-            return out_seq
+            out_final = _rewrite_moments_post_vlm(final_results)
+            out_cand = _rewrite_moments_post_vlm(cand_moments)
 
-        return _rewrite_moments_post_vlm(final_results), _rewrite_moments_post_vlm(cand_moments), vlm_rerank_stats
+        if self.vlm_refine_weakest and out_final and out_final[0].event_spans:
+            top_mom = out_final[0]
+            t_vid = str(top_mom.video_id)
+            t_vpath = vid_paths.get(t_vid)
+            if t_vpath is None and self.db_conn is not None:
+                row_fp = self.db_conn.execute(
+                    "SELECT file_path FROM Videos WHERE video_id = ?;", (t_vid,)
+                ).fetchone()
+                if row_fp and row_fp[0]:
+                    t_vpath = Path(str(row_fp[0]))
+            t_kfs = keyframes_by_id.get(t_vid)
+            if t_kfs is None:
+                t_kfs = [
+                    {
+                        "pts_time": kf.get("pts_time"),
+                        "source_frame_index": kf.get("source_frame_index"),
+                        "keyframe_path": self.keyframe_map.get(int(kf["faiss_id"]), {}).get("keyframe_path") or kf.get("keyframe_path") or "",
+                    }
+                    for kf in self.video_keyframes.get(t_vid, ())
+                    if (self.keyframe_map.get(int(kf["faiss_id"]), {}).get("keyframe_path") or kf.get("keyframe_path"))
+                ]
+            ref_spans, ref_info = self.vlm_reranker.refine_event_chain_boundaries(
+                top_mom.event_spans,
+                video_path=t_vpath,
+                duration_sec=float(self.video_durations.get(t_vid, 60.0)),
+                keyframe_entries=t_kfs or None,
+            )
+            vlm_rerank_stats["boundary_refinement"] = ref_info
+            if ref_info.get("applied"):
+                new_s = round(min(float(sp["start_sec"]) for sp in ref_spans), 2)
+                new_e = round(max(float(sp["end_sec"]) for sp in ref_spans), 2)
+                upd_mom = dataclass_replace(
+                    top_mom,
+                    moment_start_seconds=new_s,
+                    moment_end_seconds=new_e,
+                    event_spans=tuple(dict(sp) for sp in ref_spans),
+                )
+                out_final[0] = upd_mom
+                out_cand = [
+                    upd_mom if (m.moment_id == top_mom.moment_id and m.video_id == top_mom.video_id) else m
+                    for m in out_cand
+                ]
+
+        return out_final, out_cand, vlm_rerank_stats
 
     def _run_lean_vpg_cascade(
         self,
@@ -2378,12 +2483,19 @@ class UnifiedMultimodalSearchPipeline:
         mb48 = self._ensure_multibackbone_store()
         if mb48 is None:
             return None
-        t_idxs, missing_clauses = self._resolve_mb_clause_indices(mb48, sub_clauses)
-        if missing_clauses or len(t_idxs) < 2:
+        cl_embs_mb, active_bbs, online_used = self._resolve_or_encode_mb_clauses(mb48, sub_clauses)
+        if cl_embs_mb is None or not active_bbs:
             return None
 
         t_s1_start = time.perf_counter()
-        shortlist_3bb = self._shortlist_3bb_candidates(mb48, t_idxs, filters, top_k=24)
+        shortlist_3bb = self._shortlist_3bb_candidates(
+            mb48,
+            (),
+            filters,
+            cl_embs_override=cl_embs_mb,
+            active_backbones=active_bbs,
+            top_k=24,
+        )
         base_3bb_map = {cvid: sc for cvid, sc in shortlist_3bb}
         cand_vids = [cvid for cvid, _ in shortlist_3bb[:20]]
         cand_set = set(cand_vids)
@@ -2418,8 +2530,9 @@ class UnifiedMultimodalSearchPipeline:
             return None
         t_s1_end = time.perf_counter()
 
-        use_dense128 = len(sub_clauses) >= 4
-        mb128 = self._ensure_multibackbone_dense128_store() if use_dense128 else None
+        c2f_k = max(0, int(self.coarse_to_fine_top_k))
+        use_dense128 = (len(sub_clauses) >= 4) and (c2f_k == 0)
+        mb128 = self._ensure_multibackbone_dense128_store() if (use_dense128 or c2f_k > 0) else None
         loc_mb = mb128 if (use_dense128 and mb128 is not None) else mb48
         loc_fallback = mb48 if loc_mb is not mb48 else None
 
@@ -2440,9 +2553,54 @@ class UnifiedMultimodalSearchPipeline:
             stage_tag="lean_stage2_dense128" if loc_mb is mb128 else "lean_stage2_48f",
             mb_store_override=loc_mb,
             fallback_mb_store=loc_fallback,
+            cl_embs_override=cl_embs_mb,
+            active_backbones=active_bbs,
         )
         if not vpg_chains:
             return None
+
+        c2f_applied = False
+        if c2f_k > 0 and mb128 is not None:
+            vals_0 = [base_3bb_map.get(v, 0.0) for v in cand_vids]
+            mu_0, sd_0 = float(np.mean(vals_0)), max(1e-5, float(np.std(vals_0)))
+            vpg_0 = [v for v in cand_vids if v in vpg_signals]
+            vm_0 = [vpg_signals[v][0] for v in vpg_0]
+            sa_0 = [vpg_signals[v][1] for v in vpg_0]
+            mu_vm0, sd_vm0 = (float(np.mean(vm_0)), max(1e-5, float(np.std(vm_0)))) if vm_0 else (0.0, 1.0)
+            mu_sa0, sd_sa0 = (float(np.mean(sa_0)), max(1e-5, float(np.std(sa_0)))) if sa_0 else (0.0, 1.0)
+            scored_coarse = []
+            for v in cand_vids:
+                z3 = (base_3bb_map.get(v, 0.0) - mu_0) / sd_0
+                if v in vpg_signals:
+                    vm, sa = vpg_signals[v]
+                    sc0 = 0.50 + 0.15 * z3 + float(self.grounder_vpg_alpha) * 0.25 * ((vm - mu_vm0) / sd_vm0) + float(self.grounder_vpg_rerank_weight) * 0.25 * ((sa - mu_sa0) / sd_sa0)
+                else:
+                    sc0 = 0.30 + 0.15 * z3
+                scored_coarse.append((sc0, v))
+            scored_coarse.sort(key=lambda item: (-item[0], item[1]))
+            top_c2f = [
+                v for _, v in scored_coarse[:c2f_k]
+                if (f"full::{v}" in mb128["frame_data"] or v in mb128["frame_data"])
+            ]
+            if top_c2f:
+                refined = self._batch_localize_with_grounder_v2(
+                    top_c2f,
+                    sub_clause_ids,
+                    sub_clauses,
+                    sub_clause_rels,
+                    vpg_signals_out=vpg_signals,
+                    telemetry_list_out=grounder_backend_telemetry,
+                    grounder_traces_out=grounder_traces,
+                    rank_hints=rank_hints,
+                    stage_tag="lean_stage2_c2f_128f",
+                    mb_store_override=mb128,
+                    fallback_mb_store=mb48,
+                    cl_embs_override=cl_embs_mb,
+                    active_backbones=active_bbs,
+                )
+                if refined:
+                    vpg_chains.update(refined)
+                    c2f_applied = True
 
         vals_3bb = [base_3bb_map.get(v, 0.0) for v in cand_vids]
         mu_3bb = float(np.mean(vals_3bb))
@@ -2547,6 +2705,9 @@ class UnifiedMultimodalSearchPipeline:
             "p85_coverage_mode": self.p85_coverage_mode,
             "stage2_retrieval_path": "lean_vpg_cascade_dense128" if (use_dense128 and mb128 is not None) else "lean_vpg_cascade_48f",
             "lean_vpg_cascade_used": True,
+            "online_text_encoded": bool(online_used),
+            "active_mb_backbones": list(active_bbs),
+            "coarse_to_fine_applied": bool(c2f_applied),
             "adaptive_density_mode": "dense128" if (use_dense128 and mb128 is not None) else "48f",
             "visual_candidate_ids": cand_vids,
             "union_candidate_ids": cand_vids,

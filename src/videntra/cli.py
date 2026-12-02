@@ -404,6 +404,7 @@ def handle_serve(args):
             if not Path(path).exists():
                 raise FileNotFoundError(f"Unified backend input not found: {path}")
 
+        from .encoders.multibackbone_text import OnlineMultiBackboneTextEncoder, resolve_local_sig400_dir
         default_gdir = Path("work/activitynet_videocomp_20261124/vpg_sota_v3")
         default_mb48 = Path("work/activitynet_videocomp_20261124/features/tune")
         default_mb128 = Path("work/activitynet_videocomp_20261124/features/tune_dense128")
@@ -412,6 +413,14 @@ def handle_serve(args):
         mb128_dir = args.multibackbone_dense128_dir if getattr(args, "multibackbone_dense128_dir", None) is not None else (default_mb128 if default_mb128.is_dir() else None)
         lean_arg = getattr(args, "lean_vpg_cascade", None)
         lean_flag = bool(lean_arg) if lean_arg is not None else bool(grounder_dir is not None and mb48_dir is not None)
+        c2f_arg = getattr(args, "coarse_to_fine_top_k", None)
+        c2f_k = int(c2f_arg) if c2f_arg is not None else (5 if (lean_flag and mb128_dir is not None) else 0)
+        vlm_refine_flag = bool(getattr(args, "vlm_refine_weakest", False))
+        online_mb_enc = (
+            OnlineMultiBackboneTextEncoder(device=resolved_device)
+            if (lean_flag and resolve_local_sig400_dir() is not None)
+            else None
+        )
 
         pipeline = UnifiedMultimodalSearchPipeline(
             db_path=db_path,
@@ -425,6 +434,9 @@ def handle_serve(args):
             multibackbone_features_dir=mb48_dir,
             multibackbone_dense128_dir=mb128_dir,
             lean_vpg_cascade=lean_flag,
+            coarse_to_fine_top_k=c2f_k,
+            vlm_refine_weakest=vlm_refine_flag,
+            online_mb_text_encoder=online_mb_enc,
             grounder_vpg_rerank_weight=0.35 if lean_flag else 0.0,
             grounder_vpg_alpha=0.25 if lean_flag else 0.25,
         )
@@ -434,6 +446,8 @@ def handle_serve(args):
             if lean_flag:
                 pipeline._ensure_grounder_v2()
                 pipeline._ensure_multibackbone_store()
+            if online_mb_enc is not None:
+                online_mb_enc._ensure_sig400_loaded()
         except Exception:
             pass
     elif args.index_dir and Path(args.index_dir).exists():
@@ -807,6 +821,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--multibackbone-features-dir", type=Path, default=None)
     serve_parser.add_argument("--multibackbone-dense128-dir", type=Path, default=None)
     serve_parser.add_argument("--lean-vpg-cascade", action=argparse.BooleanOptionalAction, default=None)
+    serve_parser.add_argument("--coarse-to-fine-top-k", type=int, default=None)
+    serve_parser.add_argument("--vlm-refine-weakest", action="store_true", default=False)
     serve_parser.add_argument("--rules-only", action=argparse.BooleanOptionalAction, default=True)
 
     # evidence

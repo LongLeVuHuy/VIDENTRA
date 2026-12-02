@@ -685,5 +685,109 @@ def test_lean_vpg_cascade_uses_3bb_shortlist_and_adaptive_dense128(tmp_path: Pat
     assert len(res_k4["moments"][0].event_spans) == 4
 
 
+def test_lean_vpg_cascade_online_open_vocab_encoding(tmp_path: Path) -> None:
+    import json
+    import faiss
+    from videntra.encoders.multibackbone_text import OnlineMultiBackboneTextEncoder
+    from videntra.localization.vpg_transformer import CrossModalVPGTransformer, save_vpg_checkpoint
+    from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
+
+    vpg_dir = tmp_path / "vpg_open_vocab"
+    mdl = CrossModalVPGTransformer(
+        backbone_dims={"pe_bigg": 16, "pe_l": 12, "sig400": 8},
+        d_model=32,
+        d_grid=32,
+        n_heads=4,
+        n_dec_layers=2,
+        use_relation_prior=True,
+    )
+    save_vpg_checkpoint(mdl, vpg_dir / "vpg_transformer_s42.pt")
+
+    mb_48 = tmp_path / "mb_48"
+    mb_48.mkdir(parents=True, exist_ok=True)
+    # Vocab only has unrelated sentence so live query MUST hit OnlineMultiBackboneTextEncoder
+    (mb_48 / "text_vocab.json").write_text(
+        json.dumps([{"text_id": "t_0", "text": "unrelated clip"}]),
+        encoding="utf-8",
+    )
+    rng = np.random.default_rng(141)
+    n_f = 16
+    np.savez(
+        mb_48 / "shard_s000.npz",
+        video_item_ids=np.array(["full::v_a", "full::v_b"]),
+        video_frame_counts=np.array([n_f, n_f], dtype=np.int32),
+        video_durations_sec=np.array([40.0, 45.0], dtype=np.float32),
+        video_frame_ordinals=np.stack([np.arange(n_f, dtype=np.int32), np.arange(n_f, dtype=np.int32)]),
+        video_frame_pts_sec=np.stack([
+            np.linspace(0.5, 39.5, n_f, dtype=np.float32),
+            np.linspace(0.5, 44.5, n_f, dtype=np.float32),
+        ]),
+        text_ids=np.array(["t_0"]),
+        pe_bigg_frames=rng.normal(size=(2 * n_f, 16)).astype(np.float32),
+        pe_l_frames=rng.normal(size=(2 * n_f, 12)).astype(np.float32),
+        sig400_frames=rng.normal(size=(2 * n_f, 8)).astype(np.float32),
+        pe_bigg_texts=rng.normal(size=(1, 16)).astype(np.float32),
+        pe_l_texts=rng.normal(size=(1, 12)).astype(np.float32),
+        sig400_texts=rng.normal(size=(1, 8)).astype(np.float32),
+    )
+
+    encode_calls = 0
+
+    def fake_sig400_encode(texts):
+        nonlocal encode_calls
+        encode_calls += 1
+        arr = rng.normal(size=(len(texts), 8)).astype(np.float32)
+        return arr / np.maximum(1e-6, np.linalg.norm(arr, axis=-1, keepdims=True))
+
+    online_enc = OnlineMultiBackboneTextEncoder(device="cpu", encode_fns={"sig400": fake_sig400_encode})
+    out_vecs = online_enc.encode_clauses(["unseen first action", "unseen second action"])
+    assert "sig400" in out_vecs and out_vecs["sig400"].shape == (2, 8)
+    assert encode_calls == 1
+    # Cached hit on repeat call
+    _ = online_enc.encode_clauses(["unseen first action", "unseen second action"])
+    assert encode_calls == 1
+
+    pipe = UnifiedMultimodalSearchPipeline(
+        lazy_load=True,
+        rules_only=True,
+        device="cpu",
+        enable_grounder_v2=True,
+        grounder_v2_dir=vpg_dir,
+        multibackbone_features_dir=mb_48,
+        lean_vpg_cascade=True,
+        online_mb_text_encoder=online_enc,
+    )
+    raw_768 = rng.normal(size=(4, 768)).astype(np.float32)
+    raw_768 /= np.linalg.norm(raw_768, axis=1, keepdims=True)
+    aug_864 = np.zeros((4, 864), dtype=np.float32)
+    aug_864[:, :768] = raw_768
+    pipe.all_embeddings = raw_768
+    pipe.augmented_embeddings = aug_864
+    pipe.index = faiss.IndexFlatIP(768); pipe.index.add(raw_768)
+    pipe.aug_index = faiss.IndexFlatIP(864); pipe.aug_index.add(aug_864)
+    pipe.keyframe_map = {
+        0: {"video_id": "v_a", "pts_time": 1.0, "source_frame_index": 0},
+        1: {"video_id": "v_a", "pts_time": 20.0, "source_frame_index": 20},
+        2: {"video_id": "v_b", "pts_time": 1.0, "source_frame_index": 0},
+        3: {"video_id": "v_b", "pts_time": 22.0, "source_frame_index": 22},
+    }
+    pipe.video_keyframes = {
+        "v_a": [{"faiss_id": 0, "pts_time": 1.0, "source_frame_index": 0}, {"faiss_id": 1, "pts_time": 20.0, "source_frame_index": 20}],
+        "v_b": [{"faiss_id": 2, "pts_time": 1.0, "source_frame_index": 0}, {"faiss_id": 3, "pts_time": 22.0, "source_frame_index": 22}],
+    }
+    pipe.video_durations = {"v_a": 40.0, "v_b": 45.0}
+    pipe.encode_texts = lambda texts, **kw: np.tile(raw_768[0:1], (len(texts), 1))  # type: ignore[method-assign]
+
+    res = pipe.search_with_metadata(
+        snapshot_id="s",
+        query="completely novel unseen dog jumping. dog catching frisbee.",
+        top_k=5,
+        mode="accurate",
+    )
+    assert res["diagnostics"].get("lean_vpg_cascade_used") is True
+    assert res["diagnostics"].get("online_text_encoded") is True
+    assert len(res["moments"][0].event_spans) == 2
+
+
 
 

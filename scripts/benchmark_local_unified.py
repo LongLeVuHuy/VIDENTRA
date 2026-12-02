@@ -464,6 +464,8 @@ def main() -> None:
     parser.add_argument("--multibackbone-features-dir", type=Path, default=None)
     parser.add_argument("--multibackbone-dense128-dir", type=Path, default=None)
     parser.add_argument("--lean-vpg-cascade", action="store_true", default=False)
+    parser.add_argument("--coarse-to-fine-top-k", type=int, default=0)
+    parser.add_argument("--vlm-refine-weakest", action="store_true", default=False)
     parser.add_argument("--grounder-vpg-rerank-weight", type=float, default=0.0)
     parser.add_argument("--grounder-vpg-alpha", type=float, default=0.25)
     parser.add_argument("--grounder-dp-rerank-weight", type=float, default=0.08)
@@ -479,8 +481,9 @@ def main() -> None:
     db_path = resolve_env_db_path()
     faiss_path = resolve_env_faiss_path()
 
-    # Collect DB paths & pre-extracted keyframes once so Phase C runs VLM 3B NF4 strictly SOLO on RTX 3060
+    # Collect DB paths, durations & pre-extracted keyframes once so Phase C runs VLM 3B NF4 strictly SOLO on RTX 3060
     vid_paths_all: dict[str, Path] = {}
+    vid_durations_all: dict[str, float] = {}
     keyframes_all: dict[str, list[dict[str, Any]]] = {}
     with UnifiedMultimodalSearchPipeline(
         db_path=db_path,
@@ -492,6 +495,7 @@ def main() -> None:
         enable_grounder_v2=False,
     ) as probe_pipe:
         indexed_vids = set(probe_pipe.video_durations.keys())
+        vid_durations_all = {str(k): float(v) for k, v in probe_pipe.video_durations.items()}
         if probe_pipe.db_conn is not None:
             for r_vid, r_fp in probe_pipe.db_conn.execute("SELECT video_id, file_path FROM Videos;").fetchall():
                 if r_fp:
@@ -554,6 +558,7 @@ def main() -> None:
         "multibackbone_features_dir": args.multibackbone_features_dir,
         "multibackbone_dense128_dir": args.multibackbone_dense128_dir,
         "lean_vpg_cascade": bool(args.lean_vpg_cascade),
+        "coarse_to_fine_top_k": int(args.coarse_to_fine_top_k),
         "grounder_vpg_rerank_weight": float(args.grounder_vpg_rerank_weight),
         "grounder_vpg_alpha": float(args.grounder_vpg_alpha),
         "grounder_dp_rerank_weight": float(args.grounder_dp_rerank_weight),
@@ -724,13 +729,29 @@ def main() -> None:
                 focus_weights_by_id=focus_weights_by_id or None,
                 keyframes_by_id={v: keyframes_all[v] for v in top_k_cands if v in keyframes_all} or None,
             )
+            post_spans_top1 = None
+            if args.vlm_refine_weakest and post_order:
+                top1_v = post_order[0]
+                top1_spans = cap["spans_by_vid"].get(top1_v) or []
+                if top1_spans:
+                    ref_spans, ref_info = vlm.refine_event_chain_boundaries(
+                        top1_spans,
+                        video_path=vid_paths_all.get(top1_v),
+                        duration_sec=float(vid_durations_all.get(top1_v, 60.0)),
+                        keyframe_entries=keyframes_all.get(top1_v),
+                    )
+                    if ref_info.get("applied"):
+                        post_spans_top1 = ref_spans
             _sync_cuda()
             vlm_lats_ms.append((time.perf_counter() - t0_v) * 1000.0)
             post_ranks.append((post_order.index(gt_vid) + 1) if gt_vid in post_order else None)
             post_preds[qid] = {
                 "top_k_results": [
-                    {"video_id": v, "event_spans": cap["spans_by_vid"].get(v, [])}
-                    for v in post_order
+                    {
+                        "video_id": v,
+                        "event_spans": (post_spans_top1 if (idx_p == 0 and post_spans_top1 is not None) else cap["spans_by_vid"].get(v, [])),
+                    }
+                    for idx_p, v in enumerate(post_order)
                 ],
                 "ranked_video_ids": post_order,
             }

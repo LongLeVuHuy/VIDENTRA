@@ -368,3 +368,156 @@ def test_joint_vpg_grounder_localize_batch_with_signals_parity() -> None:
             assert sp_b.end_frame_index == sp_s.end_frame_index
 
 
+def test_vpg_motion_tokens_and_checkpoint_compat(tmp_path: Path) -> None:
+    from videntra.localization.vpg_transformer import (
+        CrossModalVPGTransformer,
+        load_vpg_checkpoint,
+        save_vpg_checkpoint,
+    )
+
+    dims = {"pe_bigg": 16, "pe_l": 12, "sig400": 8}
+    mdl = CrossModalVPGTransformer(
+        backbone_dims=dims,
+        d_model=32,
+        d_grid=32,
+        n_heads=4,
+        n_enc_layers=2,
+        n_dec_layers=2,
+        use_relation_prior=True,
+        use_motion_tokens=True,
+    )
+    rng = np.random.default_rng(77)
+    for m_v in (48, 128):
+        f_embs = {b: torch.from_numpy(rng.standard_normal((2, m_v, d)).astype(np.float32)) for b, d in dims.items()}
+        c_embs = {b: torch.from_numpy(rng.standard_normal((2, 4, d)).astype(np.float32)) for b, d in dims.items()}
+        pts = torch.linspace(0.5, 59.5, m_v).unsqueeze(0).expand(2, -1)
+        dur = torch.tensor([60.0, 60.0])
+        out = mdl(frame_embs=f_embs, clause_embs=c_embs, pts_sec=pts, duration_sec=dur)
+        assert out["pred_spans"].shape == (2, 4, 2)
+        assert out["clause_boundary_precision"].shape == (2, 4)
+        assert torch.all(out["boundary_precision"] >= 0.0) and torch.all(out["boundary_precision"] <= 1.0)
+
+    ckpt_p = save_vpg_checkpoint(mdl, tmp_path / "vpg_motion.pt")
+    loaded = load_vpg_checkpoint(ckpt_p, device="cpu")
+    assert loaded.use_motion_tokens is True
+
+    # Legacy checkpoint compatibility without motion tokens
+    mdl_old = CrossModalVPGTransformer(backbone_dims=dims, d_model=32, d_grid=32, n_heads=4)
+    old_p = save_vpg_checkpoint(mdl_old, tmp_path / "vpg_old.pt")
+    loaded_old = load_vpg_checkpoint(old_p, device="cpu")
+    assert loaded_old.use_motion_tokens is False
+
+
+def test_temporal_upsample_preserves_monotonic_pts_and_unit_norm() -> None:
+    from videntra.localization.vpg_transformer import resample_temporal_features
+
+    rng = np.random.default_rng(91)
+    pts = np.linspace(0.4, 79.6, 48, dtype=np.float32)
+    dims = {"pe_bigg": 16, "pe_l": 12, "sig400": 8}
+    f_embs = {b: rng.standard_normal((48, d)).astype(np.float32) for b, d in dims.items()}
+    pts_up, f_up = resample_temporal_features(pts, f_embs, target_m=128)
+    assert pts_up.shape == (128,)
+    assert np.all(np.diff(pts_up) > 0)
+    assert abs(float(pts_up[0]) - float(pts[0])) < 1e-4
+    assert abs(float(pts_up[-1]) - float(pts[-1])) < 1e-4
+    for b, d in dims.items():
+        assert f_up[b].shape == (128, d)
+        norms = np.linalg.norm(f_up[b], axis=-1)
+        assert np.allclose(norms, 1.0, atol=1e-4)
+
+
+def test_coarse_to_fine_48f_to_128f_refinement(tmp_path: Path) -> None:
+    import json
+    import faiss
+    from videntra.localization.vpg_transformer import CrossModalVPGTransformer, save_vpg_checkpoint
+    from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
+
+    vpg_dir = tmp_path / "vpg_c2f"
+    mdl = CrossModalVPGTransformer(
+        backbone_dims={"pe_bigg": 16, "pe_l": 12, "sig400": 8},
+        d_model=32,
+        d_grid=32,
+        n_heads=4,
+        n_dec_layers=2,
+        use_relation_prior=True,
+        use_motion_tokens=True,
+    )
+    save_vpg_checkpoint(mdl, vpg_dir / "vpg_transformer_s42.pt")
+
+    mb_48 = tmp_path / "mb_48"
+    mb_128 = tmp_path / "mb_128"
+    mb_48.mkdir(parents=True, exist_ok=True)
+    mb_128.mkdir(parents=True, exist_ok=True)
+    clauses = ["man enters", "man sits", "man drinks"]
+    (mb_48 / "text_vocab.json").write_text(
+        json.dumps([{"text_id": f"t_{i}", "text": t} for i, t in enumerate(clauses)]),
+        encoding="utf-8",
+    )
+
+    rng = np.random.default_rng(103)
+    t_pb = rng.normal(size=(3, 16)).astype(np.float32)
+    t_pl = rng.normal(size=(3, 12)).astype(np.float32)
+    t_sg = rng.normal(size=(3, 8)).astype(np.float32)
+    for root, n_f in ((mb_48, 16), (mb_128, 32)):
+        np.savez(
+            root / "shard_s000.npz",
+            video_item_ids=np.array(["full::v_a", "full::v_b"]),
+            video_frame_counts=np.array([n_f, n_f], dtype=np.int32),
+            video_durations_sec=np.array([40.0, 45.0], dtype=np.float32),
+            video_frame_ordinals=np.stack([np.arange(n_f, dtype=np.int32), np.arange(n_f, dtype=np.int32)]),
+            video_frame_pts_sec=np.stack([
+                np.linspace(0.5, 39.5, n_f, dtype=np.float32),
+                np.linspace(0.5, 44.5, n_f, dtype=np.float32),
+            ]),
+            text_ids=np.array([f"t_{i}" for i in range(3)]),
+            pe_bigg_frames=rng.normal(size=(2 * n_f, 16)).astype(np.float32),
+            pe_l_frames=rng.normal(size=(2 * n_f, 12)).astype(np.float32),
+            sig400_frames=rng.normal(size=(2 * n_f, 8)).astype(np.float32),
+            pe_bigg_texts=t_pb,
+            pe_l_texts=t_pl,
+            sig400_texts=t_sg,
+        )
+
+    pipe = UnifiedMultimodalSearchPipeline(
+        lazy_load=True,
+        rules_only=True,
+        device="cpu",
+        enable_grounder_v2=True,
+        grounder_v2_dir=vpg_dir,
+        multibackbone_features_dir=mb_48,
+        multibackbone_dense128_dir=mb_128,
+        lean_vpg_cascade=True,
+        coarse_to_fine_top_k=1,
+        grounder_vpg_rerank_weight=0.35,
+        grounder_vpg_alpha=0.25,
+    )
+    raw_768 = rng.normal(size=(4, 768)).astype(np.float32)
+    raw_768 /= np.linalg.norm(raw_768, axis=1, keepdims=True)
+    aug_864 = np.zeros((4, 864), dtype=np.float32)
+    aug_864[:, :768] = raw_768
+    pipe.all_embeddings = raw_768
+    pipe.augmented_embeddings = aug_864
+    pipe.index = faiss.IndexFlatIP(768); pipe.index.add(raw_768)
+    pipe.aug_index = faiss.IndexFlatIP(864); pipe.aug_index.add(aug_864)
+    pipe.keyframe_map = {
+        0: {"video_id": "v_a", "pts_time": 1.0, "source_frame_index": 0},
+        1: {"video_id": "v_a", "pts_time": 20.0, "source_frame_index": 20},
+        2: {"video_id": "v_b", "pts_time": 1.0, "source_frame_index": 0},
+        3: {"video_id": "v_b", "pts_time": 22.0, "source_frame_index": 22},
+    }
+    pipe.video_keyframes = {
+        "v_a": [{"faiss_id": 0, "pts_time": 1.0, "source_frame_index": 0}, {"faiss_id": 1, "pts_time": 20.0, "source_frame_index": 20}],
+        "v_b": [{"faiss_id": 2, "pts_time": 1.0, "source_frame_index": 0}, {"faiss_id": 3, "pts_time": 22.0, "source_frame_index": 22}],
+    }
+    pipe.video_durations = {"v_a": 40.0, "v_b": 45.0}
+    pipe.encode_texts = lambda texts, **kw: np.tile(raw_768[0:1], (len(texts), 1))  # type: ignore[method-assign]
+
+    res = pipe.search_with_metadata(snapshot_id="s", query="man enters. man sits. man drinks.", top_k=5, mode="accurate")
+    tels = res["diagnostics"]["grounder_backend_telemetry"]
+    stages = [t["stage"] for t in tels]
+    assert "lean_stage2_48f" in stages
+    refined = [t for t in tels if t["stage"] == "lean_stage2_c2f_128f"]
+    assert len(refined) == 1
+    assert refined[0]["m_used"] == 32
+
+

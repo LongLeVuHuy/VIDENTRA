@@ -360,3 +360,53 @@ def test_weakest_event_focus_storyboard_prioritizes_low_score_spans() -> None:
     ev0_count = sum(1 for o in ords if 2 <= o < 10)
     assert ev2_count > ev0_count
 
+
+def test_parse_vlm_frame_pair_variants() -> None:
+    from videntra.ranking.vlm_reranker import parse_vlm_frame_pair
+
+    assert parse_vlm_frame_pair("3 6", num_frames=8) == (3, 6)
+    assert parse_vlm_frame_pair("6 3", num_frames=8) == (3, 6)
+    assert parse_vlm_frame_pair("0 0", num_frames=8) is None
+    assert parse_vlm_frame_pair("unclear", num_frames=8) is None
+    assert parse_vlm_frame_pair("Frames 2 to 5 match.", num_frames=8) == (2, 5)
+
+
+def test_vlm_refine_weakest_event_boundaries_monotonic(tmp_path: Path) -> None:
+    from PIL import Image
+    from videntra.ranking.vlm_reranker import Qwen25VLReranker
+
+    # Create 10 pre-extracted dummy JPEGs across [0..50s]
+    kf_entries = []
+    for i in range(10):
+        p = tmp_path / f"kf_{i}.jpg"
+        Image.new("RGB", (64, 48), color=(20 * i, 50, 100)).save(p, format="JPEG")
+        kf_entries.append({"pts_time": float(i * 5 + 2), "source_frame_index": i * 10, "keyframe_path": str(p)})
+
+    reranker = Qwen25VLReranker(enabled=True, device="cpu")
+    # Weakest span is e1 (score=0.25 vs 0.90, 0.85)
+    spans = [
+        {"clause_id": "e0", "clause_text": "man enters", "start_sec": 2.0, "end_sec": 10.0, "score": 0.90},
+        {"clause_id": "e1", "clause_text": "man picks cup", "start_sec": 12.0, "end_sec": 22.0, "score": 0.25},
+        {"clause_id": "e2", "clause_text": "man leaves", "start_sec": 30.0, "end_sec": 42.0, "score": 0.85},
+    ]
+    calls: list[str] = []
+
+    def fake_gen(img, prompt_txt: str) -> str:
+        calls.append(prompt_txt)
+        return "2 7"
+
+    reranker._generate_short_text = fake_gen  # type: ignore[method-assign]
+    updated, info = reranker.refine_event_chain_boundaries(
+        spans,
+        video_path=tmp_path / "missing.mp4",
+        duration_sec=50.0,
+        keyframe_entries=kf_entries,
+        conf_gate=0.80,
+        num_refine=1,
+    )
+    assert info["applied"] is True
+    assert info["refined_indices"] == [1]
+    assert len(calls) == 1 and "man picks cup" in calls[0]
+    assert updated[0]["start_sec"] <= updated[1]["start_sec"] <= updated[2]["start_sec"]
+    assert updated[1]["start_sec"] != spans[1]["start_sec"] or updated[1]["end_sec"] != spans[1]["end_sec"]
+

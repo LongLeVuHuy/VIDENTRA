@@ -77,6 +77,41 @@ def _compute_multiscale_jumps(v_emb: torch.Tensor) -> torch.Tensor:
     return jumps
 
 
+def resample_temporal_features(
+    pts_sec: Sequence[float] | np.ndarray,
+    frame_embeddings_by_backbone: Mapping[str, np.ndarray],
+    *,
+    target_m: int = 128,
+) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Linearly resample chronological frame PTS and L2-normalize backbone features to `target_m`."""
+    pts = np.asarray(pts_sec, dtype=np.float32)
+    m_v = len(pts)
+    t_m = max(2, int(target_m))
+    if m_v == 0:
+        raise ValueError("Cannot resample empty timestamp sequence")
+    if m_v == 1:
+        pts_out = np.full((t_m,), float(pts[0]), dtype=np.float32)
+        embs_out = {}
+        for b, arr in frame_embeddings_by_backbone.items():
+            a = np.asarray(arr, dtype=np.float32)
+            a_n = a / np.maximum(1e-6, np.linalg.norm(a, axis=-1, keepdims=True))
+            embs_out[b] = np.repeat(a_n[:1], t_m, axis=0)
+        return pts_out, embs_out
+
+    pos = np.linspace(0.0, float(m_v - 1), t_m, dtype=np.float32)
+    i0 = np.floor(pos).astype(np.int64)
+    i1 = np.minimum(i0 + 1, m_v - 1)
+    w = (pos - i0.astype(np.float32))[:, None]
+    pts_out = pts[i0] * (1.0 - w[:, 0]) + pts[i1] * w[:, 0]
+    embs_out: dict[str, np.ndarray] = {}
+    for b, arr in frame_embeddings_by_backbone.items():
+        a = np.asarray(arr, dtype=np.float32)
+        interp = a[i0] * (1.0 - w) + a[i1] * w
+        interp /= np.maximum(1e-6, np.linalg.norm(interp, axis=-1, keepdims=True))
+        embs_out[b] = interp.astype(np.float32)
+    return pts_out.astype(np.float32), embs_out
+
+
 class _MultiScaleTemporalBlock(nn.Module):
     """Residual multi-scale depthwise-separable Conv1d temporal encoder."""
 
@@ -239,6 +274,7 @@ class CrossModalVPGTransformer(nn.Module):
         adapter_bottleneck: int = 0,
         peak_window_radius: int = 0,
         use_relation_prior: bool = False,
+        use_motion_tokens: bool = False,
     ) -> None:
         super().__init__()
         if not backbone_dims:
@@ -255,6 +291,7 @@ class CrossModalVPGTransformer(nn.Module):
         self.adapter_bottleneck = int(adapter_bottleneck)
         self.peak_window_radius = int(peak_window_radius)
         self.use_relation_prior = bool(use_relation_prior)
+        self.use_motion_tokens = bool(use_motion_tokens)
 
         n_bb = len(self.backbone_names)
 
@@ -326,6 +363,26 @@ class CrossModalVPGTransformer(nn.Module):
             nn.LayerNorm(d_grid),
             nn.GELU(),
         )
+        if self.use_motion_tokens:
+            self.motion_token_proj: nn.Sequential | None = nn.Sequential(
+                nn.Linear(d_model * 4, d_model),
+                nn.LayerNorm(d_model),
+                nn.GELU(),
+                nn.Dropout(dropout * 0.5),
+                nn.Linear(d_model, d_model),
+            )
+            nn.init.zeros_(self.motion_token_proj[-1].weight)
+            nn.init.zeros_(self.motion_token_proj[-1].bias)
+            self.motion_grid_proj: nn.Sequential | None = nn.Sequential(
+                nn.Linear(3, max(16, d_grid // 4)),
+                nn.GELU(),
+                nn.Linear(max(16, d_grid // 4), d_grid),
+            )
+            nn.init.zeros_(self.motion_grid_proj[-1].weight)
+            nn.init.zeros_(self.motion_grid_proj[-1].bias)
+        else:
+            self.motion_token_proj = None
+            self.motion_grid_proj = None
 
         # 5. Axial Cross-Modal Interaction Blocks
         grid_heads = max(2, min(4, d_grid // 32))
@@ -411,9 +468,12 @@ class CrossModalVPGTransformer(nn.Module):
         sim_col_list: list[torch.Tensor] = []
         jumps_accum = torch.zeros((b_sz, m_v, 4), device=device, dtype=dtype)
         active_cnt = 0.0
+        present_flags: list[bool] = []
 
         for idx_b, b in enumerate(self.backbone_names):
-            if b in frame_embs and b in clause_embs:
+            is_present = (b in frame_embs) and (b in clause_embs)
+            present_flags.append(is_present)
+            if is_present:
                 v_raw = F.normalize(frame_embs[b].to(device=device, dtype=dtype), dim=-1)
                 t_raw = F.normalize(clause_embs[b].to(device=device, dtype=dtype), dim=-1)
                 s_raw = torch.einsum("bkd,bmd->bkm", t_raw, v_raw)
@@ -448,7 +508,11 @@ class CrossModalVPGTransformer(nn.Module):
 
         # Query-conditioned backbone gating (FDAP)
         t_cat = torch.cat(t_proj_list, dim=-1)
-        bb_weights = F.softmax(self.bb_gate(t_cat), dim=-1)  # (B, K, N_bb)
+        bb_logits = self.bb_gate(t_cat)
+        if any(present_flags) and not all(present_flags):
+            present_t = torch.tensor(present_flags, device=device, dtype=torch.bool).view(1, 1, -1)
+            bb_logits = bb_logits.masked_fill(~present_t, -1e4)
+        bb_weights = F.softmax(bb_logits, dim=-1)  # (B, K, N_bb)
         v_stack = torch.stack(v_proj_list, dim=-2)
         t_stack = torch.stack(t_proj_list, dim=-2)
         w_vid = bb_weights.mean(dim=1).view(b_sz, 1, len(self.backbone_names), 1)
@@ -476,6 +540,23 @@ class CrossModalVPGTransformer(nn.Module):
             dim=-1,
         )
         v_enc = v_fused + self.vis_pos_proj(vis_meta)
+        motion_energies: torch.Tensor | None = None
+        if self.motion_token_proj is not None:
+            d_fwd = F.pad(v_fused[:, 1:] - v_fused[:, :-1], (0, 0, 1, 0)) if m_v >= 2 else torch.zeros_like(v_fused)
+            d_bwd = F.pad(v_fused[:, :-1] - v_fused[:, 1:], (0, 0, 0, 1)) if m_v >= 2 else torch.zeros_like(v_fused)
+            d_2 = F.pad(v_fused[:, 2:] - v_fused[:, :-2], (0, 0, 2, 0)) if m_v >= 3 else torch.zeros_like(v_fused)
+            accel = d_fwd + d_bwd
+            m_desc = torch.cat([d_fwd, d_bwd, d_2, accel], dim=-1)
+            v_enc = v_enc + self.motion_token_proj(m_desc)
+            inv_sqrt_d = 1.0 / math.sqrt(float(max(1, self.d_model)))
+            motion_energies = torch.stack(
+                [
+                    d_fwd.norm(dim=-1) * inv_sqrt_d,
+                    d_bwd.norm(dim=-1) * inv_sqrt_d,
+                    accel.norm(dim=-1) * inv_sqrt_d,
+                ],
+                dim=-1,
+            )  # (B, M, 3)
         v_enc = self.ms_temporal(v_enc)
         v_enc = self.vis_encoder(v_enc)
 
@@ -582,6 +663,8 @@ class CrossModalVPGTransformer(nn.Module):
             dim=-1,
         )
         g = self.grid_fuse(torch.cat([hadamard, self.sim_meta_proj(sim_meta)], dim=-1))
+        if self.motion_grid_proj is not None and motion_energies is not None:
+            g = g + self.motion_grid_proj(motion_energies).unsqueeze(1)
 
         t_ctx_g = self.t_ctx_to_grid(t_ctx)
         layer_spans: list[torch.Tensor] = []
@@ -656,7 +739,8 @@ class CrossModalVPGTransformer(nn.Module):
         pe_f = torch.clamp(p_end_global.float(), min=1e-6)
         ent_s = -(ps_f * torch.log(ps_f)).sum(dim=-1) / log_m
         ent_e = -(pe_f * torch.log(pe_f)).sum(dim=-1) / log_m
-        boundary_precision = torch.clamp(1.0 - 0.5 * (ent_s + ent_e), 0.0, 1.0).mean(dim=-1)
+        clause_boundary_precision = torch.clamp(1.0 - 0.5 * (ent_s + ent_e), 0.0, 1.0)
+        boundary_precision = clause_boundary_precision.mean(dim=-1)
 
         return {
             "pred_spans": ref_spans,
@@ -672,6 +756,7 @@ class CrossModalVPGTransformer(nn.Module):
             "clause_match_logits": clause_match_logits,
             "video_match_logit": video_match_logit,
             "boundary_precision": boundary_precision,
+            "clause_boundary_precision": clause_boundary_precision,
         }
 
     def predict_2d_span_maps(
@@ -921,6 +1006,7 @@ def save_vpg_checkpoint(
         "adapter_bottleneck": int(model.adapter_bottleneck),
         "peak_window_radius": int(model.peak_window_radius),
         "use_relation_prior": bool(model.use_relation_prior),
+        "use_motion_tokens": bool(model.use_motion_tokens),
         "state_dict": model.state_dict(),
     }
     if extra_meta:
@@ -944,6 +1030,7 @@ def load_vpg_checkpoint(path: str | Path, *, device: str | torch.device = "cpu")
         adapter_bottleneck=int(ckpt.get("adapter_bottleneck", 0)),
         peak_window_radius=int(ckpt.get("peak_window_radius", 0)),
         use_relation_prior=bool(ckpt.get("use_relation_prior", False)),
+        use_motion_tokens=bool(ckpt.get("use_motion_tokens", False)),
     )
     model.load_state_dict(ckpt["state_dict"], strict=True)
     model.to(device)

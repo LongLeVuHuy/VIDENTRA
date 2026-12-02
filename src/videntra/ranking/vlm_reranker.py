@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any, Mapping, Sequence
 import unicodedata
 
@@ -44,6 +45,16 @@ COMPOSITIONAL_VLM_QUERY_TEMPLATE = (
 def _sha256_text(text: str) -> str:
     norm = unicodedata.normalize("NFC", text).strip()
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def parse_vlm_frame_pair(text: str, num_frames: int = 8) -> tuple[int, int] | None:
+    """Extract ordered 1-based `(start_frame, end_frame)` pair bounded in `[1, num_frames]`."""
+    n_max = max(1, int(num_frames))
+    vals = [int(tok) for tok in re.findall(r"\d+", str(text or "")) if 1 <= int(tok) <= n_max]
+    if len(vals) < 2:
+        return None
+    a, b = vals[0], vals[1]
+    return (min(a, b), max(a, b))
 
 
 @dataclass(frozen=True)
@@ -1207,4 +1218,173 @@ class Qwen25VLReranker:
             "top_k_rerank": k_lim,
             "blended_scores_by_vid": dict(blended[0].get("blended_scores_by_vid") or {}),
             **score_stats,
+        }
+
+    def _generate_short_text(self, img: Any, prompt_txt: str, *, max_new_tokens: int = 12) -> str:
+        """Generate a compact deterministic response for a single storyboard + prompt."""
+        import torch  # type: ignore
+
+        if not self._ensure_loaded():
+            raise RuntimeError("VLM reranker not enabled or failed to load")
+        dev = self._loaded_device or "cpu"
+        prompt = self._processor.apply_chat_template(
+            [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_txt}]}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        inputs = self._processor(text=[prompt], images=[img], padding=True, return_tensors="pt").to(dev)
+        with torch.inference_mode():
+            out_ids = self._model.generate(
+                **inputs,
+                max_new_tokens=max(2, int(max_new_tokens)),
+                do_sample=False,
+            )
+        prompt_len = int(inputs["input_ids"].shape[1])
+        gen_ids = out_ids[:, prompt_len:]
+        return str(self._processor.batch_decode(gen_ids, skip_special_tokens=True)[0]).strip()
+
+    def refine_event_chain_boundaries(
+        self,
+        spans: Sequence[Mapping[str, Any]],
+        *,
+        video_path: Path | None = None,
+        duration_sec: float = 60.0,
+        clip_window: tuple[float, float] | None = None,
+        frame_ledger: Sequence[tuple[int, float | None]] | None = None,
+        keyframe_entries: Sequence[Mapping[str, Any]] | None = None,
+        conf_gate: float = 0.85,
+        pad_sec: float = 6.0,
+        alpha_vlm: float = 0.45,
+        num_refine: int = 1,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Refine boundaries of the lowest-confidence event(s) using a zoomed timestamp storyboard."""
+        copied = [dict(sp) for sp in spans]
+        if not self.enabled or not copied:
+            return copied, {"applied": False, "reason": "disabled_or_empty", "refined_indices": []}
+
+        vpath = Path(video_path) if video_path is not None else Path(".")
+        has_media = vpath.is_file() or bool(keyframe_entries)
+        if not has_media:
+            return copied, {"applied": False, "reason": "no_media", "refined_indices": []}
+
+        dur = max(1.0, float(duration_sec))
+        scored_idxs: list[tuple[float, int]] = []
+        for i, sp in enumerate(copied):
+            sc = float(sp.get("score", sp.get("confidence", 0.5)))
+            if sc < float(conf_gate):
+                scored_idxs.append((sc, i))
+        if not scored_idxs:
+            return copied, {"applied": False, "reason": "all_events_confident", "refined_indices": []}
+
+        scored_idxs.sort(key=lambda pair: (pair[0], pair[1]))
+        targets = [idx for _, idx in scored_idxs[: max(1, int(num_refine))]]
+        min_w = float(clip_window[0]) if clip_window is not None else 0.0
+        max_w = float(clip_window[1]) if clip_window is not None else dur
+        if max_w <= min_w:
+            min_w, max_w = 0.0, dur
+
+        alpha = float(np.clip(alpha_vlm, 0.0, 1.0))
+        refined_indices: list[int] = []
+        vlm_pairs: dict[int, tuple[int, int]] = {}
+        min_expected = min(int(self.num_frames), len(keyframe_entries)) if keyframe_entries else int(self.num_frames)
+
+        for idx in targets:
+            sp = copied[idx]
+            s0 = float(sp.get("start_sec", 0.0))
+            e0 = max(s0 + 0.5, float(sp.get("end_sec", s0 + 2.0)))
+            clause_txt = str(sp.get("clause_text") or sp.get("query") or "").strip()
+            if not clause_txt:
+                continue
+
+            z0 = max(min_w, s0 - float(pad_sec))
+            z1 = min(max_w, e0 + float(pad_sec))
+            if z1 <= z0 + 1.0:
+                z0, z1 = min_w, max_w
+
+            try:
+                img, meta = self._build_candidate_storyboard(
+                    vpath,
+                    tile_size=self.tile_size,
+                    clip_window=(z0, z1),
+                    frame_ledger=frame_ledger,
+                    focus_intervals=[(s0, e0)],
+                    focus_weights=[1.0],
+                    keyframe_entries=keyframe_entries,
+                )
+                frame_pts = [float(t) for t in (meta.get("frame_pts_sec") or [])]
+                if len(frame_pts) < min_expected and (z0 > min_w or z1 < max_w):
+                    img, meta = self._build_candidate_storyboard(
+                        vpath,
+                        tile_size=self.tile_size,
+                        clip_window=(min_w, max_w),
+                        frame_ledger=frame_ledger,
+                        focus_intervals=[(s0, e0)],
+                        focus_weights=[1.0],
+                        keyframe_entries=keyframe_entries,
+                    )
+                    frame_pts = [float(t) for t in (meta.get("frame_pts_sec") or [])]
+            except Exception:
+                continue
+
+            if len(frame_pts) < 2:
+                continue
+
+            prompt_txt = (
+                f'These {len(frame_pts)} chronological frames (#1..#{len(frame_pts)}) span [{z0:.1f}s - {z1:.1f}s]. '
+                f'Identify the 1-based start and end frame numbers (#start #end) where the action occurs: '
+                f'"{clause_txt}". Answer ONLY two integers.'
+            )
+            try:
+                resp = self._generate_short_text(img, prompt_txt)
+            except Exception as exc:
+                if self._is_oom_error(exc):
+                    self._clear_cuda_cache()
+                    continue
+                raise
+
+            pair = parse_vlm_frame_pair(resp, num_frames=len(frame_pts))
+            if pair is None:
+                continue
+            a, b = pair
+            vlm_s = float(frame_pts[a - 1])
+            vlm_e = float(frame_pts[b - 1])
+            if vlm_e <= vlm_s + 0.5:
+                vlm_e = min(max_w, vlm_s + max(1.5, (e0 - s0) * 0.5))
+
+            new_s = max(min_w, min(max_w - 0.5, (1.0 - alpha) * s0 + alpha * vlm_s))
+            new_e = max(new_s + 0.5, min(max_w, (1.0 - alpha) * e0 + alpha * vlm_e))
+            sp["start_sec"] = round(new_s, 3)
+            sp["end_sec"] = round(new_e, 3)
+            sp["vlm_refined"] = True
+            refined_indices.append(idx)
+            vlm_pairs[idx] = pair
+
+        if refined_indices and len(copied) > 1:
+            # Pool Adjacent Violators Algorithm (PAVA) preserving chronological start order
+            starts = [float(sp.get("start_sec", 0.0)) for sp in copied]
+            blocks: list[list[float]] = []
+            for s_val in starts:
+                blocks.append([s_val, 1.0])
+                while len(blocks) >= 2 and (blocks[-2][0] / blocks[-2][1]) > (blocks[-1][0] / blocks[-1][1]):
+                    b2 = blocks.pop()
+                    blocks[-1][0] += b2[0]
+                    blocks[-1][1] += b2[1]
+            mono_starts: list[float] = []
+            for s_sum, cnt in blocks:
+                mono_starts.extend([s_sum / cnt] * int(round(cnt)))
+
+            for sp, m_s in zip(copied, mono_starts):
+                old_s = float(sp.get("start_sec", m_s))
+                old_e = float(sp.get("end_sec", m_s + 2.0))
+                span_dur = max(0.5, old_e - old_s)
+                c_s = max(min_w, min(max_w - 0.5, m_s))
+                c_e = max(c_s + 0.5, min(max_w, c_s + span_dur if abs(c_s - old_s) > 1e-3 else old_e))
+                sp["start_sec"] = round(c_s, 3)
+                sp["end_sec"] = round(c_e, 3)
+
+        return copied, {
+            "applied": len(refined_indices) > 0,
+            "refined_indices": refined_indices,
+            "vlm_pairs": {str(k): list(v) for k, v in vlm_pairs.items()},
+            "alpha_vlm": round(alpha, 4),
         }

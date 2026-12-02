@@ -184,6 +184,7 @@ def _slice_gpu_batch(
     *,
     rng: np.random.Generator | None = None,
     augment: bool = False,
+    multi_res_128: bool = False,
     target_device: torch.device | None = None,
 ) -> dict[str, Any]:
     """Slice a GPU or CPU bucket once on dim-0, then apply temporal subsampling + noise on device."""
@@ -206,7 +207,19 @@ def _slice_gpu_batch(
         for b in BACKBONE_DIMS_3BB
     }
 
-    if augment and rng is not None and m_v >= 40 and rng.random() < 0.70:
+    if augment and multi_res_128 and rng is not None and m_v >= 40 and rng.random() < 0.35:
+        m_up = int(rng.choice([64, 96, 128] if k_ev <= 4 else [64, 96]))
+        pos = torch.linspace(0.0, float(m_v - 1), m_up, device=device, dtype=torch.float32)
+        i0 = pos.floor().long()
+        i1 = torch.clamp(i0 + 1, max=m_v - 1)
+        w_pts = (pos - i0.float()).view(1, m_up)
+        pts_b = pts_b[:, i0] * (1.0 - w_pts) + pts_b[:, i1] * w_pts
+        w_emb = w_pts.to(dtype=fe_dtype).unsqueeze(-1)
+        fe_b = {
+            b: F.normalize(v[:, i0] * (1.0 - w_emb) + v[:, i1] * w_emb, dim=-1)
+            for b, v in fe_b.items()
+        }
+    elif augment and rng is not None and m_v >= 40 and rng.random() < 0.70:
         m_sub = int(rng.integers(max(36, int(m_v * 0.75)), m_v + 1))
         pick_np = np.sort(rng.choice(m_v, size=m_sub, replace=False))
         pick_d = torch.from_numpy(pick_np).to(device=device, dtype=torch.long)
@@ -358,6 +371,8 @@ def _train_single_seed(
     adapter_bottleneck: int,
     peak_window_radius: int,
     use_relation_prior: bool = False,
+    use_motion_tokens: bool = False,
+    multi_res_128: bool = False,
     use_ccl: bool = False,
     ccl_weight: float = 0.35,
     ema_decay: float = 0.995,
@@ -385,6 +400,7 @@ def _train_single_seed(
         adapter_bottleneck=adapter_bottleneck,
         peak_window_radius=peak_window_radius,
         use_relation_prior=use_relation_prior,
+        use_motion_tokens=use_motion_tokens,
     ).to(device)
     ema_model: CrossModalVPGTransformer | None = None
     ema_params: list[torch.Tensor] = []
@@ -417,7 +433,14 @@ def _train_single_seed(
         ep_loss = 0.0
         for step_i, bi in enumerate(b_ord):
             k_ev, idx = batches[int(bi)]
-            batch = _slice_gpu_batch(tr_buckets[k_ev], idx, rng=rng, augment=True, target_device=device)
+            batch = _slice_gpu_batch(
+                tr_buckets[k_ev],
+                idx,
+                rng=rng,
+                augment=True,
+                multi_res_128=multi_res_128,
+                target_device=device,
+            )
             opt.zero_grad(set_to_none=True)
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
@@ -828,6 +851,7 @@ def evaluate_split(
     *,
     extra_model_dirs: Sequence[Path] = (),
     use_dense128: bool = False,
+    coarse_to_fine_top_k: int = 0,
     eval_hybrid_dp: bool = False,
     apply_order_projection: bool = True,
     top_k_rerank: int = 12,
@@ -842,7 +866,11 @@ def evaluate_split(
     t0 = time.perf_counter()
     manifest = json.loads((work_root / "splits" / f"{split}_manifest.json").read_text(encoding="utf-8"))
     store = _load_split_feature_store(work_root, split)
-    dense_fdata = _load_dense128_frame_data(work_root, split, 128) if use_dense128 else {}
+    dense_fdata = (
+        _load_dense128_frame_data(work_root, split, 128)
+        if (use_dense128 or int(coarse_to_fine_top_k) > 0)
+        else {}
+    )
     hp = _load_locked_stage1_hparams(work_root)
     qb = _build_or_load_tune_query_bank(work_root)
 
@@ -915,6 +943,35 @@ def evaluate_split(
                     "span_align": float(span_align),
                     "event_spans": [dict(sp.to_dict()) for sp in res.spans],
                 })
+            if int(coarse_to_fine_top_k) > 0 and dense_fdata and c_entries:
+                c2f_n = min(len(c_entries), int(coarse_to_fine_top_k))
+                c2f_items: list[dict[str, Any]] = []
+                c2f_idxs: list[int] = []
+                for idx_e, ce in enumerate(c_entries[:c2f_n]):
+                    fd128 = dense_fdata.get(f"full::{ce['video_id']}")
+                    if fd128 is None:
+                        continue
+                    ts128 = fd128["pts_sec"].astype(np.float64)
+                    dur128 = max(float(fd128.get("duration", 0.0)), float(ts128[-1]))
+                    c2f_items.append({
+                        "timestamps_sec": ts128,
+                        "duration_sec": dur128,
+                        "frame_embeddings_by_backbone": {b: fd128[b] for b in BACKBONE_DIMS_3BB},
+                        "frame_ordinals": fd128["ordinals"].tolist(),
+                    })
+                    c2f_idxs.append(idx_e)
+                if c2f_items:
+                    c2f_out = grounder.localize_batch_with_signals(
+                        c2f_items,
+                        cl_embs,
+                        clause_ids=cids,
+                        clause_texts=etxts,
+                        relations_to_prev=rels,
+                    )
+                    for idx_e, (res_f, vm_f, sa_f) in zip(c2f_idxs, c2f_out):
+                        c_entries[idx_e]["vid_match"] = float(vm_f)
+                        c_entries[idx_e]["span_align"] = float(sa_f)
+                        c_entries[idx_e]["event_spans"] = [dict(sp.to_dict()) for sp in res_f.spans]
             for _r, vid_s, s1_sc in tail_entries:
                 c_entries.append({
                     "video_id": vid_s,
@@ -1085,6 +1142,8 @@ def main() -> None:
     parser.add_argument("--adapter-bottleneck", type=int, default=0)
     parser.add_argument("--peak-window-radius", type=int, default=0)
     parser.add_argument("--use-relation-prior", action="store_true")
+    parser.add_argument("--use-motion-tokens", action="store_true")
+    parser.add_argument("--multi-res-128", action="store_true")
     parser.add_argument("--use-ccl", action="store_true")
     parser.add_argument("--ccl-weight", type=float, default=0.35)
     parser.add_argument("--use-2d-aux", action="store_true")
@@ -1096,6 +1155,7 @@ def main() -> None:
     parser.add_argument("--eval-split", default="tune", choices=("tune", "valid_confirm"))
     parser.add_argument("--eval-tag", default="")
     parser.add_argument("--use-dense128", action="store_true")
+    parser.add_argument("--coarse-to-fine-top-k", type=int, default=0)
     parser.add_argument("--eval-hybrid-dp", action="store_true")
     parser.add_argument("--no-order-proj", action="store_true")
     parser.add_argument("--top-k-rerank", type=int, default=12)
@@ -1166,6 +1226,8 @@ def main() -> None:
                 adapter_bottleneck=args.adapter_bottleneck,
                 peak_window_radius=args.peak_window_radius,
                 use_relation_prior=args.use_relation_prior,
+                use_motion_tokens=args.use_motion_tokens,
+                multi_res_128=args.multi_res_128,
                 use_ccl=args.use_ccl,
                 ccl_weight=args.ccl_weight,
                 use_2d_aux=args.use_2d_aux,
@@ -1214,6 +1276,7 @@ def main() -> None:
             eval_dir,
             extra_model_dirs=extra_dirs,
             use_dense128=args.use_dense128,
+            coarse_to_fine_top_k=args.coarse_to_fine_top_k,
             eval_hybrid_dp=args.eval_hybrid_dp,
             apply_order_projection=not args.no_order_proj,
             top_k_rerank=args.top_k_rerank,
