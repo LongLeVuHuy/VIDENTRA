@@ -1,5 +1,21 @@
 # Tiến độ triển khai VIDENTRA
 
+## 02/12/2026 (h) — Chẩn đoán lỗi Over-Length & VLM Refine Gate, triển khai Ablation có đối chứng (RTX 3060 6GB)
+
+- **Chẩn đoán lỗi `v4` E2E (`Tune 200q`, `220` video, GT-isolated qua `scripts/diagnose_vpg_v4_errors.py`):**
+  - Trong `127` ca đúng video (`188/200`) nhưng trượt chuỗi (`61/200` đạt): `49/127` (`38.58%`) trượt đúng 1 sự kiện (`K=3: 22/36`, `K≥4: 27/91`), `78/127` (`61.42%`) trượt `≥2` sự kiện (`K=3: 14/36`, `K≥4: 64/91`), **`0/127` trượt chỉ vì thứ tự**.
+  - Nguyên nhân chính là **Short-Event Over-Length Hedging**: `42/49` (`85.7%`) ca trượt 1 sự kiện (`dur_ratio_median = 2.71×`, `pred 23.55s` vs `GT 9.43s`) và `264/321` (`82.2%`) toàn bộ sự kiện trượt (`dur_ratio_median = 3.02×`, `pred 28.50s` vs `GT 8.00s`) bị kéo quá dài, trong khi `0/49` ca trượt 1 sự kiện bị `zero_overlap` (`tIoU = 0`).
+  - Bước `--vlm-refine-weakest` chỉ kích hoạt `4/200` ca (`0` ca đổi trượt→đạt, `0` ca đổi đạt→trượt) vì bỏ qua **`186/200`** ca (`116` ca thực sự sai chuỗi, `46/49` ca trượt 1 sự kiện) do `sp["score"] = sigmoid(clause_match_logits)` bão hòa gần `0.999` trên video đúng.
+- **Triển khai TDD & Chỉnh sửa mã nguồn:**
+  - `src/videntra/localization/vpg_transformer.py`: thêm `compute_asymmetric_duration_loss`, `sharp_targets=False` trong `compute_attention_alignment_loss`, scale bán kính `_peak_anchored_boundary_prob` theo `M/48`.
+  - `scripts/train_vpg_transformer.py`: thêm `--init-from-dir`, `--override-peak-radius`, `--dur-loss-weight`, `--dur-w-over`, `--dur-w-under`, `--sharp-targets`, log latency `mean/p95/p99` & per-query hits/groups.
+  - `scripts/benchmark_local_unified.py`: thêm `--export-vlm-preds` đóng băng dự đoán trước/sau VLM; thêm `scripts/diagnose_vpg_v4_errors.py`.
+  - `tests/localization/test_vpg_transformer.py`: bổ sung 3 unit test theo đúng Red-Green TDD (`26 passed`).
+- **Kết quả Ablation (`Zero Leakage`, chỉ chạy trên `Tune`):**
+  - *Giao thức 1 (`3-Backbone 48f`, `Tune 400q`, `9,207` video sạch):* `vpg_sota_v3` giữ vững **`133/400 (33.25%)`**, `dur_ratio = 1.2017×`, lat `89.74/124.37/225.20 ms`, `171.33 MiB`. `Abl A (+AsymDur 0.8 +SharpTargets)` đạt `126/400 (31.50%, net=-7, CI95 [-3.50%, -0.25%])`; `Abl B (+peak_radius=4)` đạt `124/400 (31.00%, net=-9 vs v3, CI95 [-5.00%, +0.50%])`; `vpg_v4_debiased` đạt `130/400 (32.50%, net=-3, CI95 [-3.25%, +1.50%])`. Tất cả kết quả âm được giữ lại nguyên vẹn; **không mở lại `Valid-Confirm`**, giữ **`vpg_sota_v3`** làm Champion `48f`.
+  - *Giao thức 2 (`E2E Lean Cascade + VLM margin_gate=0.32 + C2F Top-5`, `Tune 200q`, VLM cache rỗng đầu mỗi lượt):* Baseline `v4 (+VLM refine)` đạt `61/200 (30.50%)`, `VH@1 = 94.00%`, `PE = 58.34%`, `p99 = 4,178.77 ms`; **Ablation E1 (TẮT `--vlm-refine-weakest`)** giữ nguyên **`61/200 (30.50%)` & `94.00%`**, tăng `Per-Event` lên **`58.46%`** và giảm **`p99` xuống `2,788.33 ms` (`-1,390.44 ms`)**; **Ablation E2 (`vpg_v4_debiased + refine`)** đạt `56/200 (28.00%, net=-5, CI95 [-6.50%, +1.00%])` (pre-VLM `VH@1` tăng `88.50% → 90.00%`, `PE` tăng `55.24% → 57.42%`, `too_long` 1-miss giảm `85.7% → 74.0%`, nhưng `too_short`/`zero_overlap` tăng làm giảm pass `tIoU ≥ 0.5`).
+- **Receipt:** [`vpg_overlength_debias_ablation_20261202.md`](../benchmark/vpg_overlength_debias_ablation_20261202.md) & [`.json`](../benchmark/vpg_overlength_debias_ablation_20261202.json) (kèm SHA-256 checkpoints & lệnh tái lập).
+
 ## 02/12/2026 (g) — Chạy lại v3/v4 trên RTX 3060 và kiểm chứng so sánh liên hệ thống
 
 - Chạy scripts/benchmark_local_unified.py trên 200 truy vấn ActivityNet thuộc Tune với 220 video trong index, 1 lượt v3 và 2 lượt v4, cache điểm VLM trống đầu mỗi lượt. Lệnh và hash checkpoint nằm trong [receipt đối chứng](../benchmark/vpg_upgrade_audit_20261202.json). Trước VLM, v3 và v4 đúng lần lượt 57 và 59 chuỗi. Sau VLM, v3 đạt 183/200 video và 55/200 chuỗi, v4 đạt 188/200 video và 61/200 chuỗi trong cả hai lượt. Lượt v4 đầu có median E2E 363,36 ms và p99 4.181,85 ms. Lượt v4 thứ hai ghi nhận chỉnh biên cho 4/200 truy vấn.

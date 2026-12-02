@@ -46,6 +46,7 @@ from videntra.localization.vpg_transformer import (
     JointVPGTransformerGrounder,
     compute_1d_giou_loss,
     compute_1d_wasserstein_distance,
+    compute_asymmetric_duration_loss,
     compute_attention_alignment_loss,
     compute_order_margin_loss,
     compute_temporal_wasserstein_reward,
@@ -381,6 +382,12 @@ def _train_single_seed(
     neg_every: int = 2,
     lr: float,
     device: torch.device,
+    init_from_dir: Path | None = None,
+    override_peak_radius: int | None = None,
+    dur_loss_weight: float = 0.0,
+    dur_w_over: float = 1.0,
+    dur_w_under: float = 0.25,
+    sharp_targets: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     torch.manual_seed(seed)
@@ -388,20 +395,27 @@ def _train_single_seed(
     rng = np.random.default_rng(seed)
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
 
-    model = CrossModalVPGTransformer(
-        backbone_dims=BACKBONE_DIMS_3BB,
-        d_model=d_model,
-        d_grid=d_grid,
-        n_heads=n_heads,
-        n_enc_layers=n_enc_layers,
-        n_dec_layers=n_dec_layers,
-        dropout=dropout,
-        min_span_dur=min_span_dur,
-        adapter_bottleneck=adapter_bottleneck,
-        peak_window_radius=peak_window_radius,
-        use_relation_prior=use_relation_prior,
-        use_motion_tokens=use_motion_tokens,
-    ).to(device)
+    init_ckpt = (Path(init_from_dir) / f"vpg_transformer_s{seed}.pt") if init_from_dir is not None else None
+    if init_ckpt is not None and init_ckpt.is_file():
+        model = load_vpg_checkpoint(init_ckpt, device=device)
+        if override_peak_radius is not None:
+            model.peak_window_radius = int(override_peak_radius)
+    else:
+        eff_pr = int(override_peak_radius) if override_peak_radius is not None else int(peak_window_radius)
+        model = CrossModalVPGTransformer(
+            backbone_dims=BACKBONE_DIMS_3BB,
+            d_model=d_model,
+            d_grid=d_grid,
+            n_heads=n_heads,
+            n_enc_layers=n_enc_layers,
+            n_dec_layers=n_dec_layers,
+            dropout=dropout,
+            min_span_dur=min_span_dur,
+            adapter_bottleneck=adapter_bottleneck,
+            peak_window_radius=eff_pr,
+            use_relation_prior=use_relation_prior,
+            use_motion_tokens=use_motion_tokens,
+        ).to(device)
     ema_model: CrossModalVPGTransformer | None = None
     ema_params: list[torch.Tensor] = []
     cur_params: list[torch.Tensor] = []
@@ -479,14 +493,25 @@ def _train_single_seed(
                     tau_f,
                     gt,
                     inside_logits=out["inside_logits"].float(),
+                    sharp_targets=bool(sharp_targets),
                 )
                 loss = 1.2 * l_l1 + 2.0 * l_giou + 1.5 * l_chain + 0.8 * l_ord + 0.5 * l_att
+                if float(dur_loss_weight) > 0.0:
+                    l_dur = compute_asymmetric_duration_loss(
+                        pred, gt, w_over=float(dur_w_over), w_under=float(dur_w_under)
+                    )
+                    loss = loss + float(dur_loss_weight) * l_dur
 
                 for aux_sp in out["layer_spans"][:-1]:
                     a_f = aux_sp.float()
                     a_giou, _ = compute_1d_giou_loss(a_f, gt)
                     a_l1 = F.smooth_l1_loss(a_f, gt, beta=0.02)
                     loss = loss + 0.25 * (a_l1 + 1.5 * a_giou)
+                    if float(dur_loss_weight) > 0.0:
+                        a_dur = compute_asymmetric_duration_loss(
+                            a_f, gt, w_over=float(dur_w_over), w_under=float(dur_w_under)
+                        )
+                        loss = loss + 0.25 * float(dur_loss_weight) * a_dur
 
                 if use_2d_aux:
                     # Auxiliary 2D span supervision for Hybrid Axial-VPG + DP
@@ -1112,9 +1137,14 @@ def evaluate_split(
         "best_beta": best_beta,
         "best_metrics": results_by_cfg[best_cfg_key],
         "alpha_beta_sweep": results_by_cfg,
+        "mean_latency_ms": round(float(np.mean(latencies_ms)) if latencies_ms else 0.0, 2),
         "median_latency_ms": round(float(np.median(latencies_ms)) if latencies_ms else 0.0, 2),
+        "p95_latency_ms": round(float(np.percentile(latencies_ms, 95)) if latencies_ms else 0.0, 2),
+        "p99_latency_ms": round(float(np.percentile(latencies_ms, 99)) if latencies_ms else 0.0, 2),
         "peak_vram_allocated_mib": peak_vram,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "query_ids": [str(q["query_id"]) for q in cap_queries],
+        "source_group_ids": [str(q.get("source_group_id") or q["video_id"]) for q in cap_queries],
         "best_per_query_hits": best_hits,
         "best_preds_by_qid": best_preds,
     }
@@ -1141,6 +1171,12 @@ def main() -> None:
     parser.add_argument("--min-span-dur", type=float, default=0.015)
     parser.add_argument("--adapter-bottleneck", type=int, default=0)
     parser.add_argument("--peak-window-radius", type=int, default=0)
+    parser.add_argument("--init-from-dir", type=Path, default=None)
+    parser.add_argument("--override-peak-radius", type=int, default=None)
+    parser.add_argument("--dur-loss-weight", type=float, default=0.0)
+    parser.add_argument("--dur-w-over", type=float, default=1.0)
+    parser.add_argument("--dur-w-under", type=float, default=0.25)
+    parser.add_argument("--sharp-targets", action="store_true")
     parser.add_argument("--use-relation-prior", action="store_true")
     parser.add_argument("--use-motion-tokens", action="store_true")
     parser.add_argument("--multi-res-128", action="store_true")
@@ -1235,6 +1271,12 @@ def main() -> None:
                 neg_every=args.neg_every,
                 lr=args.lr,
                 device=device,
+                init_from_dir=args.init_from_dir,
+                override_peak_radius=args.override_peak_radius,
+                dur_loss_weight=args.dur_loss_weight,
+                dur_w_over=args.dur_w_over,
+                dur_w_under=args.dur_w_under,
+                sharp_targets=args.sharp_targets,
             )
             seed_reports.append(rep)
             _free_cuda()
@@ -1284,7 +1326,7 @@ def main() -> None:
             rerank_betas=betas,
             device=device,
         )
-        out_report = {k: v for k, v in res.items() if k not in ("best_per_query_hits", "best_preds_by_qid")}
+        out_report = {k: v for k, v in res.items() if k != "best_preds_by_qid"}
         mode_tag = "hybrid_dp" if args.eval_hybrid_dp else ("no_proj" if args.no_order_proj else "direct")
         suffix = f"_{args.eval_tag.strip()}" if args.eval_tag.strip() else ""
         tag = f"eval_{args.eval_split}_{'128f' if args.use_dense128 else '48f'}_{mode_tag}{suffix}.json"

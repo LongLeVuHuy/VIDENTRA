@@ -448,6 +448,7 @@ def main() -> None:
     parser.add_argument("--skip-llm-chunking", action="store_true", default=False)
     parser.add_argument("--rules-only-eval", action="store_true", default=False)
     parser.add_argument("--export-preds", type=Path, default=None)
+    parser.add_argument("--export-vlm-preds", type=Path, default=None)
     parser.add_argument("--grounder-dir", type=Path, default=None)
     parser.add_argument("--grounder-grid-m", type=int, default=128)
     parser.add_argument("--grounder-direct-high-res", action="store_true", default=False)
@@ -692,6 +693,9 @@ def main() -> None:
         post_ranks: list[int | None] = []
         pre_preds: dict[str, Any] = {}
         post_preds: dict[str, Any] = {}
+        vlm_rerank_meta_by_qid: dict[str, Any] = {}
+        ref_meta_by_qid: dict[str, Any] = {}
+        refinement_summary: dict[str, int] = {"applied": 0, "all_events_confident": 0, "no_refined_span": 0}
         vlm_lats_ms: list[float] = []
         vlm_sub_queries = [c["query"] for c in vlm_captured]
 
@@ -729,6 +733,7 @@ def main() -> None:
                 focus_weights_by_id=focus_weights_by_id or None,
                 keyframes_by_id={v: keyframes_all[v] for v in top_k_cands if v in keyframes_all} or None,
             )
+            vlm_rerank_meta_by_qid[qid] = dict(_vlm_st) if isinstance(_vlm_st, dict) else {}
             post_spans_top1 = None
             if args.vlm_refine_weakest and post_order:
                 top1_v = post_order[0]
@@ -741,7 +746,18 @@ def main() -> None:
                         keyframe_entries=keyframes_all.get(top1_v),
                     )
                     if ref_info.get("applied"):
+                        refinement_summary["applied"] += 1
                         post_spans_top1 = ref_spans
+                    elif ref_info.get("reason") == "all_events_confident":
+                        refinement_summary["all_events_confident"] += 1
+                    else:
+                        refinement_summary["no_refined_span"] += 1
+                    ref_meta_by_qid[qid] = {
+                        "top1_video_id": top1_v,
+                        "ref_info": dict(ref_info),
+                        "pre_refine_spans": [dict(sp) for sp in top1_spans],
+                        "post_refine_spans": [dict(sp) for sp in ref_spans] if ref_info.get("applied") else None,
+                    }
             _sync_cuda()
             vlm_lats_ms.append((time.perf_counter() - t0_v) * 1000.0)
             post_ranks.append((post_order.index(gt_vid) + 1) if gt_vid in post_order else None)
@@ -765,6 +781,24 @@ def main() -> None:
         vlm.unload()
         _free_cuda()
 
+        if args.export_vlm_preds is not None:
+            args.export_vlm_preds.parent.mkdir(parents=True, exist_ok=True)
+            tmp_vlm_exp = args.export_vlm_preds.with_suffix(".json.tmp")
+            tmp_vlm_exp.write_text(
+                json.dumps(
+                    {
+                        "pre_preds": pre_preds,
+                        "post_preds": post_preds,
+                        "vlm_rerank_meta": vlm_rerank_meta_by_qid,
+                        "refinement_meta": ref_meta_by_qid,
+                        "refinement_summary": refinement_summary,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            tmp_vlm_exp.replace(args.export_vlm_preds)
+
         fc_pre = evaluate_activitynet_full_chain(vlm_sub_queries, pre_preds, indexed_video_ids=indexed_vids, tiou_threshold=0.5)
         fc_pre.pop("per_query_hits", None)
         fc_post = evaluate_activitynet_full_chain(vlm_sub_queries, post_preds, indexed_video_ids=indexed_vids, tiou_threshold=0.5)
@@ -782,6 +816,7 @@ def main() -> None:
             "slice_size": len(vlm_captured),
             "naive_multi_window_overwritten_queries": int(naive_overwritten_slice),
             "pre_vlm_parity_ok": bool(parity_match),
+            "refinement_summary": dict(refinement_summary) if args.vlm_refine_weakest else None,
             "before_vlm": {
                 "video_retrieval": _video_retrieval_metrics(pre_ranks),
                 "full_chain_localization": fc_pre,

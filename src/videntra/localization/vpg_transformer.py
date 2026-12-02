@@ -227,14 +227,15 @@ def _compute_pairwise_relation_prior(ref_spans: torch.Tensor, t_ctx: torch.Tenso
 
 
 def _peak_anchored_boundary_prob(logits: torch.Tensor, radius: int) -> torch.Tensor:
-    """Compute local-window softmax around peak logit `t* = argmax(logits)` in float32."""
+    """Compute resolution-scaled local-window softmax around peak `t* = argmax(logits)` in float32."""
     logits_f = logits.float()
     if radius <= 0:
         return F.softmax(logits_f, dim=-1).to(logits.dtype)
     m_v = logits_f.shape[-1]
+    eff_radius = max(int(radius), int(round(float(radius) * float(m_v) / 48.0)))
     peak_idx = logits_f.argmax(dim=-1, keepdim=True)
     idx = torch.arange(m_v, device=logits.device).view(1, 1, m_v)
-    in_win = (idx - peak_idx).abs() <= int(radius)
+    in_win = (idx - peak_idx).abs() <= eff_radius
     masked = logits_f.masked_fill(~in_win, -1e4)
     return F.softmax(masked, dim=-1).to(logits.dtype)
 
@@ -877,6 +878,25 @@ def compute_worst_clause_chain_loss(
     return soft_worst.mean()
 
 
+def compute_asymmetric_duration_loss(
+    pred_spans: torch.Tensor,
+    gt_spans: torch.Tensor,
+    *,
+    w_over: float = 1.0,
+    w_under: float = 0.25,
+    short_thresh: float = 0.15,
+    short_boost: float = 1.5,
+    eps: float = 0.01,
+) -> torch.Tensor:
+    """Penalize log duration ratio `(pred_dur + eps) / (gt_dur + eps)` asymmetrically for short events."""
+    dur_p = torch.clamp(pred_spans[..., 1].float() - pred_spans[..., 0].float(), min=1e-4)
+    dur_g = torch.clamp(gt_spans[..., 1].float() - gt_spans[..., 0].float(), min=1e-4)
+    log_ratio = torch.log((dur_p + float(eps)) / (dur_g + float(eps)))
+    pen = float(w_over) * F.relu(log_ratio).pow(2) + float(w_under) * F.relu(-log_ratio).pow(2)
+    short_w = torch.where(dur_g < float(short_thresh), float(short_boost), 1.0)
+    return (pen * short_w).mean()
+
+
 def compute_order_margin_loss(
     pred_spans: torch.Tensor,
     gt_spans: torch.Tensor,
@@ -914,6 +934,7 @@ def compute_attention_alignment_loss(
     gt_spans: torch.Tensor,
     *,
     inside_logits: torch.Tensor | None = None,
+    sharp_targets: bool = False,
 ) -> torch.Tensor:
     """Supervise inside-span mask (`inside_logits`/`attn_maps`) and boundary distributions `(p_start, p_end)`."""
     gs = gt_spans[..., 0:1]
@@ -921,9 +942,19 @@ def compute_attention_alignment_loss(
     tau_k = tau.unsqueeze(1)
 
     dur_gt = torch.clamp(ge - gs, min=0.03)
-    sigma = torch.clamp(dur_gt * 0.16, min=0.02, max=0.07)
-
-    inside_hard = ((tau_k >= gs - 0.35 * sigma) & (tau_k <= ge + 0.35 * sigma)).to(tau.dtype)
+    if sharp_targets:
+        sigma = torch.clamp(dur_gt * 0.10, min=0.010, max=0.045)
+        inside_hard = ((tau_k >= gs) & (tau_k <= ge)).to(tau.dtype)
+        # Ensure short spans falling strictly between coarse frames still activate their nearest center frame
+        empty_m = inside_hard.sum(dim=-1, keepdim=True) < 0.5
+        if bool(torch.any(empty_m)):
+            mid_gt = 0.5 * (gs + ge)
+            nearest_idx = torch.argmin((tau_k - mid_gt).abs(), dim=-1, keepdim=True)
+            nearest_oh = torch.zeros_like(inside_hard).scatter_(-1, nearest_idx, 1.0)
+            inside_hard = torch.where(empty_m, nearest_oh, inside_hard)
+    else:
+        sigma = torch.clamp(dur_gt * 0.16, min=0.02, max=0.07)
+        inside_hard = ((tau_k >= gs - 0.35 * sigma) & (tau_k <= ge + 0.35 * sigma)).to(tau.dtype)
     has_inside = inside_hard.sum(dim=-1) > 0.5
 
     if inside_logits is not None:

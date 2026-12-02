@@ -149,8 +149,9 @@ VIDENTRA/
 | **Lean 3-Stage VPG Cascade v3 + VLM** | 91.50% | 0.9482 | 27.50% (`55/200`) | 44.19% | 15.04% | 57.65% | 381.0 / 1,239.5 ms | 2,909.4 / 3,138.4 ms |
 | **Lean 3-Stage VPG Cascade (`vpg_sota_v4` Motion + RL) + Coarse-to-Fine Top-5 (Không VLM)** | 88.50% | 0.9320 | 29.50% (`59/200`) | 47.67% | **15.93%** | 55.24% | 323.2 / 325.8 ms | **347.1 / 371.3 ms** |
 | **Lean 3-Stage VPG Cascade (`vpg_sota_v4` + C2F Top-5) + Weakest-Event VLM Storyboard & Boundary Refine** | **94.00%** | **0.9632** | **30.50%** (`61/200`) | **50.00%** | **15.93%** | 58.34% | 336.4 / 1,339.0 ms | 2,866.0 / 3,885.9 ms |
+| **Lean 3-Stage VPG Cascade (`Motion + RL + C2F Top-5`) + VLM Rerank (Tắt Refine Biên)** | **94.00%** | **0.9632** | **30.50%** (`61/200`) | **50.00%** | **15.93%** | **58.46%** | **336.2** / **1,204.8 ms** | **2,703.9 / 2,788.3 ms** |
 
-Chạy lại trên cùng 200 truy vấn Tune cho kết quả v3 đúng 55 chuỗi và v4 đúng 61 chuỗi. V4 sửa được 10 ca và mất 4 ca. Chênh lệch +3,0 điểm phần trăm có khoảng tin cậy 95% [−0,5, +6,5] theo paired bootstrap trên 200 source groups. Hai lượt v4 đều đạt 188/200 video đúng và 61/200 chuỗi đúng, với p99 lần lượt 4,18 s và 3,79 s. Ở lượt ghi nhận theo truy vấn, bước VLM chỉnh biên thực sự áp dụng cho 4/200 ca. [Receipt chạy lại](benchmark/vpg_upgrade_audit_20261202.json)
+Chạy lại trên cùng 200 truy vấn Tune cho kết quả v3 đúng 55 chuỗi và v4 đúng 61 chuỗi. V4 sửa được 10 ca và mất 4 ca. Chênh lệch +3,0 điểm phần trăm có khoảng tin cậy 95% [−0,5, +6,5] theo paired bootstrap trên 200 source groups. Chẩn đoán 127 ca đúng video/trượt chuỗi (`49` trượt 1 sự kiện, `78` trượt nhiều sự kiện, `0` sai thứ tự đơn thuần) cho thấy nguyên nhân chính là kéo dài sự kiện ngắn (`too_long = 85.7%`, `dur_ratio = 2.71×`), trong khi bước VLM chỉnh biên chỉ kích hoạt `4/200` ca (`0` ca đổi trượt→đạt) vì bỏ qua `186/200` ca do điểm `match` bão hòa gần `1.0`. Tắt bước chỉnh biên (hàng cuối bảng) giữ nguyên `61/200`, nhích `Per-Event` lên `58.46%` và cắt `p99` xuống **`2,788.3 ms`**. [Receipt chạy lại](benchmark/vpg_upgrade_audit_20261202.json) · [Receipt chẩn đoán & ablation](benchmark/vpg_overlength_debias_ablation_20261202.md)
 
 ### 5.2. Đối Chứng 3-Backbone Độc Lập (`Tune 400q` & `Valid-Confirm 400q`, `Test` & `fresh_test` Niêm Phong)
 
@@ -169,6 +170,8 @@ Chạy lại trên cùng 200 truy vấn Tune cho kết quả v3 đúng 55 chuỗ
 | **CrossModalVPGTransformer (`2.4K` + GIRL-RL)** | `Valid-Confirm` (`400q`) | 92.25% | 26.25% (`105/400`) | 29.25% | 41.50% | 9.79% | 52.00% | **80.9 MiB** |
 | **CrossModalVPGTransformer (`9.2K` + PR-DETR Prior + CCL, 48f)** | `Valid-Confirm` (`400q`) | **92.50%** | **30.75%** (`123/400`) | **34.00%** | **45.00%** | **15.46%** | **57.34%** | 83.9 MiB |
 | **CrossModalVPGTransformer (`9.2K` + Motion + Multi-Res + RL, 48f)** | `Valid-Confirm` (`400q`) | 92.25% | 30.50% (`122/400`) | 33.50% | **45.00%** | 14.95% | 55.76% | 173.0 MiB |
+
+*(Ghi chú Zero Leakage: Đợt ablation khử thiên lệch độ dài trên `Tune 400q` rút `dur_ratio` trung vị từ `1.2017×` xuống `1.1165×–1.1314×` nhưng giảm `Full-Chain Hit@1` xuống `31.00%–32.50%`, nên giữ nguyên `CrossModalVPGTransformer (9.2K + PR-DETR Prior + CCL, 48f)` làm Champion và không mở lại `Valid-Confirm`; xem [Receipt chẩn đoán & ablation](benchmark/vpg_overlength_debias_ablation_20261202.md).)*
 
 ### 5.3. ActivityNet Captions & VideoComp — Sealed Test (`Zero Leakage`, `seed = 20261124`)
 

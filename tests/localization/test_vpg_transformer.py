@@ -521,3 +521,70 @@ def test_coarse_to_fine_48f_to_128f_refinement(tmp_path: Path) -> None:
     assert refined[0]["m_used"] == 32
 
 
+def test_asymmetric_duration_loss_penalizes_overlength_more_than_underlength() -> None:
+    from videntra.localization.vpg_transformer import compute_asymmetric_duration_loss
+
+    gt = torch.tensor([[[0.20, 0.30], [0.50, 0.80]]], dtype=torch.float32)  # short (0.10) & long (0.30)
+    pred_exact = gt.clone()
+    l_exact = compute_asymmetric_duration_loss(pred_exact, gt)
+    assert float(l_exact.item()) < 1e-7
+
+    # Equal magnitude log-ratio perturbation: 2x longer vs 2x shorter around eps=0.01
+    pred_over = torch.tensor([[[0.20, 0.41], [0.35, 0.96]]], dtype=torch.float32)
+    pred_under = torch.tensor([[[0.20, 0.245], [0.50, 0.645]]], dtype=torch.float32)
+    l_over = compute_asymmetric_duration_loss(pred_over, gt, w_over=1.0, w_under=0.25)
+    l_under = compute_asymmetric_duration_loss(pred_under, gt, w_over=1.0, w_under=0.25)
+    assert float(l_over.item()) > 2.5 * float(l_under.item())
+
+    # Short event error (dur < 0.15) receives boosted gradient over long event error (dur >= 0.15)
+    gt_pair = torch.tensor([[[0.10, 0.18], [0.50, 0.74]]], dtype=torch.float32)  # 0.08 vs 0.24
+    # Double duration error cleanly on index 0 vs index 1
+    p_short_err = torch.tensor([[[0.10, 0.26], [0.50, 0.74]]], dtype=torch.float32)
+    p_long_err = torch.tensor([[[0.10, 0.18], [0.50, 0.98]]], dtype=torch.float32)
+    l_s = compute_asymmetric_duration_loss(p_short_err, gt_pair, short_thresh=0.15, short_boost=1.5)
+    l_l = compute_asymmetric_duration_loss(p_long_err, gt_pair, short_thresh=0.15, short_boost=1.5)
+    assert float(l_s.item()) > float(l_l.item())
+
+
+def test_peak_anchored_boundary_prob_scales_with_resolution() -> None:
+    from videntra.localization.vpg_transformer import _peak_anchored_boundary_prob
+
+    # M=48 -> eff_radius = 4 (at most 9 non-zero elements around peak)
+    logits_48 = torch.zeros((1, 2, 48), dtype=torch.float32)
+    logits_48[0, 0, 20] = 5.0
+    logits_48[0, 1, 30] = 5.0
+    p48 = _peak_anchored_boundary_prob(logits_48, radius=4)
+    assert int((p48[0, 0] > 1e-6).sum().item()) <= 9
+    assert float(p48[0, 0, 0].item()) < 1e-6
+
+    # M=128 -> scales proportionally: round(4 * 128 / 48) = 11 -> at most 23 non-zero elements (~18% of video)
+    logits_128 = torch.zeros((1, 2, 128), dtype=torch.float32)
+    logits_128[0, 0, 60] = 5.0
+    logits_128[0, 1, 90] = 5.0
+    p128 = _peak_anchored_boundary_prob(logits_128, radius=4)
+    nz = int((p128[0, 0] > 1e-6).sum().item())
+    assert 15 < nz <= 23
+    assert float(p128[0, 0, 0].item()) < 1e-6
+
+    # radius=0 remains global softmax
+    p_glob = _peak_anchored_boundary_prob(logits_48, radius=0)
+    assert int((p_glob[0, 0] > 1e-6).sum().item()) == 48
+
+
+def test_attention_alignment_sharp_targets_no_dilation() -> None:
+    from videntra.localization.vpg_transformer import compute_attention_alignment_loss
+
+    tau = torch.linspace(0.0, 1.0, 48).unsqueeze(0)
+    gt = torch.tensor([[[0.20, 0.25], [0.60, 0.80]]], dtype=torch.float32)
+    in_logits = torch.zeros((1, 2, 48), dtype=torch.float32, requires_grad=True)
+    ps = torch.full((1, 2, 48), 1.0 / 48.0, dtype=torch.float32, requires_grad=True)
+    pe = torch.full((1, 2, 48), 1.0 / 48.0, dtype=torch.float32, requires_grad=True)
+
+    loss_sharp = compute_attention_alignment_loss([], ps, pe, tau, gt, inside_logits=in_logits, sharp_targets=True)
+    assert torch.isfinite(loss_sharp) and float(loss_sharp.item()) > 0.0
+    loss_sharp.backward()
+    assert in_logits.grad is not None and torch.isfinite(in_logits.grad).all()
+    assert ps.grad is not None and torch.isfinite(ps.grad).all()
+
+
+
