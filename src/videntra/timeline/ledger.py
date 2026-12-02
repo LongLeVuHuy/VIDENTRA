@@ -1,16 +1,14 @@
 """Typed frame timeline ledger with Parquet streaming and exact-seek lookup."""
 from dataclasses import dataclass
 from fractions import Fraction
-import hashlib
 from pathlib import Path
 from typing import Any, Iterator, Sequence
-import numpy as np
 
 import av
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from videntra.contracts.timing import interval, frame_endpoints
+from videntra.contracts.timing import interval
 from videntra.ingestion.decode import DecodedFrame, _format_pict_type
 from videntra.timeline.maps import PiecewiseSourceMap
 

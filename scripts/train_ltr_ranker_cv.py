@@ -23,7 +23,6 @@ from videntra.evaluation.provenance import (
     SOURCE_GROUP_RULE,
     assign_connected_source_groups,
     compute_source_manifest_hash,
-    resolve_canonical_source_group,
 )
 from videntra.ranking.features import (
     LTR_FEATURE_NAMES,

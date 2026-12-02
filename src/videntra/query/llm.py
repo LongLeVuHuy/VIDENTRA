@@ -33,6 +33,7 @@ from .rules import (
     VALID_COCO_CLASSES,
     normalize_object_requirements,
     resolve_coco_class,
+    split_query_sentences,
 )
 from .canonicalize import canonicalize_color, canonicalize_spatial
 from .cache import QueryGraphCache
@@ -203,9 +204,35 @@ Example:
 Query: "Người phụ nữ mặc áo đỏ đứng bên trái ô tô"
 {"lang":"vi","events":[{"id":"e1","vis":"người phụ nữ mặc áo đỏ đứng bên trái ô tô","ocr":[],"asr":[],"objs":[{"id":"p1","cls":"phụ nữ","cnt":1,"color":"đỏ"},{"id":"o1","cls":"ô tô","cnt":1,"color":""}],"pol":"pos"}],"spatial":[{"subj":"p1","op":"left_of","obj":"o1","pol":"pos"}],"temporal":[]}"""
 
+EVENT_CHUNK_V1_SYSTEM_PROMPT = """Split a video search description into chronological visual event chunks.
+Output ONLY compact single-line JSON with a JSON array of strings under "events".
+Example:
+Query: "A dog runs across a yard and then jumps over a fence."
+{"events":["A dog runs across a yard","The dog jumps over a fence"]}
+Rules:
+1. Split multi-action or multi-sentence queries into 2 to 6 concise chronological visual phrases (5-22 words each) in exact time order (invert "after"/"sau khi" clauses so the earlier event comes first); use 1 item only for single-action queries.
+2. Preserve key actors/objects/negation and resolve pronouns briefly ("the man", "the woman").
+3. Output ONLY {"events":[...]} as valid JSON, no markdown fences, no extra keys."""
+
+EVENT_CHUNK_ALIGNED_V2_SYSTEM_PROMPT = """Rewrite each numbered sentence from a video description into a clean, self-contained visual event phrase.
+Output ONLY compact single-line JSON: {"events":["event 1",...,"event K"]}
+Example:
+Input:
+1. A man stands behind a couch.
+2. He covers it with plastic.
+{"events":["A man stands behind a couch","The man covers the couch with plastic"]}
+Rules:
+1. Return EXACTLY the same number of strings in "events" as the number of numbered input sentences (1..K), in the exact same order. Never split one sentence into two or merge two sentences into one.
+2. Briefly resolve pronouns ("he", "she", "it", "they") using earlier context and trim filler ("is seen", "leads into") while preserving key actions/objects (5-26 words per item).
+3. Output ONLY {"events":[...]} as valid JSON, no numbering prefixes, no markdown fences, no extra keys."""
+
 
 def get_system_prompt_for_version(prompt_version: str = "compact-v1") -> str:
     """Return the system prompt corresponding to the given prompt_version."""
+    if prompt_version == "event-chunk-aligned-v2":
+        return EVENT_CHUNK_ALIGNED_V2_SYSTEM_PROMPT
+    if prompt_version == "event-chunk-v1":
+        return EVENT_CHUNK_V1_SYSTEM_PROMPT
     if prompt_version == "extractive-v2" or prompt_version.startswith(("extractive-", "lora-")):
         return EXTRACTIVE_V2_SYSTEM_PROMPT
     return COMPACT_WIRE_SYSTEM_PROMPT
@@ -772,8 +799,112 @@ class LocalSmallLLMBackend:
         except FuturesTimeoutError as exc:
             raise TimeoutError(f"LocalSmallLLMBackend exceeded deadline_ms={eff_deadline_ms}") from exc
 
+    def generate_batch(
+        self,
+        prompts: Sequence[str],
+        *,
+        system_prompts: Sequence[str] | None = None,
+        batch_size: int = 4,
+        max_new_tokens: int | None = None,
+    ) -> list[str | None]:
+        """Run left-padded batched generation on transformers backend with OOM step-down."""
+        if not prompts:
+            return []
+        if not self.enabled or not self._ensure_loaded():
+            return [None] * len(prompts)
+
+        eff_max_tokens = self.max_new_tokens if max_new_tokens is None else max(1, int(max_new_tokens))
+        sys_list = (
+            [str(s) for s in system_prompts]
+            if system_prompts is not None
+            else [get_system_prompt_for_version(self.prompt_version)] * len(prompts)
+        )
+        if self._loaded_backend != "transformers" or self._hf_model is None or self._hf_tokenizer is None:
+            out: list[str | None] = []
+            for p, sp in zip(prompts, sys_list):
+                try:
+                    out.append(self.generate(p, system_prompt=sp))
+                except Exception:
+                    out.append(None)
+            return out
+
+        import torch  # type: ignore
+
+        tok = self._hf_tokenizer
+        orig_side = getattr(tok, "padding_side", "right")
+        if getattr(tok, "pad_token_id", None) is None and getattr(tok, "eos_token_id", None) is not None:
+            tok.pad_token = tok.eos_token
+        results: list[str | None] = [None] * len(prompts)
+        eff_bs = max(1, int(batch_size))
+        eos_id = getattr(tok, "eos_token_id", None)
+
+        def _run_slice(indices: list[int]) -> list[str]:
+            texts = [
+                tok.apply_chat_template(
+                    [{"role": "system", "content": sys_list[i]}, {"role": "user", "content": prompts[i]}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                for i in indices
+            ]
+            tok.padding_side = "left"
+            inputs = tok(texts, padding=True, return_tensors="pt").to(self._hf_model.device)
+            in_len = int(inputs["input_ids"].shape[1])
+            gen_kwargs: dict[str, Any] = {"max_new_tokens": eff_max_tokens, "do_sample": False}
+            if eos_id is not None:
+                gen_kwargs["pad_token_id"] = eos_id
+            with torch.inference_mode():
+                outputs = self._hf_model.generate(**inputs, **gen_kwargs)
+            return [tok.decode(outputs[row_i, in_len:], skip_special_tokens=True) for row_i in range(len(indices))]
+
+        try:
+            with self._infer_lock:
+                idx_cursor = 0
+                while idx_cursor < len(prompts):
+                    sub = list(range(idx_cursor, min(len(prompts), idx_cursor + eff_bs)))
+                    try:
+                        sub_out = _run_slice(sub)
+                        for idx_i, txt in zip(sub, sub_out):
+                            results[idx_i] = txt
+                        idx_cursor += len(sub)
+                    except Exception as exc:
+                        if "out of memory" in str(exc).lower() and len(sub) > 1:
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                            eff_bs = max(1, len(sub) // 2)
+                            continue
+                        if len(sub) > 1:
+                            eff_bs = 1
+                            continue
+                        results[sub[0]] = None
+                        idx_cursor += 1
+        finally:
+            tok.padding_side = orig_side
+        return results
+
+    def unload(self) -> None:
+        """Release loaded LLM weights and reclaim CUDA VRAM."""
+        import gc
+
+        self._llama_model = None
+        self._hf_model = None
+        self._hf_tokenizer = None
+        self._loaded_backend = None
+        self._load_attempted = False
+        self._available = False
+        gc.collect()
+        try:
+            import torch  # type: ignore
+
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
     def close(self) -> None:
-        """Shut down the single reusable inference executor."""
+        """Shut down the single reusable inference executor and unload model weights."""
+        self.unload()
         self._executor.shutdown(wait=False)
 
 
@@ -1419,6 +1550,17 @@ class SemanticDecomposerValidator:
         )
         if enforce_extractive:
             self.validate_extractive_events(wire, original_query)
+        elif prompt_version in ("event-chunk-v1", "event-chunk-aligned-v2"):
+            q_tokens = _meaningful_grounding_tokens(original_query)
+            if not wire.events:
+                raise ValueError(f"{prompt_version} requires at least one event")
+            for idx, ev in enumerate(wire.events, start=1):
+                vis = str(ev.get("vis") or "").strip()
+                if is_generic_placeholder_clause(vis):
+                    raise ValueError(f"Generic placeholder visual clause in event {idx}: {vis!r}")
+                vis_tokens = _meaningful_grounding_tokens(vis)
+                if len(q_tokens) >= 3 and vis_tokens and not (vis_tokens & q_tokens):
+                    raise ValueError(f"Unanchored visual clause in event {idx}: {vis!r}")
 
         # Step 3 (pre-expansion): Temporal DAG cycle check
         self.check_temporal_dag(wire)
@@ -1546,6 +1688,10 @@ class AdaptiveQueryDecomposer:
         """Reset all decomposer counters to zero."""
         for key in self._stats:
             self._stats[key] = 0
+
+    def unload(self) -> None:
+        """Release underlying small-LLM VRAM/RAM resources."""
+        self.llm_backend.unload()
 
     def _load_frozen_llm_cache(self, cache_path: Path, model_revision: str) -> None:
         if not cache_path.exists():
@@ -1883,6 +2029,213 @@ class AdaptiveQueryDecomposer:
             latency_ms=latency_ms,
         )
 
+    def _prepare_llm_prompt(self, norm_query: str) -> tuple[str, str | None, int]:
+        """Build `(user_prompt, system_prompt, expected_k)` for configured `prompt_version`."""
+        if self.prompt_version == "compact-v1":
+            return norm_query, None, 0
+        if self.prompt_version == "event-chunk-aligned-v2":
+            sents = split_query_sentences(norm_query)
+            if len(sents) >= 2:
+                numbered = "\n".join(f"{idx}. {s}" for idx, s in enumerate(sents, start=1))
+                return numbered, EVENT_CHUNK_ALIGNED_V2_SYSTEM_PROMPT, len(sents)
+            return norm_query, EVENT_CHUNK_V1_SYSTEM_PROMPT, 0
+        return norm_query, get_system_prompt_for_version(self.prompt_version), 0
+
+    def _expand_llm_response(
+        self,
+        raw_resp: str,
+        norm_query: str,
+        tier: str,
+        t0: float,
+        expected_k: int = 0,
+    ) -> ModalityRoutingPlan:
+        json_str = _extract_json_block(raw_resp)
+        data = json.loads(json_str)
+        if self.prompt_version in ("event-chunk-v1", "event-chunk-aligned-v2"):
+            raw_chunks = (
+                data
+                if isinstance(data, list)
+                else (data.get("events") if isinstance(data, dict) else None)
+            )
+            if isinstance(raw_chunks, str) and raw_chunks.strip():
+                raw_chunks = [p.strip() for p in re.split(r"\s*[;\n]+\s*|\s*,\s*(?=[A-Za-zÀ-ỹ])", raw_chunks) if p.strip()]
+            if isinstance(raw_chunks, list) and raw_chunks and all(isinstance(x, str) for x in raw_chunks):
+                chunks = [
+                    re.sub(r"^\d+[\).\s:-]+", "", str(c).strip()).strip()
+                    for c in raw_chunks
+                ]
+                chunks = [c for c in chunks if c][:24]
+                if expected_k >= 2 and len(chunks) != expected_k:
+                    raise ValueError(f"Expected {expected_k} aligned events, got {len(chunks)}")
+                data = {
+                    "lang": "vi" if has_vietnamese_diacritics(norm_query) else "en",
+                    "events": [
+                        {"id": f"e{idx}", "vis": ch, "ocr": [], "asr": [], "objs": [], "pol": "pos"}
+                        for idx, ch in enumerate(chunks, start=1)
+                    ],
+                    "spatial": [],
+                    "temporal": [
+                        {"first": f"e{idx}", "op": "before", "second": f"e{idx + 1}"}
+                        for idx in range(1, len(chunks))
+                    ],
+                }
+            elif expected_k >= 2:
+                raise ValueError("Aligned chunking response missing string list")
+        graph, plan = self.validator.validate_and_expand(
+            data,
+            original_query=norm_query,
+            query_length_tier=tier,
+            routing_mode="llm_compact",
+            model_revision=self.model_revision,
+            prompt_version=self.prompt_version,
+        )
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        return ModalityRoutingPlan(
+            original_query=plan.original_query,
+            query_length_tier=plan.query_length_tier,
+            visual_clauses=plan.visual_clauses,
+            ocr_phrases=plan.ocr_phrases,
+            asr_phrases=plan.asr_phrases,
+            object_requirements=plan.object_requirements,
+            has_explicit_ocr_intent=plan.has_explicit_ocr_intent,
+            has_explicit_asr_intent=plan.has_explicit_asr_intent,
+            has_spatial_constraints=plan.has_spatial_constraints,
+            has_temporal_constraints=plan.has_temporal_constraints,
+            query_graph=graph,
+            routing_mode="llm_compact",
+            cache_hit=False,
+            decomposer_latency_ms=latency_ms,
+        )
+
+    def decompose_batch(
+        self,
+        queries: Sequence[str],
+        *,
+        mode: str | None = None,
+        batch_size: int = 4,
+    ) -> list[ModalityRoutingPlan]:
+        """Decompose a sequence of queries using batched LLM inference on cache misses."""
+        if not queries:
+            return []
+        self._load_disk_cache()
+        plans_out: list[ModalityRoutingPlan | None] = [None] * len(queries)
+        miss_indices: list[int] = []
+        miss_norm: list[str] = []
+        miss_tiers: list[str] = []
+        miss_keys: list[str] = []
+        miss_prompts: list[str] = []
+        miss_sys: list[str] = []
+        miss_expected_k: list[int] = []
+
+        for idx, query in enumerate(queries):
+            t0 = time.perf_counter()
+            self._stats["total_queries"] += 1
+            norm_q = unicodedata.normalize("NFC", str(query).strip())
+            if self.rules_only:
+                self._stats["rules_only_count"] += 1
+                plans_out[idx] = self._decompose_via_rules(norm_q, t0=t0, mode=mode)
+                continue
+            key = self._make_cache_key(norm_q)
+            if key in self._ram_cache:
+                cached = self._ram_cache[key]
+                self._stats["cache_hits"] += 1
+                plans_out[idx] = ModalityRoutingPlan(
+                    original_query=cached.original_query,
+                    query_length_tier=cached.query_length_tier,
+                    visual_clauses=cached.visual_clauses,
+                    ocr_phrases=cached.ocr_phrases,
+                    asr_phrases=cached.asr_phrases,
+                    object_requirements=cached.object_requirements,
+                    has_explicit_ocr_intent=cached.has_explicit_ocr_intent,
+                    has_explicit_asr_intent=cached.has_explicit_asr_intent,
+                    has_spatial_constraints=cached.has_spatial_constraints,
+                    has_temporal_constraints=cached.has_temporal_constraints,
+                    query_graph=cached.query_graph,
+                    routing_mode=cached.routing_mode,
+                    cache_hit=True,
+                    decomposer_latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                continue
+            decision = self.complexity_gate.classify(norm_q)
+            if decision.tier == "short" and mode != "force_llm":
+                plans_out[idx] = self._decompose_via_rules(
+                    norm_q,
+                    t0=t0,
+                    mode=mode,
+                    save_short_to_cache=(self.frozen_cache_path is None),
+                    cache_key=key,
+                )
+                continue
+            self._stats["cache_misses"] += 1
+            if self.frozen_cache_path is not None:
+                plans_out[idx] = self._decompose_via_rules(norm_q, t0=t0, mode=mode)
+                continue
+            u_prompt, s_prompt, exp_k = self._prepare_llm_prompt(norm_q)
+            miss_indices.append(idx)
+            miss_norm.append(norm_q)
+            miss_tiers.append(decision.tier)
+            miss_keys.append(key)
+            miss_prompts.append(u_prompt)
+            miss_sys.append(s_prompt if s_prompt is not None else get_system_prompt_for_version(self.prompt_version))
+            miss_expected_k.append(exp_k)
+
+        if miss_indices:
+            t_batch0 = time.perf_counter()
+            raw_outputs = self.llm_backend.generate_batch(
+                miss_prompts,
+                system_prompts=miss_sys,
+                batch_size=batch_size,
+            )
+            per_item_ms = ((time.perf_counter() - t_batch0) * 1000.0) / max(1, len(miss_indices))
+            for pos, orig_idx in enumerate(miss_indices):
+                norm_q = miss_norm[pos]
+                tier = miss_tiers[pos]
+                key = miss_keys[pos]
+                exp_k = miss_expected_k[pos]
+                raw_resp = raw_outputs[pos]
+                parsed_plan: ModalityRoutingPlan | None = None
+                for attempt in range(2):
+                    cand_raw = raw_resp if attempt == 0 else None
+                    if attempt == 1:
+                        try:
+                            cand_raw = self.llm_backend.generate(
+                                miss_prompts[pos],
+                                system_prompt=miss_sys[pos],
+                            )
+                        except Exception:
+                            cand_raw = None
+                    if cand_raw is None:
+                        continue
+                    try:
+                        parsed_plan = self._expand_llm_response(cand_raw, norm_q, tier, time.perf_counter() - per_item_ms / 1000.0, expected_k=exp_k)
+                        break
+                    except Exception:
+                        parsed_plan = None
+                if parsed_plan is not None:
+                    self._stats["llm_live_calls"] += 1
+                    self._save_to_cache(key, parsed_plan)
+                    plans_out[orig_idx] = parsed_plan
+                else:
+                    fb_t0 = time.perf_counter()
+                    fb_graph = self._sanitize_rule_graph(self.rule_parser.parse(norm_q), norm_q)
+                    fb_graph.parser = ParserMetadata(
+                        status="fallback",
+                        model_revision=self.model_revision,
+                        prompt_version=self.prompt_version,
+                        confidence_kind="uncalibrated",
+                    )
+                    validate("query_graph", fb_graph.to_dict())
+                    self._stats["fallback_count"] += 1
+                    plans_out[orig_idx] = self._build_plan_from_rule_graph(
+                        fb_graph,
+                        original_query=norm_q,
+                        tier=tier,
+                        routing_mode="fallback",
+                        latency_ms=(time.perf_counter() - fb_t0) * 1000.0,
+                    )
+
+        return [p for p in plans_out if p is not None]
+
     def decompose(self, query: str, mode: str | None = None, dataset: str | None = None) -> ModalityRoutingPlan:
         """Decompose query into validated QueryGraph v1 + ModalityRoutingPlan with <1ms fallback."""
         t0 = time.perf_counter()
@@ -1936,41 +2289,13 @@ class AdaptiveQueryDecomposer:
         # Medium / Long query -> Small-LLM Compact Wire JSON + 5-step Validator
         if self.frozen_cache_path is None:
             try:
-                if self.prompt_version == "compact-v1":
-                    raw_resp = self.llm_backend.generate(norm_query)
+                u_prompt, s_prompt, exp_k = self._prepare_llm_prompt(norm_query)
+                if s_prompt is None:
+                    raw_resp = self.llm_backend.generate(u_prompt)
                 else:
-                    raw_resp = self.llm_backend.generate(
-                        norm_query,
-                        system_prompt=get_system_prompt_for_version(self.prompt_version),
-                    )
+                    raw_resp = self.llm_backend.generate(u_prompt, system_prompt=s_prompt)
                 if raw_resp is not None:
-                    json_str = _extract_json_block(raw_resp)
-                    data = json.loads(json_str)
-                    graph, plan = self.validator.validate_and_expand(
-                        data,
-                        original_query=norm_query,
-                        query_length_tier=decision.tier,
-                        routing_mode="llm_compact",
-                        model_revision=self.model_revision,
-                        prompt_version=self.prompt_version,
-                    )
-                    latency_ms = (time.perf_counter() - t0) * 1000.0
-                    final_plan = ModalityRoutingPlan(
-                        original_query=plan.original_query,
-                        query_length_tier=plan.query_length_tier,
-                        visual_clauses=plan.visual_clauses,
-                        ocr_phrases=plan.ocr_phrases,
-                        asr_phrases=plan.asr_phrases,
-                        object_requirements=plan.object_requirements,
-                        has_explicit_ocr_intent=plan.has_explicit_ocr_intent,
-                        has_explicit_asr_intent=plan.has_explicit_asr_intent,
-                        has_spatial_constraints=plan.has_spatial_constraints,
-                        has_temporal_constraints=plan.has_temporal_constraints,
-                        query_graph=graph,
-                        routing_mode="llm_compact",
-                        cache_hit=False,
-                        decomposer_latency_ms=latency_ms,
-                    )
+                    final_plan = self._expand_llm_response(raw_resp, norm_query, decision.tier, t0, expected_k=exp_k)
                     self._stats["llm_live_calls"] += 1
                     self._save_to_cache(cache_key, final_plan)
                     return final_plan

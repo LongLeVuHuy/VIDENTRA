@@ -7,7 +7,6 @@ Zero leakage contract:
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
 import hashlib
 import json
 from pathlib import Path
@@ -25,7 +24,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.modal_videntra_worker import (  # noqa: E402
+    DEFAULT_EXTRACTION_BACKBONES,
     DEFAULT_VOLUME_NAME,
+    _ConcatURLReader,
+    _extract_dense_embeddings_on_gpu,
+    _probe_video_file_pts,
     normalize_media_key,
     summarize_pilot_costs,
 )
@@ -48,6 +51,8 @@ from videntra.retrieval.alignment import (  # noqa: E402
 )
 
 DEFAULT_WORK_ROOT = REPO_ROOT / "work" / "activitynet_videocomp_20261124"
+DEFAULT_DATASETS_ROOT = REPO_ROOT / "data" / "datasets"
+DEFAULT_HF_CACHE_ROOT = REPO_ROOT / "models" / "hf_cache"
 
 
 def pull_modal_file(remote_rel_path: str, local_dst: Path) -> Path:
@@ -117,12 +122,194 @@ def _build_target_id_lists(ann_dir: Path) -> tuple[list[str], list[str]]:
     return anet_ids, yc2_ids
 
 
+def _stream_hf_tar_targets(
+    urls: Sequence[str],
+    *,
+    targets: set[str],
+    out_dir: Path,
+    tag: str,
+    headers: Mapping[str, str] | None = None,
+    force: bool = False,
+) -> int:
+    """Stream multi-part HF tar archives via HTTP Range-resume and extract target IDs atomically."""
+    import shutil
+    import tarfile
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if force:
+        for p in out_dir.iterdir():
+            if p.is_file():
+                p.unlink(missing_ok=True)
+    else:
+        for p in out_dir.glob("*.tmp"):
+            p.unlink(missing_ok=True)
+
+    existing = {
+        normalize_media_key(p.name)
+        for p in out_dir.iterdir()
+        if p.is_file() and not p.name.startswith(".") and p.stat().st_size > 0
+    }
+    remaining = set(targets - existing)
+    print(f"[{tag}] targets={len(targets)} present={len(existing)} remaining={len(remaining)}", flush=True)
+    if not remaining:
+        return 0
+
+    extracted = 0
+    last_log_gib = 0
+    with _ConcatURLReader(urls, headers=dict(headers or {})) as stream_f:
+        with tarfile.open(fileobj=stream_f, mode="r|", bufsize=1024 * 1024) as tf:
+            for member in tf:
+                gib_now = int(stream_f.total_bytes_read // (2 * 1024 * 1024 * 1024))
+                if gib_now > last_log_gib:
+                    last_log_gib = gib_now
+                    print(
+                        f"[{tag}] streamed={stream_f.total_bytes_read / (1024**3):.2f} GiB | extracted={extracted} | remaining={len(remaining)}",
+                        flush=True,
+                    )
+                if not member.isfile():
+                    continue
+                n_key = normalize_media_key(member.name)
+                if targets and n_key not in targets:
+                    continue
+                ext = Path(member.name).suffix.lower() or ".mp4"
+                dst = out_dir / f"{n_key}{ext}"
+                if not dst.is_file() or dst.stat().st_size == 0:
+                    src_f = tf.extractfile(member)
+                    if src_f is not None:
+                        tmp_dst = out_dir / f".{n_key}{ext}.tmp"
+                        with tmp_dst.open("wb") as out_f:
+                            shutil.copyfileobj(src_f, out_f, length=1024 * 1024)
+                        tmp_dst.replace(dst)
+                        extracted += 1
+                        if extracted % 250 == 0 or (len(targets) < 1000 and extracted % 50 == 0):
+                            print(f"[{tag}] extracted {extracted} files (remaining={len(remaining)-1})", flush=True)
+                remaining.discard(n_key)
+                if targets and not remaining:
+                    print(f"[{tag}] All {len(targets)} target videos extracted. Stopping stream early.", flush=True)
+                    break
+    return extracted
+
+
+def _write_local_asset_roots_config(datasets_root: Path) -> None:
+    """Register local dataset media directories under `configs/local/asset_roots.json`."""
+    cfg_p = REPO_ROOT / "configs" / "local" / "asset_roots.json"
+    cfg_p.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {"roots": {}, "denied_roots": ["work/evaluation-only", "validation", "test_queries"]}
+    if cfg_p.is_file():
+        try:
+            payload = json.loads(cfg_p.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    roots = dict(payload.get("roots") or {})
+    try:
+        anet_rel = str((datasets_root / "activitynet" / "media").resolve().relative_to(REPO_ROOT.resolve())).replace("\\", "/")
+        yc2_rel = str((datasets_root / "youcook2" / "media").resolve().relative_to(REPO_ROOT.resolve())).replace("\\", "/")
+    except ValueError:
+        anet_rel = str((datasets_root / "activitynet" / "media").resolve()).replace("\\", "/")
+        yc2_rel = str((datasets_root / "youcook2" / "media").resolve()).replace("\\", "/")
+    roots["activitynet"] = anet_rel
+    roots["youcook2"] = yc2_rel
+    payload["roots"] = roots
+    cfg_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def cmd_sync_media_local(
+    work_root: Path,
+    *,
+    datasets_root: Path = DEFAULT_DATASETS_ROOT,
+    force: bool = False,
+    youcook2_only: bool = False,
+) -> dict[str, Any]:
+    """Stream ActivityNet + YouCook2 tar parts from HuggingFace directly into local `data/datasets/` & PyAV probe."""
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+    import re
+    from huggingface_hub import HfApi, hf_hub_url  # type: ignore
+
+    ann_dir = work_root / "annotations"
+    anet_ids, yc2_ids = _build_target_id_lists(ann_dir)
+    anet_dir = datasets_root / "activitynet" / "media"
+    yc2_dir = datasets_root / "youcook2" / "media"
+    anet_dir.mkdir(parents=True, exist_ok=True)
+    yc2_dir.mkdir(parents=True, exist_ok=True)
+
+    hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    headers = {"Authorization": f"Bearer {hf_token}"} if hf_token else {}
+
+    if not youcook2_only:
+        anet_urls = [
+            hf_hub_url("friedrichor/ActivityNet_Captions", f"ActivityNet_Videos.tar.part-{p_idx:03d}", repo_type="dataset")
+            for p_idx in range(8)
+        ]
+        _stream_hf_tar_targets(
+            anet_urls,
+            targets=set(anet_ids),
+            out_dir=anet_dir,
+            tag="sync-anet-local",
+            headers=headers,
+            force=force,
+        )
+
+    api = HfApi()
+    repo_files = api.list_repo_files("pengxiang/youcook2", repo_type="dataset")
+    part_files = sorted(f for f in repo_files if re.match(r"^raw_videos\.part[a-z]{2}$", f))
+    if not part_files:
+        raise RuntimeError(f"No raw_videos.partXX files found in pengxiang/youcook2: {repo_files[:20]}")
+    yc2_urls = [hf_hub_url("pengxiang/youcook2", fn, repo_type="dataset") for fn in part_files]
+    _stream_hf_tar_targets(
+        yc2_urls,
+        targets=set(yc2_ids),
+        out_dir=yc2_dir,
+        tag="sync-yc2-local",
+        headers=headers,
+        force=force,
+    )
+
+    tasks = [
+        ("activitynet", datasets_root, p)
+        for p in sorted(anet_dir.iterdir())
+        if p.is_file() and not p.name.startswith(".")
+    ] + [
+        ("youcook2", datasets_root, p)
+        for p in sorted(yc2_dir.iterdir())
+        if p.is_file() and not p.name.startswith(".")
+    ]
+    print(f"[sync-local] PyAV probing {len(tasks)} media files under {datasets_root}...", flush=True)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        items = list(pool.map(_probe_video_file_pts, tasks))
+
+    ok_items = [it for it in items if it.get("ok")]
+    payload = {
+        "backend": "local",
+        "datasets_root": str(datasets_root),
+        "total_probed": len(items),
+        "valid_count": len(ok_items),
+        "activitynet_valid": sum(1 for it in ok_items if it["domain"] == "activitynet"),
+        "youcook2_valid": sum(1 for it in ok_items if it["domain"] == "youcook2"),
+        "items": items,
+    }
+    cat_path = work_root / "media_catalog.json"
+    cat_path.parent.mkdir(parents=True, exist_ok=True)
+    cat_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    _write_local_asset_roots_config(datasets_root)
+    summary = {k: v for k, v in payload.items() if k != "items"}
+    summary["catalog_path"] = str(cat_path)
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return payload
+
+
 def cmd_sync_media(
     work_root: Path,
     *,
     force: bool = False,
     youcook2_only: bool = False,
+    backend: str = "local",
+    datasets_root: Path = DEFAULT_DATASETS_ROOT,
 ) -> dict[str, Any]:
+    if str(backend).lower() == "local":
+        return cmd_sync_media_local(
+            work_root, datasets_root=datasets_root, force=force, youcook2_only=youcook2_only
+        )
     from scripts.modal_app_functions import (
         app as modal_app,
         sync_raw_media_to_volume,
@@ -437,8 +624,147 @@ def _save_text_vocab(text_items: Sequence[Mapping[str, Any]], path: Path) -> Non
     path.write_text(json.dumps(list(text_items), ensure_ascii=False), encoding="utf-8")
 
 
-def cmd_run_pilot(work_root: Path, *, l4_usd_hr: float = 0.80, l40s_usd_hr: float = 1.95) -> dict[str, Any]:
-    """Compare L4 vs L40S on identical 32-video / ~64-text Tune shard + test Qwen2.5-VL-3B NF4 on L4."""
+def _run_local_extract_shards(
+    *,
+    work_root: Path,
+    run_id: str,
+    shard_prefix: str,
+    feat_dir: Path,
+    video_items: Sequence[Mapping[str, Any]],
+    text_items: Sequence[Mapping[str, Any]],
+    num_frames: int = 48,
+    shard_size: int = 40,
+    datasets_root: Path = DEFAULT_DATASETS_ROOT,
+    hf_cache_root: Path = DEFAULT_HF_CACHE_ROOT,
+    gpu_tag: str = "RTX3060",
+) -> list[dict[str, Any]]:
+    """Sequentially run local CUDA dense extraction shards with resumable SHA-256 receipts."""
+    feat_dir.mkdir(parents=True, exist_ok=True)
+    shards = [
+        (i // shard_size, video_items[i : i + shard_size])
+        for i in range(0, max(1, len(video_items)), shard_size)
+    ] if video_items else []
+    receipts: list[dict[str, Any]] = []
+    t_all = time.perf_counter()
+    for s_idx, v_chunk in shards:
+        sid = f"{shard_prefix}_s{s_idx:03d}"
+        local_npz = feat_dir / f"{sid}.npz"
+        local_rc = feat_dir / f"{sid}_receipt.json"
+        if local_npz.is_file() and local_rc.is_file():
+            try:
+                rc_saved = json.loads(local_rc.read_text(encoding="utf-8"))
+                if int(rc_saved.get("total_decoded_frames", 0)) > 0 and rc_saved.get("status") == "validated":
+                    receipts.append(rc_saved)
+                    print(f"[extract-local] Reused validated {sid} ({len(v_chunk)} videos)", flush=True)
+                    continue
+            except Exception:
+                pass
+        t_chunk = text_items if s_idx == 0 else []
+        res = _extract_dense_embeddings_on_gpu(
+            vol_root=work_root / "local_vol",
+            run_id=run_id,
+            gpu_tag=gpu_tag,
+            shard_id=sid,
+            video_items=v_chunk,
+            text_items=t_chunk,
+            num_frames=num_frames,
+            backbones=DEFAULT_EXTRACTION_BACKBONES,
+            raw_media_root=datasets_root,
+            hf_cache_root=hf_cache_root,
+            output_npz_path=local_npz,
+            output_receipt_path=local_rc,
+        )
+        rc = res["receipt"]
+        receipts.append(rc)
+        telem = rc.get("telemetry") or {}
+        print(
+            f"[extract-local] Done {sid} ({s_idx+1}/{len(shards)}): videos={rc.get('num_videos')} "
+            f"frames={rc.get('total_decoded_frames')} peak_alloc={telem.get('pytorch_peak_allocated_mib')}MiB "
+            f"nvml={telem.get('nvml_total_used_mib')}MiB elapsed={rc.get('elapsed_sec')}s "
+            f"(total={time.perf_counter()-t_all:.1f}s)",
+            flush=True,
+        )
+    return receipts
+
+
+def cmd_run_pilot_local(
+    work_root: Path,
+    *,
+    num_videos: int = 16,
+    num_frames: int = 48,
+    datasets_root: Path = DEFAULT_DATASETS_ROOT,
+) -> dict[str, Any]:
+    """Benchmark RTX 3060 6GB local extraction on 16 videos × 48f (12 ANet + 4 YC2) and project total ETA."""
+    manifest = json.loads((work_root / "splits" / "tune_manifest.json").read_text(encoding="utf-8"))
+    n_anet = max(1, (int(num_videos) * 3) // 4)
+    n_yc2 = max(1, int(num_videos) - n_anet)
+    video_items, all_text_items = _collect_blinded_split_items(manifest, limit_anet_vids=n_anet, limit_yc2_vids=n_yc2)
+    video_items = video_items[: int(num_videos)]
+    text_items = all_text_items[:64]
+
+    p_dir = work_root / "pilot"
+    p_dir.mkdir(parents=True, exist_ok=True)
+    res = _extract_dense_embeddings_on_gpu(
+        vol_root=work_root / "local_vol",
+        run_id="pilot_local_rtx3060",
+        gpu_tag="RTX3060",
+        shard_id=f"pilot{len(video_items)}",
+        video_items=video_items,
+        text_items=text_items,
+        num_frames=num_frames,
+        backbones=DEFAULT_EXTRACTION_BACKBONES,
+        raw_media_root=datasets_root,
+        hf_cache_root=DEFAULT_HF_CACHE_ROOT,
+        output_npz_path=p_dir / f"local_pilot{len(video_items)}.npz",
+        output_receipt_path=p_dir / f"local_pilot{len(video_items)}_receipt.json",
+    )
+    rc = res["receipt"]
+    load_tot = sum(float(v) for v in (rc.get("model_load_sec") or {}).values())
+    steady_sec = max(0.01, float(rc.get("elapsed_sec", 0.0)) - load_tot)
+    nv = max(1, int(rc.get("num_videos", len(video_items))))
+    sec_per_video = steady_sec / float(nv)
+    vids_per_hr = 3600.0 / sec_per_video
+
+    # Project 4,600 x 48f (splits + train_clean + fresh_test) and ~800 x 128f (~2.67x frames/video)
+    est_48f_hours = (4600.0 * sec_per_video) / 3600.0
+    est_128f_hours = (800.0 * sec_per_video * (128.0 / float(num_frames))) / 3600.0
+    summary = {
+        "backend": "local",
+        "pilot_videos": len(video_items),
+        "pilot_texts": len(text_items),
+        "num_frames": int(num_frames),
+        "total_elapsed_sec": rc["elapsed_sec"],
+        "model_load_total_sec": round(load_tot, 3),
+        "steady_state_sec": round(steady_sec, 3),
+        "sec_per_video": round(sec_per_video, 3),
+        "videos_per_hour": round(vids_per_hr, 1),
+        "projected_4600_48f_hours": round(est_48f_hours, 2),
+        "projected_800_128f_hours": round(est_128f_hours, 2),
+        "projected_total_hours": round(est_48f_hours + est_128f_hours, 2),
+        "telemetry": rc.get("telemetry"),
+        "backbone_encode_sec": rc.get("backbone_encode_sec"),
+        "decode_sec": rc.get("decode_sec"),
+        "decode_errors": rc.get("decode_errors"),
+        "receipt": rc,
+    }
+    out_p = p_dir / "local_pilot_rtx3060.json"
+    out_p.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    compact = {k: v for k, v in summary.items() if k != "receipt"}
+    print(json.dumps(compact, indent=2, ensure_ascii=False))
+    return summary
+
+
+def cmd_run_pilot(
+    work_root: Path,
+    *,
+    l4_usd_hr: float = 0.80,
+    l40s_usd_hr: float = 1.95,
+    backend: str = "local",
+    datasets_root: Path = DEFAULT_DATASETS_ROOT,
+) -> dict[str, Any]:
+    """Run local RTX 3060 pilot by default, or Modal L4 vs L40S pilot when `--backend modal`."""
+    if str(backend).lower() == "local":
+        return cmd_run_pilot_local(work_root, datasets_root=datasets_root)
     from scripts.modal_app_functions import (
         app as modal_app,
         run_l40s_extract_shard,
@@ -577,28 +903,58 @@ def cmd_extract_split(
     *,
     split: str,
     gpu_tier: str = "L40S",
-    shard_size: int = 150,
+    shard_size: int | None = None,
     num_frames: int = 48,
+    backend: str = "local",
+    datasets_root: Path = DEFAULT_DATASETS_ROOT,
 ) -> dict[str, Any]:
-    from scripts.modal_app_functions import (
-        app as modal_app,
-        run_l40s_extract_shard,
-        run_l4_extract_shard,
-    )
-
     manifest = json.loads((work_root / "splits" / f"{split}_manifest.json").read_text(encoding="utf-8"))
     video_items, text_items = _collect_blinded_split_items(manifest)
     feat_dir = work_root / "features" / split
     feat_dir.mkdir(parents=True, exist_ok=True)
     _save_text_vocab(text_items, feat_dir / "text_vocab.json")
 
+    if str(backend).lower() == "local":
+        eff_bs = int(shard_size) if shard_size is not None else 40
+        receipts = _run_local_extract_shards(
+            work_root=work_root,
+            run_id=f"extract_{split}",
+            shard_prefix=split,
+            feat_dir=feat_dir,
+            video_items=video_items,
+            text_items=text_items,
+            num_frames=num_frames,
+            shard_size=eff_bs,
+            datasets_root=datasets_root,
+            gpu_tag="RTX3060",
+        )
+        summary = {
+            "split": split,
+            "backend": "local",
+            "gpu_tag": "RTX3060",
+            "num_shards": len(receipts),
+            "total_video_items": len(video_items),
+            "total_texts": len(text_items),
+            "receipts": receipts,
+        }
+        (feat_dir / "extract_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(json.dumps({k: v for k, v in summary.items() if k != "receipts"}, indent=2))
+        return summary
+
+    from scripts.modal_app_functions import (
+        app as modal_app,
+        run_l40s_extract_shard,
+        run_l4_extract_shard,
+    )
+
+    eff_bs = int(shard_size) if shard_size is not None else 150
     use_l40s = gpu_tier.upper() == "L40S"
     fn = run_l40s_extract_shard if use_l40s else run_l4_extract_shard
     gpu_tag = "L40S" if use_l40s else "L4"
 
     shards = [
-        (i // shard_size, video_items[i : i + shard_size])
-        for i in range(0, len(video_items), shard_size)
+        (i // eff_bs, video_items[i : i + eff_bs])
+        for i in range(0, len(video_items), eff_bs)
     ]
     import modal  # type: ignore
 
@@ -2354,6 +2710,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_sync = sub.add_parser("sync-media")
     p_sync.add_argument("--force", action="store_true")
     p_sync.add_argument("--youcook2-only", action="store_true")
+    p_sync.add_argument("--backend", choices=("local", "modal"), default="local")
+    p_sync.add_argument("--datasets-root", type=Path, default=DEFAULT_DATASETS_ROOT)
 
     p_lock = sub.add_parser("lock-splits")
     p_lock.add_argument("--max-anet-groups", type=int, default=1000)
@@ -2364,12 +2722,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_pilot = sub.add_parser("run-pilot")
     p_pilot.add_argument("--l4-usd-hr", type=float, default=0.80)
     p_pilot.add_argument("--l40s-usd-hr", type=float, default=1.95)
+    p_pilot.add_argument("--backend", choices=("local", "modal"), default="local")
+    p_pilot.add_argument("--datasets-root", type=Path, default=DEFAULT_DATASETS_ROOT)
 
     p_ext = sub.add_parser("extract-split")
-    p_ext.add_argument("--split", required=True, choices=("tune", "valid_confirm", "test"))
+    p_ext.add_argument("--split", required=True, choices=("tune", "valid_confirm", "test", "train_clean", "fresh_test"))
     p_ext.add_argument("--gpu", default="L40S")
-    p_ext.add_argument("--shard-size", type=int, default=150)
+    p_ext.add_argument("--shard-size", type=int, default=None)
     p_ext.add_argument("--num-frames", type=int, default=48)
+    p_ext.add_argument("--backend", choices=("local", "modal"), default="local")
+    p_ext.add_argument("--datasets-root", type=Path, default=DEFAULT_DATASETS_ROOT)
 
     p_eval = sub.add_parser("eval-cpu-split")
     p_eval.add_argument("--split", required=True, choices=("tune", "valid_confirm", "test"))
@@ -2390,7 +2752,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.cmd == "fetch-annotations":
         cmd_fetch_annotations(args.work_root)
     elif args.cmd == "sync-media":
-        cmd_sync_media(args.work_root, force=args.force, youcook2_only=args.youcook2_only)
+        cmd_sync_media(
+            args.work_root,
+            force=args.force,
+            youcook2_only=args.youcook2_only,
+            backend=args.backend,
+            datasets_root=args.datasets_root,
+        )
     elif args.cmd == "lock-splits":
         cmd_lock_splits(
             args.work_root,
@@ -2400,9 +2768,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             intersect_anet_comp=not args.no_intersect_anet_comp,
         )
     elif args.cmd == "run-pilot":
-        cmd_run_pilot(args.work_root, l4_usd_hr=args.l4_usd_hr, l40s_usd_hr=args.l40s_usd_hr)
+        cmd_run_pilot(
+            args.work_root,
+            l4_usd_hr=args.l4_usd_hr,
+            l40s_usd_hr=args.l40s_usd_hr,
+            backend=args.backend,
+            datasets_root=args.datasets_root,
+        )
     elif args.cmd == "extract-split":
-        cmd_extract_split(args.work_root, split=args.split, gpu_tier=args.gpu, shard_size=args.shard_size, num_frames=args.num_frames)
+        cmd_extract_split(
+            args.work_root,
+            split=args.split,
+            gpu_tier=args.gpu,
+            shard_size=args.shard_size,
+            num_frames=args.num_frames,
+            backend=args.backend,
+            datasets_root=args.datasets_root,
+        )
     elif args.cmd == "eval-cpu-split":
         qb = _build_or_load_tune_query_bank(args.work_root) if (args.work_root / "features" / "tune").exists() else None
         res = _evaluate_split_cpu_methods(args.work_root, split=args.split, query_bank=qb)

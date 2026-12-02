@@ -1,6 +1,4 @@
 """Adaptive OCR routing dispatching crops to specialist recognizers."""
-from pathlib import Path
-from typing import Any
 import numpy as np
 
 from .recognition import OCRRecognizer, GeneralOCRRecognizer, VietOCRRecognizer, TextRecognitionResult

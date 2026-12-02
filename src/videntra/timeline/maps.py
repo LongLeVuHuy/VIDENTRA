@@ -1,9 +1,8 @@
 """Rational clip, source, and audio mapping contracts."""
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, asdict
 from fractions import Fraction
 import json
 from pathlib import Path
-from typing import Any
 
 import av
 from videntra.contracts.timing import microseconds, interval

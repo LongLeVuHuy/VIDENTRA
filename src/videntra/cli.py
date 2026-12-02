@@ -403,8 +403,39 @@ def handle_serve(args):
         for path in (db_path, faiss_path, model_path):
             if not Path(path).exists():
                 raise FileNotFoundError(f"Unified backend input not found: {path}")
-        pipeline = UnifiedMultimodalSearchPipeline(db_path=db_path, faiss_path=faiss_path,
-            model_dir=model_path, device=resolved_device, use_disk_cache=False)
+
+        default_gdir = Path("work/activitynet_videocomp_20261124/vpg_sota_v3")
+        default_mb48 = Path("work/activitynet_videocomp_20261124/features/tune")
+        default_mb128 = Path("work/activitynet_videocomp_20261124/features/tune_dense128")
+        grounder_dir = args.grounder_dir if getattr(args, "grounder_dir", None) is not None else (default_gdir if default_gdir.is_dir() else None)
+        mb48_dir = args.multibackbone_features_dir if getattr(args, "multibackbone_features_dir", None) is not None else (default_mb48 if default_mb48.is_dir() else None)
+        mb128_dir = args.multibackbone_dense128_dir if getattr(args, "multibackbone_dense128_dir", None) is not None else (default_mb128 if default_mb128.is_dir() else None)
+        lean_arg = getattr(args, "lean_vpg_cascade", None)
+        lean_flag = bool(lean_arg) if lean_arg is not None else bool(grounder_dir is not None and mb48_dir is not None)
+
+        pipeline = UnifiedMultimodalSearchPipeline(
+            db_path=db_path,
+            faiss_path=faiss_path,
+            model_dir=model_path,
+            device=resolved_device,
+            use_disk_cache=False,
+            rules_only=bool(getattr(args, "rules_only", True)),
+            enable_grounder_v2=bool(grounder_dir is not None),
+            grounder_v2_dir=grounder_dir,
+            multibackbone_features_dir=mb48_dir,
+            multibackbone_dense128_dir=mb128_dir,
+            lean_vpg_cascade=lean_flag,
+            grounder_vpg_rerank_weight=0.35 if lean_flag else 0.0,
+            grounder_vpg_alpha=0.25 if lean_flag else 0.25,
+        )
+        # Warm encoder & 3-BB VPG stores so live query #1 runs in <400ms instead of cold JIT
+        try:
+            pipeline.encode_texts(["warmup query"])
+            if lean_flag:
+                pipeline._ensure_grounder_v2()
+                pipeline._ensure_multibackbone_store()
+        except Exception:
+            pass
     elif args.index_dir and Path(args.index_dir).exists():
         encoder = _get_encoder(args.model_path, device=resolved_device, mock=args.mock)
         engine = VisualRetrievalEngine.load(args.index_dir, encoder=encoder)
@@ -466,6 +497,16 @@ def handle_evidence_build(args):
     tracker = OCRTracker()
     vad = VoiceActivityDetector()
 
+    use_real_models = bool(getattr(args, "use_real_models", False))
+    ocr_recognizer = None
+    asr_transcriber_real = None
+    if use_real_models:
+        from .ocr.recognition import GeneralOCRRecognizer
+        from .asr.transcription import FasterWhisperTranscriber
+
+        ocr_recognizer = GeneralOCRRecognizer()
+        asr_transcriber_real = FasterWhisperTranscriber()
+
     total_ocr_tracks = 0
     total_asr_segments = 0
 
@@ -509,13 +550,22 @@ def handle_evidence_build(args):
                         if frame.pixels is not None:
                             boxes = detector.detect(frame.pixels)
                             for b in boxes:
+                                rec_text = "TEST_OCR"
+                                rec_conf = b.confidence
+                                if use_real_models and ocr_recognizer is not None:
+                                    x1, y1, x2, y2 = b.to_tuple()
+                                    crop = frame.pixels[int(y1) : int(y2), int(x1) : int(x2)]
+                                    if crop.size > 0:
+                                        r_res = ocr_recognizer.recognize(crop)
+                                        rec_text = r_res.text or rec_text
+                                        rec_conf = float(r_res.confidence or rec_conf)
                                 observations.append(
                                     FrameOCRObservation(
                                         ordinal=ord_idx,
                                         timestamp_seconds=ts_sec if ts_sec is not None else 0.0,
                                         bbox=b.to_tuple(),
-                                        text="TEST_OCR",
-                                        confidence=b.confidence,
+                                        text=rec_text,
+                                        confidence=rec_conf,
                                     )
                                 )
                     except Exception:
@@ -533,7 +583,11 @@ def handle_evidence_build(args):
             if has_audio and audio_samples is not None and len(audio_samples) > 0:
                 vad_segs = vad.detect_segments(audio_samples)
                 aligner = TimelineAligner(ledger_path)
-                asr_transcriber = MockASRTranscriber()
+                asr_transcriber = (
+                    asr_transcriber_real
+                    if (use_real_models and asr_transcriber_real is not None)
+                    else MockASRTranscriber()
+                )
                 segments = []
                 for v_seg in vad_segs:
                     # transcribe chunk
@@ -629,14 +683,8 @@ def handle_dataset(args):
     raise ValueError(f"Unknown dataset action: {args.action}")
 
 
-def main(argv=None):
-    if Path(".env").is_file():
-        try:
-            from dotenv import load_dotenv
-
-            load_dotenv(override=False)
-        except ImportError:
-            pass
+def build_parser() -> argparse.ArgumentParser:
+    """Build top-level CLI argument parser."""
     parser = argparse.ArgumentParser(prog="videntra")
     subs = parser.add_subparsers(dest="command", required=True)
 
@@ -755,6 +803,11 @@ def main(argv=None):
     )
     serve_parser.add_argument("--mock", action="store_true", default=False)
     serve_parser.add_argument("--snapshot-id", type=str, default="corpus_current")
+    serve_parser.add_argument("--grounder-dir", type=Path, default=None)
+    serve_parser.add_argument("--multibackbone-features-dir", type=Path, default=None)
+    serve_parser.add_argument("--multibackbone-dense128-dir", type=Path, default=None)
+    serve_parser.add_argument("--lean-vpg-cascade", action=argparse.BooleanOptionalAction, default=None)
+    serve_parser.add_argument("--rules-only", action=argparse.BooleanOptionalAction, default=True)
 
     # evidence
     evidence_parser = subs.add_parser("evidence").add_subparsers(dest="action", required=True)
@@ -765,6 +818,7 @@ def main(argv=None):
     ev_build.add_argument("--modalities", type=str, default="ocr,asr")
     ev_build.add_argument("--asset-roots", type=Path, default=Path("configs/local/asset_roots.json"))
     ev_build.add_argument("--audit-mode", action="store_true", default=False)
+    ev_build.add_argument("--use-real-models", action="store_true", default=False)
 
     # doctor
     doctor_parser = subs.add_parser("doctor", help="Inspect Python, CUDA/GPU, package, and runtime artifact readiness")
@@ -797,6 +851,18 @@ def main(argv=None):
             p_act.add_argument("--yes", action="store_true", default=False)
             p_act.add_argument("--prune-processed", action="store_true", default=False)
 
+    return parser
+
+
+def main(argv=None):
+    if Path(".env").is_file():
+        try:
+            from dotenv import load_dotenv
+
+            load_dotenv(override=False)
+        except ImportError:
+            pass
+    parser = build_parser()
     args = parser.parse_args(argv)
     try:
         if args.command == "fixtures":

@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-from collections import defaultdict
-import hashlib
 import io
 import json
 import os
@@ -26,9 +24,7 @@ if str(_ROOT) not in sys.path:
 
 from scripts.kaggle_videoprism_worker import (  # noqa: E402
     VIDEOPRISM_COMMIT,
-    VIDEOPRISM_CONFIG,
     VIDEOPRISM_EMBEDDING_DIM,
-    VIDEOPRISM_HF_REPO,
     VIDEOPRISM_HF_REVISION,
     pinned_model_metadata,
 )

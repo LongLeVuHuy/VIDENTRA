@@ -26,10 +26,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.modal_videntra_worker import normalize_media_key  # noqa: E402
 from scripts.run_activitynet_videocomp_pipeline import (  # noqa: E402
+    DEFAULT_DATASETS_ROOT,
     DEFAULT_WORK_ROOT,
     _build_captions_stage1_ctx,
     _build_or_load_tune_query_bank,
     _load_split_feature_store,
+    _run_local_extract_shards,
     cmd_extract_split,
     pull_modal_file,
 )
@@ -45,9 +47,11 @@ from videntra.localization.span_grounder import (  # noqa: E402
     extract_multievent_span_features,
 )
 from videntra.retrieval.alignment import (  # noqa: E402
+    _solve_pairwise_soft_dp,
     _voronoi_frame_edges,
     localize_soft_overlap_segment_dp,
 )
+from videntra.config.device import resolve_device  # noqa: E402
 
 DEFAULT_UPGRADE_SEED = 20261125
 DEFAULT_WEIGHTS: dict[str, float] = {"pe_bigg": 1.40, "pe_l": 1.10, "sig400": 0.75}
@@ -301,12 +305,11 @@ def cmd_extract_dense_top3(
     split: str,
     top_k: int = 3,
     num_frames: int = 128,
-    shard_size: int = 60,
+    shard_size: int | None = None,
+    backend: str = "local",
+    datasets_root: Path = DEFAULT_DATASETS_ROOT,
 ) -> dict[str, Any]:
-    """Extract 128-frame dense features on Modal L40S ONLY for blinded Stage-1 Top-3 candidates."""
-    from scripts.modal_app_functions import app as modal_app, run_l40s_extract_shard
-    import modal  # type: ignore
-
+    """Extract 128-frame dense features ONLY for blinded Stage-1 Top-3 candidates (local or Modal)."""
     hp = _load_locked_stage1_hparams(work_root)
     qb = _build_or_load_tune_query_bank(work_root)
     manifest = json.loads((work_root / "splits" / f"{split}_manifest.json").read_text(encoding="utf-8"))
@@ -324,38 +327,59 @@ def cmd_extract_dense_top3(
     dense_name = f"{split}_dense{num_frames}"
     feat_dir = work_root / "features" / dense_name
     feat_dir.mkdir(parents=True, exist_ok=True)
-    shards = [(i // shard_size, video_items[i : i + shard_size]) for i in range(0, len(video_items), shard_size)]
+    if str(backend).lower() == "local":
+        eff_bs = int(shard_size) if shard_size is not None else 20
+        receipts = _run_local_extract_shards(
+            work_root=work_root,
+            run_id=f"extract_{dense_name}",
+            shard_prefix=dense_name,
+            feat_dir=feat_dir,
+            video_items=video_items,
+            text_items=[],
+            num_frames=num_frames,
+            shard_size=eff_bs,
+            datasets_root=datasets_root,
+            gpu_tag="RTX3060",
+        )
+        num_shards = len(receipts)
+    else:
+        from scripts.modal_app_functions import app as modal_app, run_l40s_extract_shard
+        import modal  # type: ignore
 
-    receipts: list[dict[str, Any]] = []
-    todo_args: list[tuple[str, str, str, str, int]] = []
-    todo_sids: list[str] = []
-    for s_idx, v_chunk in shards:
-        sid = f"{dense_name}_s{s_idx:03d}"
-        local_npz = feat_dir / f"{sid}.npz"
-        local_rc = feat_dir / f"{sid}_receipt.json"
-        if local_npz.is_file() and local_rc.is_file():
-            rc_saved = json.loads(local_rc.read_text(encoding="utf-8"))
-            if int(rc_saved.get("total_decoded_frames", 0)) > 0:
-                receipts.append(rc_saved)
-                continue
-        todo_args.append((f"extract_{dense_name}", sid, json.dumps(v_chunk), "[]", int(num_frames)))
-        todo_sids.append(sid)
+        eff_bs = int(shard_size) if shard_size is not None else 60
+        shards = [(i // eff_bs, video_items[i : i + eff_bs]) for i in range(0, len(video_items), eff_bs)]
+        num_shards = len(shards)
+        receipts = []
+        todo_args: list[tuple[str, str, str, str, int]] = []
+        todo_sids: list[str] = []
+        for s_idx, v_chunk in shards:
+            sid = f"{dense_name}_s{s_idx:03d}"
+            local_npz = feat_dir / f"{sid}.npz"
+            local_rc = feat_dir / f"{sid}_receipt.json"
+            if local_npz.is_file() and local_rc.is_file():
+                rc_saved = json.loads(local_rc.read_text(encoding="utf-8"))
+                if int(rc_saved.get("total_decoded_frames", 0)) > 0:
+                    receipts.append(rc_saved)
+                    continue
+            todo_args.append((f"extract_{dense_name}", sid, json.dumps(v_chunk), "[]", int(num_frames)))
+            todo_sids.append(sid)
 
-    if todo_args:
-        with modal.enable_output(), modal_app.run():
-            results = list(run_l40s_extract_shard.starmap(todo_args))
-        for sid, res in zip(todo_sids, results):
-            rc = res["receipt"]
-            receipts.append(rc)
-            (feat_dir / f"{sid}_receipt.json").write_text(json.dumps(rc, indent=2, ensure_ascii=False), encoding="utf-8")
-            pull_modal_file(f"extract_{dense_name}/features_L40S/{sid}/shard_features.npz", feat_dir / f"{sid}.npz")
+        if todo_args:
+            with modal.enable_output(), modal_app.run():
+                results = list(run_l40s_extract_shard.starmap(todo_args))
+            for sid, res in zip(todo_sids, results):
+                rc = res["receipt"]
+                receipts.append(rc)
+                (feat_dir / f"{sid}_receipt.json").write_text(json.dumps(rc, indent=2, ensure_ascii=False), encoding="utf-8")
+                pull_modal_file(f"extract_{dense_name}/features_L40S/{sid}/shard_features.npz", feat_dir / f"{sid}.npz")
 
     summary = {
         "split": split,
         "dense_split": dense_name,
+        "backend": backend,
         "num_frames": int(num_frames),
         "unique_top_k_videos": len(video_items),
-        "num_shards": len(shards),
+        "num_shards": num_shards,
         "total_decoded_frames": sum(int(rc.get("total_decoded_frames", 0)) for rc in receipts),
         "decode_error_count": sum(len(rc.get("decode_errors", [])) for rc in receipts),
         "receipts": receipts,
@@ -510,67 +534,351 @@ def _build_split_training_tensors(
     return packed, lgb_tuple
 
 
-def cmd_train_grounder(work_root: Path, *, epochs: int = 35, seeds_json: str = "[42,102,202]") -> dict[str, Any]:
-    """Train `CrossEventSpanNet` (3-seed on Modal GPU) + `SpanGrounderLGBM` (CPU) strictly on `train_clean`."""
-    from scripts.modal_app_functions import app as modal_app, train_cross_event_span_net_on_gpu, vol
-    import modal  # type: ignore
+def _split_train_clean_internal(
+    manifest: Mapping[str, Any],
+    *,
+    val_count: int = 300,
+    seed: int = DEFAULT_UPGRADE_SEED,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Deterministically split `train_clean` into `train_sub` and `internal_val` with zero overlap."""
+    recs = [
+        dict(r)
+        for r in manifest["activitynet"]["records"]
+        if r.get("task_kind") == "captions" and r.get("annotation_source") != "val_2"
+    ]
+    recs.sort(
+        key=lambda r: (
+            hashlib.sha256(f"{int(seed)}:internal_val:{r['source_group_id']}".encode("utf-8")).hexdigest(),
+            str(r["video_id"]),
+        )
+    )
+    n_val = max(1, min(int(val_count), len(recs) - 1))
+    val_recs = recs[:n_val]
+    tr_recs = recs[n_val:]
+    val_gids = {str(r["source_group_id"]) for r in val_recs}
+    tr_gids = {str(r["source_group_id"]) for r in tr_recs}
+    if val_gids & tr_gids:
+        raise AssertionError(f"Internal train/val leakage: {len(val_gids & tr_gids)} shared groups")
 
+    def _pack(sp_name: str, sub_recs: list[dict[str, Any]]) -> dict[str, Any]:
+        vids = sorted(str(r["video_id"]) for r in sub_recs)
+        return {
+            "split": sp_name,
+            "seed": int(seed),
+            "activitynet": {"source_groups": vids, "gallery_video_ids": vids, "records": sub_recs},
+            "youcook2": {"source_groups": [], "gallery_video_ids": [], "records": []},
+        }
+
+    return _pack("train_sub", tr_recs), _pack("internal_val", val_recs)
+
+
+def train_cross_event_span_net_local(
+    train_npz: Path,
+    val_npz: Path,
+    out_dir: Path,
+    *,
+    epochs: int = 35,
+    seeds: Sequence[int] = (42, 102, 202),
+    d_hid: int = 96,
+    d_sp: int = 64,
+) -> dict[str, Any]:
+    """Train multi-seed `CrossEventSpanNet` locally on RTX 3060 CUDA (or CPU fallback) with peak VRAM telemetry."""
+    import torch  # type: ignore
+    import torch.nn.functional as F  # type: ignore
+    from videntra.localization.span_grounder import save_span_net_checkpoint
+
+    t0 = time.perf_counter()
+    dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+    if torch.cuda.is_available():
+        torch.cuda.init()
+        torch.cuda.set_device(0)
+        torch.cuda.reset_peak_memory_stats(0)
+
+    tr_d = np.load(train_npz, allow_pickle=False)
+    va_d = np.load(val_npz, allow_pickle=False)
+
+    def _unpack_split(d: Any) -> list[dict[str, Any]]:
+        seq_x = d["seq_x"].astype(np.float32)
+        y_iou = d["y_iou"].astype(np.float32)
+        y_fr = d["y_frame"].astype(np.float32)
+        offs = d["query_offsets"].astype(np.int64)
+        pts = d["pts_sec"].astype(np.float64)
+        durs = d["durations"].astype(np.float64)
+        gt_s = d["gt_starts"].astype(np.float64)
+        gt_e = d["gt_ends"].astype(np.float64)
+        gt_a = d["gt_a_idx"].astype(np.int64)
+        gt_b = d["gt_b_idx"].astype(np.int64)
+        items = []
+        for qi in range(len(offs) - 1):
+            st, en = int(offs[qi]), int(offs[qi + 1])
+            k_ev = en - st
+            m_v = seq_x.shape[1]
+            idx_1d = np.arange(m_v, dtype=np.float32)
+            tr_tgt = None
+            if k_ev > 1:
+                tr_tgt_arr = np.zeros((k_ev - 1, m_v, m_v), dtype=np.float32)
+                for k_i in range(k_ev - 1):
+                    d_bp = (idx_1d[:, None] - float(gt_b[st + k_i])) ** 2
+                    d_ac = (idx_1d[None, :] - float(gt_a[st + k_i + 1])) ** 2
+                    tr_tgt_arr[k_i] = np.exp(-0.5 * (d_bp + d_ac) / 4.0)
+                tr_tgt = torch.from_numpy(tr_tgt_arr).to(dev)
+            le, re = _voronoi_frame_edges(pts[qi].tolist(), float(durs[qi]))
+            items.append({
+                "x": torch.from_numpy(seq_x[st:en]).to(dev),
+                "y_iou": torch.from_numpy(y_iou[st:en]).to(dev),
+                "y_p05": torch.from_numpy((y_iou[st:en] >= 0.5).astype(np.float32)).to(dev),
+                "y_fr": torch.from_numpy(y_fr[st:en]).to(dev),
+                "tr_tgt": tr_tgt,
+                "le": np.asarray(le, dtype=np.float64),
+                "re": np.asarray(re, dtype=np.float64),
+                "gt_s": gt_s[st:en],
+                "gt_e": gt_e[st:en],
+                "k_ev": k_ev,
+            })
+        return items
+
+    tr_items = _unpack_split(tr_d)
+    va_items = _unpack_split(va_d)
+    tr_d.close()
+    va_d.close()
+
+    ta48, tb48 = np.triu_indices(48)
+    pos_w = torch.tensor(4.0, device=dev)
+    tr_buckets: dict[int, list[dict[str, Any]]] = {}
+    for it in tr_items:
+        tr_buckets.setdefault(int(it["k_ev"]), []).append(it)
+    va_buckets: dict[int, list[dict[str, Any]]] = {}
+    for it in va_items:
+        va_buckets.setdefault(int(it["k_ev"]), []).append(it)
+
+    def _eval_val_metrics(mdl: CrossEventSpanNet) -> tuple[float, float, float]:
+        mdl.eval()
+        chain_hits = 0
+        ev_hits = 0
+        ev_tot = 0
+        val_loss_sum = 0.0
+        val_n = 0
+        with torch.no_grad():
+            for bk_items in va_buckets.values():
+                for st in range(0, len(bk_items), 32):
+                    chunk = bk_items[st : st + 32]
+                    bx = torch.stack([c["x"] for c in chunk], dim=0)
+                    by_iou = torch.stack([c["y_iou"] for c in chunk], dim=0)
+                    iou_l, p05_l, _, pb = mdl.forward_batch(bx)
+                    val_loss_sum += float(F.mse_loss(torch.sigmoid(iou_l), by_iou).item()) * len(chunk)
+                    val_n += len(chunk)
+                    p_iou_b = torch.sigmoid(iou_l).cpu().numpy()
+                    p_05_b = np.clip(torch.sigmoid(p05_l).cpu().numpy(), 1e-5, 1.0 - 1e-5)
+                    pb_b = pb.cpu().numpy().astype(np.float64) * 0.08 if pb is not None else None
+                    for idx, it in enumerate(chunk):
+                        k_ev = it["k_ev"]
+                        emit = np.full((k_ev, 48, 48), -np.inf, dtype=np.float64)
+                        emit[:, ta48, tb48] = 0.75 * p_iou_b[idx] + 0.15 * np.log(p_05_b[idx])
+                        pb_np = pb_b[idx] if pb_b is not None else None
+                        sol_res = _solve_pairwise_soft_dp(
+                            emit, pair_transition_bonus=pb_np, w_gap=0.8, w_ov=0.6, w_edge=0.2, max_ov_ratio=0.5, enforce_end_order=True
+                        )
+                        if sol_res is None:
+                            ev_tot += k_ev
+                            continue
+                        _, spans_idx = sol_res
+                        all_ok = True
+                        for i, (a, b) in enumerate(spans_idx):
+                            ps, pe = float(it["le"][a]), float(it["re"][b])
+                            gs, ge = float(it["gt_s"][i]), float(it["gt_e"][i])
+                            inter = max(0.0, min(pe, ge) - max(ps, gs))
+                            union = max(pe, ge) - min(ps, gs)
+                            tiou = inter / union if union > 0.0 else 0.0
+                            ev_tot += 1
+                            if tiou >= 0.5:
+                                ev_hits += 1
+                            else:
+                                all_ok = False
+                        if all_ok:
+                            chain_hits += 1
+        return chain_hits / max(1, len(va_items)), ev_hits / max(1, ev_tot), val_loss_sum / max(1, val_n)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    seed_reports: list[dict[str, Any]] = []
+    ckpt_names: list[str] = []
+    for seed in [int(s) for s in seeds]:
+        t_s0 = time.perf_counter()
+        torch.manual_seed(seed)
+        np.random.seed(seed)
+        rng = np.random.default_rng(seed)
+        model = CrossEventSpanNet(d_in=24, d_hid=int(d_hid), d_sp=int(d_sp), base_m=48, dropout=0.12).to(dev)
+        opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=2e-2)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=int(epochs), eta_min=1e-4)
+
+        best_score = -1e9
+        best_metrics: dict[str, Any] = {}
+        ckpt_p = out_dir / f"cross_event_span_net_s{seed}.pt"
+
+        for ep in range(int(epochs)):
+            model.train()
+            batches: list[list[dict[str, Any]]] = []
+            for bk_items in tr_buckets.values():
+                perm = rng.permutation(len(bk_items))
+                for st in range(0, len(perm), 32):
+                    batches.append([bk_items[int(idx)] for idx in perm[st : st + 32]])
+            b_order = rng.permutation(len(batches))
+
+            ep_loss_sum = torch.zeros((), device=dev)
+            n_batches = max(1, len(b_order))
+            for bi in b_order:
+                chunk = batches[int(bi)]
+                opt.zero_grad(set_to_none=True)
+                bx = torch.stack([c["x"] for c in chunk], dim=0)
+                by_iou = torch.stack([c["y_iou"] for c in chunk], dim=0)
+                by_p05 = torch.stack([c["y_p05"] for c in chunk], dim=0)
+                by_fr = torch.stack([c["y_fr"] for c in chunk], dim=0)
+                iou_l, p05_l, fr_l, pb = model.forward_batch(bx)
+                l_iou = F.binary_cross_entropy_with_logits(iou_l, by_iou) + 2.5 * F.mse_loss(
+                    torch.sigmoid(iou_l), by_iou
+                )
+                l_p05 = F.binary_cross_entropy_with_logits(p05_l, by_p05, pos_weight=pos_w)
+                l_fr = F.binary_cross_entropy_with_logits(fr_l, by_fr)
+                loss_mean = l_iou + 0.35 * l_p05 + 0.50 * l_fr
+                if pb is not None and chunk[0]["tr_tgt"] is not None:
+                    b_tr_tgt = torch.stack([c["tr_tgt"] for c in chunk], dim=0)
+                    loss_mean = loss_mean + 0.15 * F.binary_cross_entropy_with_logits(pb * 3.0, b_tr_tgt)
+                loss_mean.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+                ep_loss_sum = ep_loss_sum + loss_mean.detach()
+            sched.step()
+
+            if ep >= 4 and (ep % 2 == 0 or ep == int(epochs) - 1):
+                tr_loss_val = float((ep_loss_sum / float(n_batches)).item())
+                c_hit, e_hit, v_loss = _eval_val_metrics(model)
+                sel_sc = c_hit + 0.35 * e_hit - 0.10 * v_loss
+                print(
+                    f"[local-train] seed={seed} ep={ep+1}/{epochs} tr_loss={tr_loss_val:.4f} "
+                    f"chain_hit1={c_hit:.4f} ev_tiou05={e_hit:.4f} mse={v_loss:.5f} ({time.perf_counter()-t_s0:.1f}s)",
+                    flush=True,
+                )
+                if sel_sc > best_score:
+                    best_score = sel_sc
+                    best_metrics = {
+                        "seed": seed,
+                        "best_epoch": ep + 1,
+                        "val_chain_hit_at_1": round(c_hit, 6),
+                        "val_per_event_tiou_05": round(e_hit, 6),
+                        "val_mse": round(v_loss, 6),
+                    }
+                    save_span_net_checkpoint(model, ckpt_p)
+
+        seed_reports.append(best_metrics)
+        ckpt_names.append(ckpt_p.name)
+        print(f"[local-train-best] {best_metrics} elapsed={time.perf_counter()-t_s0:.1f}s", flush=True)
+
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        peak_alloc_mib = round(float(torch.cuda.max_memory_allocated(0)) / (1024.0 * 1024.0), 2)
+        peak_res_mib = round(float(torch.cuda.max_memory_reserved(0)) / (1024.0 * 1024.0), 2)
+        torch.cuda.empty_cache()
+    else:
+        peak_alloc_mib = 0.0
+        peak_res_mib = 0.0
+
+    receipt = {
+        "status": "validated",
+        "backend": "local",
+        "device": dev,
+        "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+        "peak_vram_allocated_mib": peak_alloc_mib,
+        "peak_vram_reserved_mib": peak_res_mib,
+        "val_source": "train_clean_internal_val",
+        "train_queries": len(tr_items),
+        "val_queries": len(va_items),
+        "epochs": int(epochs),
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "seed_reports": seed_reports,
+        "ckpt_files": ckpt_names,
+    }
+    (out_dir / "train_receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    return receipt
+
+
+def cmd_train_grounder(
+    work_root: Path,
+    *,
+    epochs: int = 35,
+    seeds_json: str = "[42,102,202]",
+    backend: str = "local",
+) -> dict[str, Any]:
+    """Train `CrossEventSpanNet` & `SpanGrounderLGBM` strictly on `train_clean` (`2100 train / 300 internal_val`)."""
     t0 = time.perf_counter()
     gdir = work_root / "grounder_v2"
     gdir.mkdir(parents=True, exist_ok=True)
 
-    tr_manifest = json.loads((work_root / "splits" / "train_clean_manifest.json").read_text(encoding="utf-8"))
-    va_manifest = json.loads((work_root / "splits" / "tune_manifest.json").read_text(encoding="utf-8"))
+    tr_full_manifest = json.loads((work_root / "splits" / "train_clean_manifest.json").read_text(encoding="utf-8"))
+    tr_sub_manifest, va_int_manifest = _split_train_clean_internal(
+        tr_full_manifest, val_count=300, seed=DEFAULT_UPGRADE_SEED
+    )
     tr_store = _load_split_feature_store(work_root, "train_clean")
-    va_store = _load_split_feature_store(work_root, "tune")
 
-    print("[train-grounder] Packing train_clean (2400) & tune (400) tensors...", flush=True)
-    tr_packed, tr_lgb = _build_split_training_tensors(tr_manifest, tr_store, build_lgb_spans=True)
-    va_packed, va_lgb = _build_split_training_tensors(va_manifest, va_store, build_lgb_spans=True, max_pos_per_ev=60, max_neg_per_ev=120)
+    print(
+        f"[train-grounder] Packing train_clean internal split ({len(tr_sub_manifest['activitynet']['records'])} train / "
+        f"{len(va_int_manifest['activitynet']['records'])} internal_val)...",
+        flush=True,
+    )
+    tr_packed, tr_lgb = _build_split_training_tensors(tr_sub_manifest, tr_store, build_lgb_spans=True)
+    va_packed, va_lgb = _build_split_training_tensors(
+        va_int_manifest, tr_store, build_lgb_spans=True, max_pos_per_ev=60, max_neg_per_ev=120
+    )
 
-    tr_npz_local = gdir / "train_clean_48f_packed.npz"
-    va_npz_local = gdir / "tune_48f_packed.npz"
+    tr_npz_local = gdir / "train_sub_48f_packed.npz"
+    va_npz_local = gdir / "internal_val_48f_packed.npz"
     np.savez_compressed(tr_npz_local, **tr_packed)
     np.savez_compressed(va_npz_local, **va_packed)
     print(f"[train-grounder] Packed .npz in {time.perf_counter()-t0:.1f}s (tr={tr_lgb[0].shape}, va={va_lgb[0].shape})", flush=True)
 
-    # Train 3-seed CrossEventSpanNet on Modal GPU
-    with vol.batch_upload(force=True) as batch:
-        batch.put_file(str(tr_npz_local), "grounder_v2/train_clean_48f_packed.npz")
-        batch.put_file(str(va_npz_local), "grounder_v2/tune_48f_packed.npz")
-
     seeds = [int(s) for s in json.loads(seeds_json)]
-    starmap_args = [
-        (
-            "grounder_v2_run",
-            "grounder_v2/train_clean_48f_packed.npz",
-            "grounder_v2/tune_48f_packed.npz",
-            int(epochs),
-            json.dumps([s]),
+    if str(backend).lower() == "local":
+        gpu_receipt = train_cross_event_span_net_local(
+            tr_npz_local, va_npz_local, gdir, epochs=int(epochs), seeds=seeds
         )
-        for s in seeds
-    ]
-    with modal.enable_output(), modal_app.run():
-        per_seed_receipts = list(train_cross_event_span_net_on_gpu.starmap(starmap_args))
+    else:
+        from scripts.modal_app_functions import app as modal_app, train_cross_event_span_net_on_gpu, vol
+        import modal  # type: ignore
 
-    gpu_receipt = {
-        "status": "validated",
-        "device": per_seed_receipts[0]["device"],
-        "gpu_name": per_seed_receipts[0]["gpu_name"],
-        "train_queries": per_seed_receipts[0]["train_queries"],
-        "val_queries": per_seed_receipts[0]["val_queries"],
-        "epochs": int(epochs),
-        "elapsed_sec": round(max(float(r["elapsed_sec"]) for r in per_seed_receipts), 2),
-        "seed_reports": [rep for r in per_seed_receipts for rep in r["seed_reports"]],
-        "ckpt_rel_paths": [rel for r in per_seed_receipts for rel in r["ckpt_rel_paths"]],
-    }
+        with vol.batch_upload(force=True) as batch:
+            batch.put_file(str(tr_npz_local), "grounder_v2/train_sub_48f_packed.npz")
+            batch.put_file(str(va_npz_local), "grounder_v2/internal_val_48f_packed.npz")
 
-    (gdir / "train_receipt.json").write_text(json.dumps(gpu_receipt, indent=2, ensure_ascii=False), encoding="utf-8")
-    for rel in gpu_receipt["ckpt_rel_paths"]:
-        fname = Path(rel).name
-        pull_modal_file(rel, gdir / fname)
+        starmap_args = [
+            (
+                "grounder_v2_run",
+                "grounder_v2/train_sub_48f_packed.npz",
+                "grounder_v2/internal_val_48f_packed.npz",
+                int(epochs),
+                json.dumps([s]),
+            )
+            for s in seeds
+        ]
+        with modal.enable_output(), modal_app.run():
+            per_seed_receipts = list(train_cross_event_span_net_on_gpu.starmap(starmap_args))
 
-    # Train SpanGrounderLGBM locally on CPU (clean train_clean -> early-stopped on tune)
+        gpu_receipt = {
+            "status": "validated",
+            "backend": "modal",
+            "device": per_seed_receipts[0]["device"],
+            "gpu_name": per_seed_receipts[0]["gpu_name"],
+            "val_source": "train_clean_internal_val",
+            "train_queries": per_seed_receipts[0]["train_queries"],
+            "val_queries": per_seed_receipts[0]["val_queries"],
+            "epochs": int(epochs),
+            "elapsed_sec": round(max(float(r["elapsed_sec"]) for r in per_seed_receipts), 2),
+            "seed_reports": [rep for r in per_seed_receipts for rep in r["seed_reports"]],
+            "ckpt_rel_paths": [rel for r in per_seed_receipts for rel in r["ckpt_rel_paths"]],
+        }
+        (gdir / "train_receipt.json").write_text(json.dumps(gpu_receipt, indent=2, ensure_ascii=False), encoding="utf-8")
+        for rel in gpu_receipt["ckpt_rel_paths"]:
+            fname = Path(rel).name
+            pull_modal_file(rel, gdir / fname)
+
+    # Train SpanGrounderLGBM locally on CPU (train_sub -> early-stopped strictly on internal_val)
     print("[train-grounder] Training SpanGrounderLGBM on local CPU...", flush=True)
     lgb_model = SpanGrounderLGBM.fit(
         tr_lgb[0],
@@ -589,6 +897,7 @@ def cmd_train_grounder(work_root: Path, *, epochs: int = 35, seeds_json: str = "
     va_npz_local.unlink(missing_ok=True)
 
     summary = {
+        "val_source": "train_clean_internal_val",
         "gpu_receipt": gpu_receipt,
         "lgbm_saved": str(gdir),
         "total_sec": round(time.perf_counter() - t0, 2),
@@ -606,6 +915,7 @@ def _precompute_candidate_emissions(
     query_bank: Mapping[str, np.ndarray] | None,
     *,
     use_dense128: bool = False,
+    direct_high_res: bool = False,
     top_k_localize: int = 5,
     top_k_dense_cap: int = 3,
     reuse_48f_pack: Mapping[str, Any] | None = None,
@@ -632,7 +942,8 @@ def _precompute_candidate_emissions(
     ranked_by_qid = s1["ranked_by_qid"]
 
     # Phase 1: Pure PyTorch inference (isolated from LightGBM OpenMP thread pool)
-    torch.set_num_threads(4)
+    if not torch.cuda.is_available():
+        torch.set_num_threads(4)
     query_caches: list[dict[str, Any]] = []
     pending_entries: list[dict[str, Any]] = []
     n_q = len(cap_queries)
@@ -672,25 +983,6 @@ def _precompute_candidate_emissions(
 
             fctx = extract_multievent_frame_features(ts, dur, curves, frame_embeddings_by_backbone=embs, weights=DEFAULT_WEIGHTS)
             ta, tb = np.triu_indices(m_v)
-            net_iou_vec = np.zeros((k_ev, len(ta)), dtype=np.float32)
-            net_logp_vec = np.zeros((k_ev, len(ta)), dtype=np.float32)
-            pb_arr = None
-            if grounder.span_nets:
-                ni_acc = np.zeros((k_ev, m_v, m_v), dtype=np.float64)
-                np_acc = np.zeros((k_ev, m_v, m_v), dtype=np.float64)
-                pb_acc = np.zeros((max(0, k_ev - 1), m_v, m_v), dtype=np.float64) if k_ev > 1 else None
-                for net in grounder.span_nets:
-                    gi, gp, pb = net.predict_maps(fctx["seq_x"], target_m=m_v)
-                    ni_acc += np.nan_to_num(gi, neginf=0.0)
-                    np_acc += np.nan_to_num(gp, neginf=0.0)
-                    if pb is not None and pb_acc is not None:
-                        pb_acc += pb
-                n_nets = float(len(grounder.span_nets))
-                net_iou_vec = (ni_acc / n_nets)[:, ta, tb].astype(np.float32)
-                net_logp_vec = np.log(np.clip(np_acc / n_nets, 1e-5, 1.0 - 1e-5))[:, ta, tb].astype(np.float32)
-                if pb_acc is not None:
-                    pb_arr = (pb_acc / n_nets).astype(np.float32)
-
             ce = {
                 "video_id": vid,
                 "s1_score": float(s1_sc),
@@ -701,11 +993,11 @@ def _precompute_candidate_emissions(
                 "k_ev": int(k_ev),
                 "ta": ta,
                 "tb": tb,
-                "net_iou": net_iou_vec,
-                "net_logp": net_logp_vec,
+                "net_iou": np.zeros((k_ev, len(ta)), dtype=np.float32),
+                "net_logp": np.zeros((k_ev, len(ta)), dtype=np.float32),
                 "lgb_iou": np.zeros((k_ev, len(ta)), dtype=np.float32),
                 "lgb_logp": np.zeros((k_ev, len(ta)), dtype=np.float32),
-                "pair_bonus": pb_arr,
+                "pair_bonus": None,
                 "z_t": fctx["z_t"],
                 "_fctx": fctx,
             }
@@ -721,8 +1013,41 @@ def _precompute_candidate_emissions(
             "top20_vids": top20_vids,
             "cand_entries": cand_entries,
         })
-        if (qi + 1) % 100 == 0 or (qi + 1) == n_q:
-            print(f"[precompute:{tag}] Phase-1 PyTorch {qi + 1}/{n_q} ({time.perf_counter() - t_start:.1f}s)", flush=True)
+
+    if grounder.span_nets and pending_entries:
+        net_groups: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        for ce in pending_entries:
+            net_groups.setdefault((int(ce["k_ev"]), int(ce["m_v"])), []).append(ce)
+        n_nets = float(len(grounder.span_nets))
+        done_net = 0
+        for (k_ev, m_v), grp in net_groups.items():
+            for st in range(0, len(grp), 32):
+                chunk = grp[st : st + 32]
+                bx = np.stack([c["_fctx"]["seq_x"] for c in chunk], axis=0)
+                b_sz = len(chunk)
+                ni_acc = np.zeros((b_sz, k_ev, m_v, m_v), dtype=np.float64)
+                np_acc = np.zeros((b_sz, k_ev, m_v, m_v), dtype=np.float64)
+                pb_acc = np.zeros((b_sz, max(0, k_ev - 1), m_v, m_v), dtype=np.float64) if k_ev > 1 else None
+                for net in grounder.span_nets:
+                    gi, gp, pb = net.predict_maps_batch(bx, target_m=m_v, direct_high_res=direct_high_res)
+                    ni_acc += np.nan_to_num(gi, neginf=0.0)
+                    np_acc += np.nan_to_num(gp, neginf=0.0)
+                    if pb is not None and pb_acc is not None:
+                        pb_acc += pb
+                ni_mean = ni_acc / n_nets
+                np_mean = np.clip(np_acc / n_nets, 1e-5, 1.0 - 1e-5)
+                pb_mean = (pb_acc / n_nets).astype(np.float32) if pb_acc is not None else None
+                ta_g, tb_g = chunk[0]["ta"], chunk[0]["tb"]
+                for idx, ce in enumerate(chunk):
+                    ce["net_iou"] = ni_mean[idx][:, ta_g, tb_g].astype(np.float32)
+                    ce["net_logp"] = np.log(np_mean[idx])[:, ta_g, tb_g].astype(np.float32)
+                    if pb_mean is not None:
+                        ce["pair_bonus"] = pb_mean[idx]
+                done_net += b_sz
+        print(
+            f"[precompute:{tag}] Phase-1 PyTorch batched {done_net}/{len(pending_entries)} ({time.perf_counter() - t_start:.1f}s)",
+            flush=True,
+        )
 
     # Phase 2: Pure Batched LightGBM inference in ~200k-row contiguous chunks (strided for m_v > 64)
     if grounder.lgbm is not None and pending_entries:
@@ -759,16 +1084,8 @@ def _precompute_candidate_emissions(
             m_v = int(ce["m_v"])
             k_ev = int(ce["k_ev"])
             fctx = ce.pop("_fctx")
-            x_sp, _, _, _, _ = extract_multievent_span_features(ce["ts"], ce["dur"], fctx)
-            if m_v <= 64:
-                step = 1
-                ta_s, tb_s = ce["ta"], ce["tb"]
-                sub_x = x_sp
-            else:
-                step = max(2, int(np.ceil(float(m_v) / 64.0)))
-                mask = (ce["ta"] % step == 0) & (ce["tb"] % step == 0)
-                ta_s, tb_s = ce["ta"][mask], ce["tb"][mask]
-                sub_x = x_sp[:, mask, :]
+            step = 1 if m_v <= 64 else max(2, int(np.ceil(float(m_v) / 64.0)))
+            sub_x, ta_s, tb_s, _, _ = extract_multievent_span_features(ce["ts"], ce["dur"], fctx, stride=step)
             flat = sub_x.reshape(-1, sub_x.shape[-1])
             n_rows = int(flat.shape[0])
             buf_x.append(flat)
@@ -794,6 +1111,49 @@ def _precompute_candidate_emissions(
     }
 
 
+def _resolve_ablation_cfg(
+    cfg: Mapping[str, Any],
+    ablation_mode: str,
+    sweep_top: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Ensure `net_only` and `lgb_only` ablations always evaluate with non-zero branch weights."""
+    out = dict(cfg)
+    if ablation_mode == "joint":
+        return out
+    if ablation_mode == "lgb_only":
+        if float(out.get("w_lgb_iou", 0.0)) > 0.0 or float(out.get("w_lgb_logp", 0.0)) > 0.0:
+            out["w_net_iou"] = 0.0
+            out["w_net_logp"] = 0.0
+            out["w_pair_net"] = 0.0
+            return out
+        if sweep_top:
+            for same_res in (True, False):
+                for row in sweep_top:
+                    c = row.get("cfg", {})
+                    if same_res and bool(c.get("use_dense128")) != bool(out.get("use_dense128")):
+                        continue
+                    if float(c.get("w_lgb_iou", 0.0)) > 0.0 and float(c.get("w_net_iou", 0.0)) == 0.0:
+                        return {**c, "w_net_iou": 0.0, "w_net_logp": 0.0, "w_pair_net": 0.0}
+        out.update({"w_net_iou": 0.0, "w_net_logp": 0.0, "w_pair_net": 0.0, "w_lgb_iou": 1.0, "w_lgb_logp": 0.15})
+        return out
+    if ablation_mode == "net_only":
+        if float(out.get("w_net_iou", 0.0)) > 0.0 or float(out.get("w_net_logp", 0.0)) > 0.0:
+            out["w_lgb_iou"] = 0.0
+            out["w_lgb_logp"] = 0.0
+            return out
+        if sweep_top:
+            for same_res in (True, False):
+                for row in sweep_top:
+                    c = row.get("cfg", {})
+                    if same_res and bool(c.get("use_dense128")) != bool(out.get("use_dense128")):
+                        continue
+                    if float(c.get("w_net_iou", 0.0)) > 0.0 and float(c.get("w_lgb_iou", 0.0)) == 0.0:
+                        return {**c, "w_lgb_iou": 0.0, "w_lgb_logp": 0.0}
+        out.update({"w_net_iou": 1.0, "w_net_logp": 0.20, "w_pair_net": 0.08, "w_lgb_iou": 0.0, "w_lgb_logp": 0.0})
+        return out
+    raise ValueError(f"Unsupported ablation_mode: {ablation_mode!r}")
+
+
 def _decode_cache_spans(
     eval_pack: Mapping[str, Any],
     cfg: Mapping[str, Any],
@@ -801,16 +1161,17 @@ def _decode_cache_spans(
     ablation_mode: str = "joint",
 ) -> list[dict[str, Any]]:
     """Run Pairwise Soft-Overlap DP once per `(query, candidate)` for a fixed emission & DP configuration."""
-    w_ni = float(cfg["w_net_iou"]) if ablation_mode in ("joint", "net_only") else 0.0
-    w_np = float(cfg["w_net_logp"]) if ablation_mode in ("joint", "net_only") else 0.0
-    w_li = float(cfg["w_lgb_iou"]) if ablation_mode in ("joint", "lgb_only") else 0.0
-    w_lp = float(cfg["w_lgb_logp"]) if ablation_mode in ("joint", "lgb_only") else 0.0
-    w_pn = float(cfg["w_pair_net"]) if ablation_mode in ("joint", "net_only") else 0.0
-    w_gap = float(cfg["w_gap"])
-    w_ov = float(cfg["w_ov"])
-    w_edge = float(cfg["w_edge"])
-    max_ov_ratio = float(cfg["max_ov_ratio"])
-    enforce_end_order = bool(cfg["enforce_end_order"])
+    eff_cfg = _resolve_ablation_cfg(cfg, ablation_mode)
+    w_ni = float(eff_cfg["w_net_iou"])
+    w_np = float(eff_cfg["w_net_logp"])
+    w_li = float(eff_cfg["w_lgb_iou"])
+    w_lp = float(eff_cfg["w_lgb_logp"])
+    w_pn = float(eff_cfg["w_pair_net"])
+    w_gap = float(eff_cfg["w_gap"])
+    w_ov = float(eff_cfg["w_ov"])
+    w_edge = float(eff_cfg["w_edge"])
+    max_ov_ratio = float(eff_cfg["max_ov_ratio"])
+    enforce_end_order = bool(eff_cfg["enforce_end_order"])
 
     decoded: list[dict[str, Any]] = []
     for qc in eval_pack["query_caches"]:
@@ -846,6 +1207,7 @@ def _decode_cache_spans(
                 max_ov_ratio=max_ov_ratio,
                 enforce_end_order=enforce_end_order,
                 phi_curves=ce["z_t"],
+                compute_reverse=False,
             )
             if dp_res is None:
                 continue
@@ -913,10 +1275,12 @@ def _evaluate_from_cache(
     cfg: Mapping[str, Any],
     *,
     ablation_mode: str = "joint",
+    sweep_top: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Decode spans & rerank top candidates directly from precomputed neural/LGBM cache."""
-    decoded = _decode_cache_spans(eval_pack, cfg, ablation_mode=ablation_mode)
-    return _score_decoded_cache(eval_pack, decoded, float(cfg["w_dp_rank"]))
+    eff_cfg = _resolve_ablation_cfg(cfg, ablation_mode, sweep_top=sweep_top)
+    decoded = _decode_cache_spans(eval_pack, eff_cfg, ablation_mode=ablation_mode)
+    return _score_decoded_cache(eval_pack, decoded, float(eff_cfg["w_dp_rank"]))
 
 
 def cmd_tune_and_lock(work_root: Path) -> dict[str, Any]:
@@ -924,7 +1288,7 @@ def cmd_tune_and_lock(work_root: Path) -> dict[str, Any]:
     t0 = time.perf_counter()
     hp = _load_locked_stage1_hparams(work_root)
     qb = _build_or_load_tune_query_bank(work_root)
-    grounder = JointMultiEventGrounder.from_dir(work_root / "grounder_v2")
+    grounder = JointMultiEventGrounder.from_dir(work_root / "grounder_v2", device=resolve_device("auto"))
 
     tune_cache_48 = _precompute_candidate_emissions("tune", work_root, grounder, hp, qb, use_dense128=False)
     has_128_tune = (work_root / "features" / "tune_dense128").is_dir()
@@ -938,8 +1302,11 @@ def cmd_tune_and_lock(work_root: Path) -> dict[str, Any]:
     weight_modes = [
         (1.0, 0.20, 0.0, 0.0),      # Net only
         (0.0, 0.0, 1.0, 0.15),      # LGB only
-        (0.65, 0.12, 0.35, 0.08),   # Joint net-heavy
+        (0.75, 0.15, 0.25, 0.05),   # Joint net-strong
+        (0.60, 0.12, 0.40, 0.08),   # Joint net-leaning
         (0.50, 0.10, 0.50, 0.10),   # Balanced joint
+        (0.45, 0.10, 0.55, 0.10),   # Joint lgb-leaning
+        (0.30, 0.06, 0.70, 0.12),   # Joint lgb-strong
     ]
 
     def _sweep_cache(cache_obj: Mapping[str, Any], use_128: bool, base_cfgs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -978,7 +1345,7 @@ def cmd_tune_and_lock(work_root: Path) -> dict[str, Any]:
             "enforce_end_order": end_ord,
         }
         for (w_ni, w_np, w_li, w_lp) in weight_modes
-        for (wg, wo, we) in [(0.4, 0.3, 0.1), (0.8, 0.6, 0.2), (1.2, 0.9, 0.25)]
+        for (wg, wo, we) in [(0.4, 0.3, 0.1), (0.8, 0.6, 0.2), (1.2, 0.9, 0.25), (1.0, 0.35, 0.30), (1.2, 0.45, 0.35)]
         for max_ov in (0.4, 0.65)
         for end_ord in (True, False)
     ]
@@ -993,7 +1360,7 @@ def cmd_tune_and_lock(work_root: Path) -> dict[str, Any]:
             if key not in seen_keys:
                 seen_keys.add(key)
                 top_dp_cfgs.append(c)
-            if len(top_dp_cfgs) >= 12:
+            if len(top_dp_cfgs) >= 14:
                 break
         best48_c = sweep_top[0]["cfg"]
         for (w_ni, w_np, w_li, w_lp) in weight_modes:
@@ -1012,9 +1379,11 @@ def cmd_tune_and_lock(work_root: Path) -> dict[str, Any]:
         sweep_top.sort(key=lambda x: -x["obj"])
 
     best_cfg: dict[str, Any] = dict(sweep_top[0]["cfg"])
+    net_ab_cfg = _resolve_ablation_cfg(best_cfg, "net_only", sweep_top=sweep_top)
+    lgb_ab_cfg = _resolve_ablation_cfg(best_cfg, "lgb_only", sweep_top=sweep_top)
     best_cache = tune_cache_128 if best_cfg["use_dense128"] else tune_cache_48
-    tune_net_only = _evaluate_from_cache(best_cache, best_cfg, ablation_mode="net_only")["metrics"]
-    tune_lgb_only = _evaluate_from_cache(best_cache, best_cfg, ablation_mode="lgb_only")["metrics"]
+    tune_net_only = _evaluate_from_cache(best_cache, net_ab_cfg, ablation_mode="net_only")["metrics"]
+    tune_lgb_only = _evaluate_from_cache(best_cache, lgb_ab_cfg, ablation_mode="lgb_only")["metrics"]
     tune_joint = _evaluate_from_cache(best_cache, best_cfg, ablation_mode="joint")["metrics"]
     tune_48f = _evaluate_from_cache(tune_cache_48, {**best_cfg, "use_dense128": False}, ablation_mode="joint")["metrics"]
 
@@ -1022,8 +1391,8 @@ def cmd_tune_and_lock(work_root: Path) -> dict[str, Any]:
     vc_use_128 = bool(best_cfg["use_dense128"] and (work_root / "features" / "valid_confirm_dense128").is_dir())
     vc_cache = _precompute_candidate_emissions("valid_confirm", work_root, grounder, hp, qb, use_dense128=vc_use_128)
     vc_joint = _evaluate_from_cache(vc_cache, best_cfg, ablation_mode="joint")
-    vc_net_only = _evaluate_from_cache(vc_cache, best_cfg, ablation_mode="net_only")["metrics"]
-    vc_lgb_only = _evaluate_from_cache(vc_cache, best_cfg, ablation_mode="lgb_only")["metrics"]
+    vc_net_only = _evaluate_from_cache(vc_cache, net_ab_cfg, ablation_mode="net_only")["metrics"]
+    vc_lgb_only = _evaluate_from_cache(vc_cache, lgb_ab_cfg, ablation_mode="lgb_only")["metrics"]
 
     # Paired bootstrap CI vs Phase B Locked Champion & Uniform Split on Valid-Confirm
     vc_lock_b = json.loads((work_root / "champion_lock_receipt.json").read_text(encoding="utf-8"))
@@ -1046,6 +1415,7 @@ def cmd_tune_and_lock(work_root: Path) -> dict[str, Any]:
     gate_passed = bool(ci_vs_phase_b["significant_gt_zero"] and ci_vs_uniform["significant_gt_zero"])
     receipt = {
         "selected_config": best_cfg,
+        "ablation_configs": {"net_only": net_ab_cfg, "lgb_only": lgb_ab_cfg},
         "config_sha256": hashlib.sha256(json.dumps(best_cfg, sort_keys=True).encode("utf-8")).hexdigest(),
         "tune": {
             "joint": tune_joint,
@@ -1081,7 +1451,12 @@ def cmd_tune_and_lock(work_root: Path) -> dict[str, Any]:
     return receipt
 
 
-def cmd_eval_tests(work_root: Path) -> dict[str, Any]:
+def cmd_eval_tests(
+    work_root: Path,
+    *,
+    backend: str = "local",
+    datasets_root: Path = DEFAULT_DATASETS_ROOT,
+) -> dict[str, Any]:
     """Evaluate locked Champion v2 once on `Test-200` (comparison) AND truly sealed `Fresh-Test-200`."""
     lock_p = work_root / "champion_v2_lock_receipt.json"
     if not lock_p.is_file():
@@ -1091,17 +1466,24 @@ def cmd_eval_tests(work_root: Path) -> dict[str, Any]:
         raise RuntimeError("Refused: champion_v2_lock_receipt.json failed Go/No-Go gate.")
 
     cfg = dict(lock["selected_config"])
+    ab_cfgs = lock.get("ablation_configs") or {}
+    net_ab_cfg = _resolve_ablation_cfg(ab_cfgs.get("net_only", cfg), "net_only")
+    lgb_ab_cfg = _resolve_ablation_cfg(ab_cfgs.get("lgb_only", cfg), "lgb_only")
     hp = _load_locked_stage1_hparams(work_root)
     qb = _build_or_load_tune_query_bank(work_root)
-    grounder = JointMultiEventGrounder.from_dir(work_root / "grounder_v2")
+    grounder = JointMultiEventGrounder.from_dir(work_root / "grounder_v2", device=resolve_device("auto"))
 
     # Ensure Fresh-Test 48f features exist + extract dense128 Top-3 for Test & Fresh-Test if selected
     if not (work_root / "features" / "fresh_test" / "extract_summary.json").is_file():
-        cmd_extract_split(work_root, split="fresh_test", gpu_tier="L40S", shard_size=150, num_frames=48)
+        cmd_extract_split(
+            work_root, split="fresh_test", gpu_tier="L40S", shard_size=None, num_frames=48, backend=backend, datasets_root=datasets_root
+        )
     if cfg.get("use_dense128"):
         for sp_t in ("test", "fresh_test"):
             if not (work_root / "features" / f"{sp_t}_dense128" / "extract_summary.json").is_file():
-                cmd_extract_dense_top3(work_root, split=sp_t, top_k=3, num_frames=128, shard_size=60)
+                cmd_extract_dense_top3(
+                    work_root, split=sp_t, top_k=3, num_frames=128, shard_size=None, backend=backend, datasets_root=datasets_root
+                )
 
     from scripts.run_activitynet_videocomp_pipeline import _evaluate_split_cpu_methods
 
@@ -1111,8 +1493,8 @@ def cmd_eval_tests(work_root: Path) -> dict[str, Any]:
             sp_t, work_root, grounder, hp, qb, use_dense128=bool(cfg.get("use_dense128"))
         )
         ev_joint = _evaluate_from_cache(c_pack, cfg, ablation_mode="joint")
-        ev_net = _evaluate_from_cache(c_pack, cfg, ablation_mode="net_only")
-        ev_lgb = _evaluate_from_cache(c_pack, cfg, ablation_mode="lgb_only")
+        ev_net = _evaluate_from_cache(c_pack, net_ab_cfg, ablation_mode="net_only")
+        ev_lgb = _evaluate_from_cache(c_pack, lgb_ab_cfg, ablation_mode="lgb_only")
         phase_b_sp = _evaluate_split_cpu_methods(
             work_root,
             split=sp_t,
@@ -1202,35 +1584,46 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_m.add_argument("--num-fresh-test-videos", type=int, default=200)
 
     p_et = sub.add_parser("extract-train-clean")
-    p_et.add_argument("--shard-size", type=int, default=150)
+    p_et.add_argument("--shard-size", type=int, default=None)
+    p_et.add_argument("--backend", choices=("local", "modal"), default="local")
+    p_et.add_argument("--datasets-root", type=Path, default=DEFAULT_DATASETS_ROOT)
 
     p_d = sub.add_parser("extract-dense-top3")
     p_d.add_argument("--split", required=True)
     p_d.add_argument("--top-k", type=int, default=3)
     p_d.add_argument("--num-frames", type=int, default=128)
-    p_d.add_argument("--shard-size", type=int, default=60)
+    p_d.add_argument("--shard-size", type=int, default=None)
+    p_d.add_argument("--backend", choices=("local", "modal"), default="local")
+    p_d.add_argument("--datasets-root", type=Path, default=DEFAULT_DATASETS_ROOT)
 
     p_tr = sub.add_parser("train-grounder")
     p_tr.add_argument("--epochs", type=int, default=35)
     p_tr.add_argument("--seeds-json", default="[42,102,202]")
+    p_tr.add_argument("--backend", choices=("local", "modal"), default="local")
 
     sub.add_parser("tune-and-lock")
-    sub.add_parser("eval-tests")
+    p_ev = sub.add_parser("eval-tests")
+    p_ev.add_argument("--backend", choices=("local", "modal"), default="local")
+    p_ev.add_argument("--datasets-root", type=Path, default=DEFAULT_DATASETS_ROOT)
 
     args = parser.parse_args(argv)
     wr = Path(args.work_root)
     if args.cmd == "build-clean-manifests":
         cmd_build_clean_manifests(wr, num_train_videos=args.num_train_videos, num_fresh_test_videos=args.num_fresh_test_videos)
     elif args.cmd == "extract-train-clean":
-        cmd_extract_split(wr, split="train_clean", gpu_tier="L40S", shard_size=args.shard_size, num_frames=48)
+        cmd_extract_split(
+            wr, split="train_clean", gpu_tier="L40S", shard_size=args.shard_size, num_frames=48, backend=args.backend, datasets_root=args.datasets_root
+        )
     elif args.cmd == "extract-dense-top3":
-        cmd_extract_dense_top3(wr, split=args.split, top_k=args.top_k, num_frames=args.num_frames, shard_size=args.shard_size)
+        cmd_extract_dense_top3(
+            wr, split=args.split, top_k=args.top_k, num_frames=args.num_frames, shard_size=args.shard_size, backend=args.backend, datasets_root=args.datasets_root
+        )
     elif args.cmd == "train-grounder":
-        cmd_train_grounder(wr, epochs=args.epochs, seeds_json=args.seeds_json)
+        cmd_train_grounder(wr, epochs=args.epochs, seeds_json=args.seeds_json, backend=args.backend)
     elif args.cmd == "tune-and-lock":
         cmd_tune_and_lock(wr)
     elif args.cmd == "eval-tests":
-        cmd_eval_tests(wr)
+        cmd_eval_tests(wr, backend=args.backend, datasets_root=args.datasets_root)
     return 0
 
 

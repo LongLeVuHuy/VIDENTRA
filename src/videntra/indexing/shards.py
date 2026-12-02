@@ -1,5 +1,4 @@
 """Sharded visual vector index supporting multi-shard scaling and unified search."""
-from dataclasses import dataclass
 from typing import Sequence
 import numpy as np
 

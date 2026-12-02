@@ -6,14 +6,13 @@ object detections, multi-model OCR observations & evidence groups, and multi-mod
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 import hashlib
 import json
 import math
 from pathlib import Path
 import sqlite3
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Iterator, Sequence
 
 from videntra.evidence.normalize import normalize_text, fold_diacritics
 

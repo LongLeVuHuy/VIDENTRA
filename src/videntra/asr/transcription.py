@@ -3,7 +3,6 @@ from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
-from typing import Sequence
 import numpy as np
 
 from videntra.evidence.normalize import normalize_text

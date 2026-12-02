@@ -1,0 +1,311 @@
+{
+  "corpus": {
+    "total_indexed_videos": 220,
+    "activitynet_queries": 200,
+    "youcook2_queries": 20,
+    "split_source": "work\\activitynet_videocomp_20261124\\splits\\tune_manifest.json"
+  },
+  "phase_a_llm_query_chunking": {
+    "skipped": true,
+    "cache_path": "data\\cache\\query_plans\\qwen25_1_5b_tune_aligned_v2.jsonl",
+    "model_revision": "qwen2.5-1.5b-instruct"
+  },
+  "activitynet_rules_grounder_v2": {
+    "video_retrieval": {
+      "total_queries": 200,
+      "hit_at_1": 0.895,
+      "hit_at_1_ci95": [
+        0.855,
+        0.9301
+      ],
+      "hit_at_5": 0.99,
+      "hit_at_10": 0.99,
+      "recall_at_20": 0.99,
+      "mrr_at_20": 0.9363,
+      "mrr_at_20_ci95": [
+        0.9092,
+        0.9596
+      ],
+      "ndcg_at_10": 0.95,
+      "medr": 1.0
+    },
+    "stage1_visual_retrieval": {
+      "total_queries": 200,
+      "hit_at_1": 0.77,
+      "hit_at_1_ci95": [
+        0.71,
+        0.825
+      ],
+      "hit_at_5": 0.95,
+      "hit_at_10": 0.965,
+      "recall_at_20": 0.99,
+      "mrr_at_20": 0.8482,
+      "mrr_at_20_ci95": [
+        0.8071,
+        0.8863
+      ],
+      "ndcg_at_10": 0.8758,
+      "medr": 1.0
+    },
+    "pre_rerank_retrieval": {
+      "total_queries": 200,
+      "hit_at_1": 0.71,
+      "hit_at_1_ci95": [
+        0.6449,
+        0.77
+      ],
+      "hit_at_5": 0.95,
+      "hit_at_10": 0.97,
+      "recall_at_20": 0.99,
+      "mrr_at_20": 0.8163,
+      "mrr_at_20_ci95": [
+        0.7728,
+        0.8551
+      ],
+      "ndcg_at_10": 0.8535,
+      "medr": 1.0
+    },
+    "stage1_recall_at_50": 0.99,
+    "token_length_stats": {
+      "mean_tokens": 64.28,
+      "max_tokens": 275,
+      "gt_64_tokens_count": 77,
+      "gt_64_tokens_rate": 0.385,
+      "hit_at_1_le_64": 0.878,
+      "hit_at_1_gt_64": 0.9221
+    },
+    "query_plan_modes": {
+      "fallback": 200
+    },
+    "lexical_gt_recall": {
+      "ocr": 0.16,
+      "asr": 0.0,
+      "any_lex": 0.16
+    },
+    "latency": {
+      "count": 200,
+      "mean_ms": 262.83,
+      "std_ms": 87.17,
+      "median_ms": 247.65,
+      "iqr_ms": 38.32,
+      "p95_ms": 393.39,
+      "p99_ms": 551.41
+    },
+    "non_neural_latency": {
+      "count": 200,
+      "mean_ms": 243.14,
+      "std_ms": 76.87,
+      "median_ms": 231.46,
+      "iqr_ms": 36.02,
+      "p95_ms": 347.31,
+      "p99_ms": 523.41
+    },
+    "naive_multi_window_overwritten_queries": 132,
+    "resources": {
+      "peak_ram_rss_mb": 4899.9,
+      "peak_vram_allocated_mb": 938.98,
+      "peak_vram_reserved_mb": 1016.0
+    },
+    "full_chain_localization": {
+      "total_queries": 200,
+      "tiou_threshold": 0.5,
+      "full_chain_hit_at_1": 0.27,
+      "full_chain_hit_at_1_count": 54,
+      "full_chain_hit_at_5": 0.305,
+      "given_video_full_chain_hit_at_1": 0.31,
+      "video_recall_at_20": 0.99,
+      "per_event_tiou_05_rate": 0.565017,
+      "coverage": 1.0,
+      "missing_predictions": 0,
+      "missing_from_index": 0,
+      "by_chain_length": {
+        "2": {
+          "queries": 1,
+          "full_chain_hit_at_1": 0.0,
+          "events": 2,
+          "per_event_tiou_05_rate": 0.0
+        },
+        "3": {
+          "queries": 86,
+          "full_chain_hit_at_1": 0.465116,
+          "events": 258,
+          "per_event_tiou_05_rate": 0.689922
+        },
+        ">=4": {
+          "queries": 113,
+          "full_chain_hit_at_1": 0.123894,
+          "events": 609,
+          "per_event_tiou_05_rate": 0.513957
+        }
+      }
+    }
+  },
+  "youcook2_rules_grounder_v2": {},
+  "activitynet_qwen15b_chunking_grounder_v2": {},
+  "youcook2_qwen15b_chunking_grounder_v2": {},
+  "ablations": {
+    "slice50_rules_grounder_v2": {},
+    "slice50_rules_zeroshot_vectorized_dp": {},
+    "phase_c_vlm_3b_nf4": {
+      "slice_size": 200,
+      "naive_multi_window_overwritten_queries": 132,
+      "pre_vlm_parity_ok": true,
+      "before_vlm": {
+        "video_retrieval": {
+          "total_queries": 200,
+          "hit_at_1": 0.895,
+          "hit_at_1_ci95": [
+            0.855,
+            0.9301
+          ],
+          "hit_at_5": 0.99,
+          "hit_at_10": 0.99,
+          "recall_at_20": 0.99,
+          "mrr_at_20": 0.9363,
+          "mrr_at_20_ci95": [
+            0.9092,
+            0.9596
+          ],
+          "ndcg_at_10": 0.95,
+          "medr": 1.0
+        },
+        "full_chain_localization": {
+          "total_queries": 200,
+          "tiou_threshold": 0.5,
+          "full_chain_hit_at_1": 0.27,
+          "full_chain_hit_at_1_count": 54,
+          "full_chain_hit_at_5": 0.305,
+          "given_video_full_chain_hit_at_1": 0.305,
+          "video_recall_at_20": 0.99,
+          "per_event_tiou_05_rate": 0.565017,
+          "coverage": 1.0,
+          "missing_predictions": 0,
+          "missing_from_index": 0,
+          "by_chain_length": {
+            "2": {
+              "queries": 1,
+              "full_chain_hit_at_1": 0.0,
+              "events": 2,
+              "per_event_tiou_05_rate": 0.0
+            },
+            "3": {
+              "queries": 86,
+              "full_chain_hit_at_1": 0.465116,
+              "events": 258,
+              "per_event_tiou_05_rate": 0.689922
+            },
+            ">=4": {
+              "queries": 113,
+              "full_chain_hit_at_1": 0.123894,
+              "events": 609,
+              "per_event_tiou_05_rate": 0.513957
+            }
+          }
+        },
+        "latency": {
+          "count": 200,
+          "mean_ms": 262.83,
+          "std_ms": 87.17,
+          "median_ms": 247.65,
+          "iqr_ms": 38.32,
+          "p95_ms": 393.39,
+          "p99_ms": 551.41
+        },
+        "search_latency": {
+          "count": 200,
+          "mean_ms": 262.83,
+          "std_ms": 87.17,
+          "median_ms": 247.65,
+          "iqr_ms": 38.32,
+          "p95_ms": 393.39,
+          "p99_ms": 551.41
+        }
+      },
+      "after_vlm": {
+        "video_retrieval": {
+          "total_queries": 200,
+          "hit_at_1": 0.935,
+          "hit_at_1_ci95": [
+            0.9,
+            0.965
+          ],
+          "hit_at_5": 0.99,
+          "hit_at_10": 0.99,
+          "recall_at_20": 0.99,
+          "mrr_at_20": 0.9592,
+          "mrr_at_20_ci95": [
+            0.9358,
+            0.9783
+          ],
+          "ndcg_at_10": 0.9671,
+          "medr": 1.0
+        },
+        "full_chain_localization": {
+          "total_queries": 200,
+          "tiou_threshold": 0.5,
+          "full_chain_hit_at_1": 0.28,
+          "full_chain_hit_at_1_count": 56,
+          "full_chain_hit_at_5": 0.305,
+          "given_video_full_chain_hit_at_1": 0.305,
+          "video_recall_at_20": 0.99,
+          "per_event_tiou_05_rate": 0.586881,
+          "coverage": 1.0,
+          "missing_predictions": 0,
+          "missing_from_index": 0,
+          "by_chain_length": {
+            "2": {
+              "queries": 1,
+              "full_chain_hit_at_1": 0.0,
+              "events": 2,
+              "per_event_tiou_05_rate": 0.0
+            },
+            "3": {
+              "queries": 86,
+              "full_chain_hit_at_1": 0.465116,
+              "events": 258,
+              "per_event_tiou_05_rate": 0.70155
+            },
+            ">=4": {
+              "queries": 113,
+              "full_chain_hit_at_1": 0.141593,
+              "events": 609,
+              "per_event_tiou_05_rate": 0.54023
+            }
+          }
+        },
+        "latency": {
+          "count": 200,
+          "mean_ms": 845.94,
+          "std_ms": 1350.16,
+          "median_ms": 0.02,
+          "iqr_ms": 2265.99,
+          "p95_ms": 2485.02,
+          "p99_ms": 2880.41
+        },
+        "vlm_rerank_latency": {
+          "count": 200,
+          "mean_ms": 845.94,
+          "std_ms": 1350.16,
+          "median_ms": 0.02,
+          "iqr_ms": 2265.99,
+          "p95_ms": 2485.02,
+          "p99_ms": 2880.41
+        },
+        "end_to_end_latency": {
+          "count": 200,
+          "mean_ms": 1108.77,
+          "std_ms": 1345.66,
+          "median_ms": 281.89,
+          "iqr_ms": 2242.93,
+          "p95_ms": 2795.38,
+          "p99_ms": 3179.77
+        },
+        "resources": {
+          "peak_ram_rss_mb": 5189.3,
+          "peak_vram_allocated_mb": 3281.09,
+          "peak_vram_reserved_mb": 3984.0
+        }
+      }
+    }
+  }
+}

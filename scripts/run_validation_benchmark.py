@@ -43,10 +43,7 @@ except ImportError:
     psutil = None
 
 from videntra.config.device import get_device_info, resolve_device
-from videntra.retrieval.unified_pipeline import (
-    UnifiedMultimodalSearchPipeline,
-    analyze_query_lexical_tokens,
-)
+from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
 from videntra.evaluation.evaluator import (
     classify_query_failure,
     compute_binary_ndcg_at_k,

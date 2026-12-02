@@ -5,7 +5,7 @@ from typing import Any, Sequence
 
 from videntra.evidence.normalize import contains_text_phrase
 from videntra.query.schemas import Predicate, QueryGraph
-from .entities import ground_entities, GroundedEntity
+from .entities import ground_entities
 from .predicates import evaluate_predicate, PredicateEvaluation, MatchState
 from .temporal import evaluate_temporal_order
 

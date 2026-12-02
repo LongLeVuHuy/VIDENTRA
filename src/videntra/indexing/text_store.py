@@ -1,6 +1,5 @@
 """Lexical text index store using SQLite FTS5 for OCR and ASR transcript retrieval."""
-from dataclasses import dataclass, asdict
-import json
+from dataclasses import dataclass
 from pathlib import Path
 import re
 import sqlite3

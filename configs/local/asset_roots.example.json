@@ -1,6 +1,6 @@
 {
   "roots": {
-    "msrvtt": "data/datasets/msrvtt/media",
+    "activitynet": "data/datasets/activitynet/media",
     "m1_fixtures": "work/m1_fixtures"
   },
   "denied_roots": [

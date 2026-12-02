@@ -1,8 +1,5 @@
 """Telemetry collection measuring latency percentiles, throughput, and memory footprint."""
-from dataclasses import dataclass, field
-import os
-import time
-from typing import Sequence
+from dataclasses import dataclass
 import numpy as np
 
 

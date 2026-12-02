@@ -31,7 +31,6 @@ from videntra.fixtures import build_fixtures
 from videntra.ingestion.decode import DecodedFrame, decode_frames
 from videntra.ingestion.probe import probe_media
 from videntra.sampling.compare import (
-    QualityBenchmarkMetrics,
     compare_sampling_strategies,
     evaluate_keyframe_quality,
     generate_uniform_baseline,

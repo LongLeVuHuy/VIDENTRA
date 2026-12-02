@@ -71,12 +71,38 @@ def create_app(
             vp_ret = getattr(pipeline_obj, "videoprism_retriever", None)
             vp_status = getattr(vp_ret, "status", "disabled") if getattr(pipeline_obj, "enable_videoprism", False) else "disabled"
             ltr_loaded = bool(getattr(getattr(pipeline_obj, "ltr_ranker", None), "is_loaded", False))
+            g_dir = getattr(pipeline_obj, "grounder_v2_dir", None)
+            vpg_loaded = bool(
+                getattr(pipeline_obj, "enable_grounder_v2", False)
+                and (
+                    getattr(pipeline_obj, "_grounder_v2", None) is not None
+                    or (g_dir is not None and Path(g_dir).is_dir())
+                )
+            )
+            mb_dir = getattr(pipeline_obj, "multibackbone_features_dir", None)
+            multibackbone_ready = bool(
+                getattr(pipeline_obj, "_mb_store", None) is not None
+                or (mb_dir is not None and Path(mb_dir).is_dir())
+            )
+            d128_dir = getattr(pipeline_obj, "multibackbone_dense128_dir", None)
+            dense128_ready = bool(
+                getattr(pipeline_obj, "_mb_dense128_store", None) is not None
+                or (d128_dir is not None and Path(d128_dir).is_dir())
+            )
+            lean_vpg_cascade = bool(getattr(pipeline_obj, "lean_vpg_cascade", False))
+            vlm_obj = getattr(pipeline_obj, "vlm_reranker", None)
+            vlm_enabled = bool(vlm_obj is not None and getattr(vlm_obj, "enabled", False))
             backend = "unified"
         else:
             vec_count = len(engine_obj.index_store) if has_engine else 0
             vid_count = vec_count
             vp_status = "unavailable"
             ltr_loaded = False
+            vpg_loaded = False
+            multibackbone_ready = False
+            dense128_ready = False
+            lean_vpg_cascade = False
+            vlm_enabled = False
             backend = "visual" if has_engine else "none"
         active_device = (
             getattr(pipeline_obj, "device", None)
@@ -97,6 +123,11 @@ def create_app(
             "indexed_videos": vid_count,
             "videoprism_status": vp_status,
             "ltr_loaded": ltr_loaded,
+            "vpg_loaded": vpg_loaded,
+            "multibackbone_ready": multibackbone_ready,
+            "dense128_ready": dense128_ready,
+            "lean_vpg_cascade": lean_vpg_cascade,
+            "vlm_enabled": vlm_enabled,
             "resolver_active": has_resolver,
         }
 

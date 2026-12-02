@@ -91,9 +91,27 @@ class GeneralOCRRecognizer(OCRRecognizer):
 
         if self.use_rapidocr or self.allow_rapidocr_fallback:
             try:
+                import onnxruntime as ort
                 from rapidocr_onnxruntime import RapidOCR
 
-                self._engine = RapidOCR()
+                use_cuda_ep = (
+                    str(self.device).startswith("cuda")
+                    and "CUDAExecutionProvider" in ort.get_available_providers()
+                )
+                ocr_dir = self.model_path if (self.model_path and self.model_path.is_dir()) else Path("models/ocr")
+                det_p = ocr_dir / "ch_PP-OCRv4_det_infer.onnx"
+                rec_p = ocr_dir / "ch_PP-OCRv4_rec_infer.onnx"
+                cls_p = ocr_dir / "ch_ppocr_mobile_v2.0_cls_infer.onnx"
+                kwargs: dict[str, object] = {}
+                if det_p.is_file() and rec_p.is_file() and cls_p.is_file():
+                    kwargs.update(
+                        det_model_path=str(det_p),
+                        rec_model_path=str(rec_p),
+                        cls_model_path=str(cls_p),
+                    )
+                if use_cuda_ep:
+                    kwargs.update(det_use_cuda=True, cls_use_cuda=True, rec_use_cuda=True)
+                self._engine = RapidOCR(**kwargs)
                 self._backend_kind = "rapidocr"
                 if self.model_id == "paddleocr_en":
                     self.model_id = "RapidOCR"
@@ -165,6 +183,40 @@ class VietOCRRecognizer(OCRRecognizer):
     """Vietnamese specialist recognizer preserving diacritics and tones via VietOCR."""
 
     DEFAULT_WEIGHTS_PATH = Path("models/ocr/vietocr/vgg_transformer.pth")
+    _OFFLINE_VGG_TRANSFORMER_CFG: dict[str, object] = {
+        "vocab": (
+            "aAàÀảẢãÃáÁạẠăĂằẰẳẲẵẴắẮặẶâÂầẦẩẨẫẪấẤậẬbBcCdDđĐ"
+            "eEèÈẻẺẽẼéÉẹẸêÊềỀểỂễỄếẾệỆfFgGhHiIìÌỉỈĩĨíÍịỊ"
+            "jJkKlLmMnNoOòÒỏỎõÕóÓọỌôÔồỒổỔỗỖốỐộỘơƠờỜởỞỡỠớỚợỢ"
+            "pPqQrRsStTuUùÙủỦũŨúÚụỤưƯừỪửỬữỮứỨựỰvVwWxXyYỳỲỷỶỹỸýÝỵỴzZ"
+            "0123456789!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ "
+        ),
+        "seq_modeling": "transformer",
+        "backbone": "vgg19_bn",
+        "cnn": {
+            "pretrained": False,
+            "ss": [[2, 2], [2, 2], [2, 1], [2, 1], [1, 1]],
+            "ks": [[2, 2], [2, 2], [2, 1], [2, 1], [1, 1]],
+            "hidden": 256,
+        },
+        "transformer": {
+            "d_model": 256,
+            "nhead": 8,
+            "num_encoder_layers": 6,
+            "num_decoder_layers": 6,
+            "dim_feedforward": 2048,
+            "max_seq_length": 1024,
+            "pos_dropout": 0.1,
+            "trans_dropout": 0.1,
+        },
+        "dataset": {
+            "image_height": 32,
+            "image_min_width": 32,
+            "image_max_width": 512,
+        },
+        "predictor": {"beamsearch": False},
+        "quiet": True,
+    }
 
     def __init__(
         self,
@@ -180,9 +232,12 @@ class VietOCRRecognizer(OCRRecognizer):
         self._predictor = None
 
     def _resolve_weights_path(self) -> Path:
+        if self.model_path is not None:
+            if self.model_path.is_file():
+                return self.model_path
+            raise RuntimeError(f"Explicit VietOCR weights not found: {self.model_path}")
         env_w = os.environ.get("VIDENTRA_VIETOCR_WEIGHTS")
         candidates = [
-            self.model_path,
             Path(env_w) if env_w else None,
             self.DEFAULT_WEIGHTS_PATH,
         ]
@@ -203,12 +258,31 @@ class VietOCRRecognizer(OCRRecognizer):
             raise RuntimeError(f"vietocr library is not installed or failed to import: {exc}") from exc
 
         weights_path = self._resolve_weights_path()
-        config = Cfg.load_config_from_name(self.config_name)
+        local_yaml = weights_path.parent / f"{self.config_name}.yml"
+        if local_yaml.is_file():
+            config = Cfg.load_config_from_file(str(local_yaml))
+        elif self.config_name == "vgg_transformer":
+            import copy
+            config = Cfg(copy.deepcopy(self._OFFLINE_VGG_TRANSFORMER_CFG))
+        else:
+            config = Cfg.load_config_from_name(self.config_name)
         config["weights"] = str(weights_path)
         config["device"] = self.device
         config.setdefault("cnn", {})["pretrained"] = False
         config.setdefault("predictor", {})["beamsearch"] = False
         self._predictor = Predictor(config)
+
+    def unload(self) -> None:
+        """Release predictor and GPU memory."""
+        self._predictor = None
+        import gc
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     def recognize_crop(self, crop_image: np.ndarray) -> TextRecognitionResult:
         if crop_image is None or crop_image.size == 0:

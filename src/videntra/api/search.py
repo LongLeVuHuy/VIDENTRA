@@ -1,5 +1,4 @@
 """Search API routes and request/response models."""
-from dataclasses import asdict
 import time
 from typing import Any, Literal
 import uuid
@@ -9,10 +8,9 @@ from pydantic import BaseModel, Field
 
 from videntra.query.rules import RuleBasedQueryParser
 from videntra.query.schemas import QueryGraph
-from videntra.retrieval.branches import VisualBranch, OCRBranch, ASRBranch, BranchCandidate
+from videntra.retrieval.branches import VisualBranch, OCRBranch, ASRBranch
 from videntra.retrieval.fusion import MultimodalMomentFusion
 from videntra.ranking.ranker import RelationAwareRanker
-from videntra.localization.refine import refine_moment_boundaries
 
 
 class SearchRequest(BaseModel):
@@ -24,6 +22,7 @@ class SearchRequest(BaseModel):
     client_request_id: str | None = Field(default=None, description="Client request ID for cancellation")
     verify_relations: bool = False
     rerank_with_relations: bool = False
+    lean_vpg: bool | None = Field(default=None, description="Optional override for Lean 3-Stage VPG Cascade")
 
 
 class SimilarSearchRequest(BaseModel):
@@ -46,6 +45,8 @@ class SearchResponse(BaseModel):
     results: list[dict[str, Any]]
     warnings: list[str]
     timings: dict[str, Any]
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
+    video_durations: dict[str, float] = Field(default_factory=dict)
     next_cursor: str | None = None
     truncated: bool = False
     synthetic: bool | None = None
@@ -93,6 +94,8 @@ def execute_search(req: SearchRequest, request: Request) -> SearchResponse:
     branch_statuses = {"visual": "complete", "ocr": "not_run", "asr": "not_run"}
     query_graph_dict = None
     warnings = []
+    diag_summary: dict[str, Any] = {}
+    video_durations_out: dict[str, float] = {}
 
     if pipeline is not None:
         warnings.append("Snapshot provenance and frame timestamp mappings are not verified by this endpoint.")
@@ -111,19 +114,32 @@ def execute_search(req: SearchRequest, request: Request) -> SearchResponse:
             mode=req.mode,
             ranking_mode=req.ranking_mode,
             filters=req.filters,
+            lean_vpg=req.lean_vpg,
         )
         moments = search_result["moments"]
+        diag_raw = search_result.get("diagnostics") or {}
         branch_statuses["visual"] = "complete"
-        lexical_status = search_result["diagnostics"].get("lexical_status", "not_run")
+        lexical_status = diag_raw.get("lexical_status", "not_run")
         branch_statuses["ocr"] = lexical_status
         branch_statuses["asr"] = lexical_status
-        vp_diag = search_result["diagnostics"].get("videoprism_stats") or {}
+        vp_diag = diag_raw.get("videoprism_stats") or {}
         branch_statuses["videoprism"] = str(vp_diag.get("retrieval_status", "not_run"))
+        diag_summary = {
+            "stage2_retrieval_path": diag_raw.get("stage2_retrieval_path"),
+            "lean_vpg_cascade_used": bool(diag_raw.get("lean_vpg_cascade_used", False)),
+            "adaptive_density_mode": diag_raw.get("adaptive_density_mode"),
+            "vlm_rerank_stats": diag_raw.get("vlm_rerank_stats"),
+            "candidate_count": len(diag_raw.get("union_candidate_ids") or ()),
+        }
         if req.mode == "accurate" and not req.verify_relations:
             warnings.append("Relation verifier was not requested.")
         if req.mode != "accurate" and req.verify_relations:
             warnings.append("Relation verifier requires accurate mode and was not run.")
         from videntra.retrieval.unified_pipeline import unified_result_dict
+        vid_durs = getattr(pipeline, "video_durations", {}) or {}
+        for m in moments:
+            if m.video_id in vid_durs and float(vid_durs[m.video_id]) > 0.0:
+                video_durations_out[m.video_id] = round(float(vid_durs[m.video_id]), 3)
         results = [unified_result_dict(m, snapshot_id) for m in moments]
         for result, assessment in zip(results, search_result["relation_assessments"]):
             result["relation_assessment"] = assessment
@@ -209,6 +225,8 @@ def execute_search(req: SearchRequest, request: Request) -> SearchResponse:
         results=results,
         warnings=warnings,
         timings={"elapsed_ms": elapsed_ms, "measured": True, **(search_result["timings"] if pipeline is not None else {})},
+        diagnostics=diag_summary,
+        video_durations=video_durations_out,
         truncated=len(moments) >= req.top_k,
         synthetic=None if pipeline is not None else False,
     )

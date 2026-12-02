@@ -286,16 +286,6 @@ def _extract_ordered_video_frames_with_ordinals(
     return per_video
 
 
-def _extract_ordered_video_frames(
-    video_keyframes: Mapping[str, Sequence[Mapping[str, Any]]] | None,
-    video_kf_fids: Mapping[str, Sequence[int]] | None,
-    keyframe_map: Mapping[int, Mapping[str, Any]] | None,
-) -> dict[str, list[tuple[int, float]]]:
-    """Resolve per-video presentation-order `(faiss_id, pts_time)` pairs without label leakage."""
-    ordered = _extract_ordered_video_frames_with_ordinals(video_keyframes, video_kf_fids, keyframe_map)
-    return {vid: [(fid, pts) for fid, pts, _ in triples] for vid, triples in ordered.items()}
-
-
 def build_clip_branch_index(
     all_embeddings: np.ndarray,
     *,

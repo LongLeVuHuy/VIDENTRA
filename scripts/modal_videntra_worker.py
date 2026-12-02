@@ -10,10 +10,12 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
 import time
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Mapping, Sequence
+
+import urllib.error
+import urllib.request
 
 DEFAULT_MODAL_APP_NAME = "videntra-eval-worker"
 DEFAULT_VOLUME_NAME = "videntra-eval-artifacts"
@@ -50,6 +52,7 @@ PINNED_BACKBONES: dict[str, dict[str, Any]] = {
 }
 
 DEFAULT_EXTRACTION_BACKBONES: tuple[str, ...] = ("pe_bigg", "pe_l", "sig400")
+_WEIGHT_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
 
 
 def sha256_file(path: Path) -> str:
@@ -61,12 +64,39 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _cached_weight_sha256(path: Path) -> str:
+    """Compute and memoize file SHA-256 keyed by resolved path, byte size, and mtime_ns."""
+    p = Path(path)
+    st = p.stat()
+    key = (str(p.resolve()), int(st.st_size), int(st.st_mtime_ns))
+    cached = _WEIGHT_SHA256_CACHE.get(key)
+    if cached is not None:
+        return cached
+    digest = sha256_file(p)
+    _WEIGHT_SHA256_CACHE[key] = digest
+    return digest
+
+
 def normalize_media_key(raw_name: str) -> str:
     """Normalize ActivityNet/YouCook2 stem (`v_xyz` or `xyz_clip`) to root key."""
     stem = Path(str(raw_name)).stem.strip()
     if stem.startswith("v_") and len(stem) > 2:
         stem = stem[2:]
     return stem
+
+
+def _resolve_video_media_path(media_root: Path, rel_path: str) -> Path:
+    """Resolve video path across local (`activitynet/media/...`) and Modal Volume (`activitynet/...`) layouts."""
+    rel = str(rel_path).lstrip("/\\")
+    direct = media_root / rel
+    if direct.is_file():
+        return direct
+    for prefix in ("activitynet/media/", "activitynet\\media\\"):
+        if prefix in rel:
+            alt = media_root / rel.replace(prefix, "activitynet/")
+            if alt.is_file():
+                return alt
+    return direct
 
 
 def _safe_reset_cuda_peak_stats() -> None:
@@ -374,6 +404,128 @@ class _ConcatPartReader(io.RawIOBase):
         super().close()
 
 
+class _ConcatURLReader(io.RawIOBase):
+    """Stream concatenated multi-part HTTP URLs sequentially with Range-resume on drops."""
+
+    def __init__(self, urls: Sequence[str], headers: dict[str, str] | None = None, max_retries: int = 8) -> None:
+        self._urls = list(urls)
+        self._headers = dict(headers or {})
+        self._max_retries = int(max_retries)
+        self._idx = 0
+        self._offset = 0
+        self._expected_part_len: int | None = None
+        self._resp = None
+        self.total_bytes_read = 0
+        self._open_current(resume_offset=0)
+
+    def readable(self) -> bool:
+        return True
+
+    def _open_current(self, resume_offset: int) -> None:
+        if self._resp is not None:
+            try:
+                self._resp.close()
+            except Exception:
+                pass
+            self._resp = None
+        if self._idx >= len(self._urls):
+            return
+        url = self._urls[self._idx]
+        for attempt in range(self._max_retries):
+            hdrs = dict(self._headers)
+            hdrs.setdefault("User-Agent", "VIDENTRA-MediaSync/1.0")
+            if resume_offset > 0:
+                hdrs["Range"] = f"bytes={resume_offset}-"
+            req = urllib.request.Request(url, headers=hdrs)
+            try:
+                resp = urllib.request.urlopen(req, timeout=120)
+                status = getattr(resp, "status", 200)
+                if resume_offset > 0 and status == 200:
+                    resp.close()
+                    raise RuntimeError(f"Server did not honor Range request for {url}")
+                cr = resp.headers.get("Content-Range")
+                cl = resp.headers.get("Content-Length")
+                if cr and "/" in cr:
+                    tot_s = cr.rsplit("/", 1)[-1].strip()
+                    if tot_s.isdigit():
+                        self._expected_part_len = int(tot_s)
+                elif resume_offset == 0 and cl and cl.isdigit():
+                    self._expected_part_len = int(cl)
+                self._resp = resp
+                return
+            except Exception as exc:
+                if attempt + 1 >= self._max_retries:
+                    raise RuntimeError(f"Failed opening {url} at offset {resume_offset}: {exc}") from exc
+                time.sleep(min(30.0, 2.0 ** attempt))
+
+    def _advance_part(self) -> bool:
+        if self._resp is not None:
+            try:
+                self._resp.close()
+            except Exception:
+                pass
+            self._resp = None
+        self._idx += 1
+        self._offset = 0
+        self._expected_part_len = None
+        if self._idx < len(self._urls):
+            print(f"[sync] Advancing to archive part {self._idx + 1}/{len(self._urls)}", flush=True)
+            self._open_current(resume_offset=0)
+            return self._resp is not None
+        return False
+
+    def read(self, size: int = -1) -> bytes:
+        if self._resp is None and self._idx >= len(self._urls):
+            return b""
+        want = 1024 * 1024 if (size is None or size < 0) else int(size)
+        if want == 0:
+            return b""
+        buf = bytearray()
+        retries = 0
+        while len(buf) < want and self._idx < len(self._urls):
+            if self._resp is None:
+                self._open_current(resume_offset=self._offset)
+                if self._resp is None:
+                    break
+            try:
+                chunk = self._resp.read(want - len(buf))
+                if chunk:
+                    buf.extend(chunk)
+                    self._offset += len(chunk)
+                    self.total_bytes_read += len(chunk)
+                    retries = 0
+                    continue
+                if self._expected_part_len is not None and self._offset < self._expected_part_len:
+                    retries += 1
+                    if retries >= self._max_retries:
+                        raise EOFError(
+                            f"Truncated part {self._idx}: {self._offset}/{self._expected_part_len}"
+                        )
+                    time.sleep(min(20.0, 1.5 ** retries))
+                    self._open_current(resume_offset=self._offset)
+                    continue
+                if not self._advance_part():
+                    break
+            except Exception as exc:
+                retries += 1
+                if retries >= self._max_retries:
+                    raise RuntimeError(
+                        f"Stream read error on part {self._idx} at offset {self._offset}: {exc}"
+                    ) from exc
+                time.sleep(min(20.0, 1.5 ** retries))
+                self._open_current(resume_offset=self._offset)
+        return bytes(buf)
+
+    def close(self) -> None:
+        if self._resp is not None:
+            try:
+                self._resp.close()
+            except Exception:
+                pass
+            self._resp = None
+        super().close()
+
+
 def _probe_video_file_pts(args: tuple[str, Path, Path]) -> dict[str, Any]:
     """Fast-probe container streams, packet PTS range, and SHA-256 without full pixel decode."""
     import av  # type: ignore
@@ -479,6 +631,45 @@ def _decode_presentation_order_bin_frames(
     return imgs, ord_list, pts_list, dur_sec
 
 
+def _gpu_total_vram_gib() -> float:
+    """Return total VRAM (GiB) of CUDA device 0, or 0.0 when running on CPU."""
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            return float(torch.cuda.get_device_properties(0).total_memory) / float(1024**3)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _run_adaptive_image_batches(
+    total_len: int,
+    init_bs: int,
+    encode_slice_fn: Any,
+    device: str,
+) -> None:
+    """Encode image slices sequentially with OOM-triggered batch halving down to 1."""
+    import torch  # type: ignore
+
+    bs = max(1, int(init_bs))
+    st = 0
+    while st < total_len:
+        en = min(total_len, st + bs)
+        try:
+            encode_slice_fn(st, en)
+            st = en
+        except Exception as exc:
+            is_oom = isinstance(exc, torch.cuda.OutOfMemoryError) or "out of memory" in str(exc).lower()
+            if device.startswith("cuda") and is_oom and bs > 1:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                bs = max(1, bs // 2)
+                print(f"[gpu-extract] CUDA OOM at offset {st}; halving image batch_size -> {bs}", flush=True)
+                continue
+            raise
+
+
 def _encode_openclip_frames_and_texts(
     *,
     spec: Mapping[str, Any],
@@ -499,14 +690,14 @@ def _encode_openclip_frames_and_texts(
     base_cache = _Path(cache_root) if cache_root is not None else _Path("/tmp/hf_models")
     cache_dir = base_cache / "open_clip" / spec["model_id"].replace("/", "__")
     w_file = cache_dir / spec["weights_file"]
-    if not (w_file.is_file() and sha256_file(w_file) == spec["weights_sha256"]):
+    if not (w_file.is_file() and _cached_weight_sha256(w_file) == spec["weights_sha256"]):
         snapshot_download(
             repo_id=spec["model_id"],
             revision=spec["revision"],
             allow_patterns=["open_clip_config.json", spec["weights_file"], "*.json", "*.txt"],
             local_dir=str(cache_dir),
         )
-    if sha256_file(w_file) != spec["weights_sha256"]:
+    if _cached_weight_sha256(w_file) != spec["weights_sha256"]:
         raise RuntimeError(f"Weight SHA-256 mismatch for {spec['model_id']}")
 
     try:
@@ -518,34 +709,97 @@ def _encode_openclip_frames_and_texts(
         )
         tok = open_clip.get_tokenizer(spec["fallback_arch"])
 
-    dtype = torch.float16 if device.startswith("cuda") else torch.float32
-    mdl = mdl.eval().to(device=device, dtype=dtype)
+    is_cuda = device.startswith("cuda") and torch.cuda.is_available()
+    dtype = torch.float16 if is_cuda else torch.float32
+    mdl = mdl.eval().to(dtype=dtype)
+    vram_gib = _gpu_total_vram_gib() if is_cuda else 0.0
+    low_vram = is_cuda and vram_gib <= 8.5
+    high_vram = is_cuda and vram_gib >= 70.0
+    isolate_visual = bool(low_vram and str(spec["model_id"]).endswith("448"))
+
+    if not isolate_visual:
+        mdl = mdl.to(device=device)
     load_sec = time.perf_counter() - t0
     dim = int(spec["dim"])
     ctx_len = int(getattr(mdl, "context_length", spec.get("ctx_default", 72)))
 
     frame_vecs = np.zeros((len(all_images), dim), dtype=np.float16)
-    img_bs = 32 if spec["model_id"].endswith("448") else 64
+    is_448 = str(spec["model_id"]).endswith("448")
+    if isolate_visual:
+        init_img_bs = 4
+    elif low_vram:
+        init_img_bs = 16
+    elif high_vram:
+        init_img_bs = 64 if is_448 else 128
+    else:
+        init_img_bs = 32 if is_448 else 64
+
     with torch.inference_mode():
-        for st in range(0, len(all_images), img_bs):
-            sub = all_images[st : st + img_bs]
-            tens = torch.stack([preproc(im) for im in sub]).to(device=device, dtype=dtype)
-            feats = mdl.encode_image(tens)
-            feats = feats / feats.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-            frame_vecs[st : st + len(sub)] = feats.cpu().numpy().astype(np.float16)
+        if all_images:
+            if isolate_visual:
+                mdl.visual.to(device=device, dtype=dtype)
+
+            def _encode_img_slice(st: int, en: int) -> None:
+                sub = all_images[st:en]
+                cpu_t = torch.stack([preproc(im) for im in sub])
+                if is_cuda:
+                    cpu_t = cpu_t.pin_memory()
+                    tens = cpu_t.to(device=device, dtype=dtype, non_blocking=True)
+                else:
+                    tens = cpu_t.to(device=device, dtype=dtype)
+                feats = mdl.encode_image(tens)
+                feats = feats / feats.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                frame_vecs[st:en] = feats.cpu().numpy().astype(np.float16)
+
+            _run_adaptive_image_batches(len(all_images), init_img_bs, _encode_img_slice, device)
+
+            if isolate_visual:
+                mdl.visual.to(device="cpu")
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
         text_vecs = np.zeros((len(texts), dim), dtype=np.float32)
-        txt_bs = 128
-        for st in range(0, len(texts), txt_bs):
-            sub_t = list(texts[st : st + txt_bs])
-            try:
-                tk_ids = tok(sub_t, context_length=ctx_len).to(device)
-            except TypeError:
-                tk_ids = tok(sub_t).to(device)
-            t_feats = mdl.encode_text(tk_ids)
-            t_feats = t_feats / t_feats.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-            text_vecs[st : st + len(sub_t)] = t_feats.float().cpu().numpy().astype(np.float32)
+        if texts:
+            text_dev = device
+            if isolate_visual:
+                try:
+                    for ch_name, child in mdl.named_children():
+                        if ch_name != "visual":
+                            child.to(device=device, dtype=dtype)
+                    for _, prm in mdl.named_parameters(recurse=False):
+                        prm.data = prm.data.to(device=device, dtype=dtype)
+                    for _, buf in mdl.named_buffers(recurse=False):
+                        buf.data = buf.data.to(device=device)
+                except Exception:
+                    mdl.to(device="cpu", dtype=torch.float32)
+                    text_dev = "cpu"
 
+            def _encode_text_batches(t_dev: str) -> None:
+                txt_bs = 64 if isolate_visual else 128
+                for st in range(0, len(texts), txt_bs):
+                    sub_t = list(texts[st : st + txt_bs])
+                    try:
+                        tk_ids = tok(sub_t, context_length=ctx_len).to(t_dev)
+                    except TypeError:
+                        tk_ids = tok(sub_t).to(t_dev)
+                    t_feats = mdl.encode_text(tk_ids)
+                    t_feats = t_feats / t_feats.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                    text_vecs[st : st + len(sub_t)] = t_feats.float().cpu().numpy().astype(np.float32)
+
+            try:
+                _encode_text_batches(text_dev)
+            except Exception:
+                if isolate_visual and text_dev != "cpu":
+                    mdl.to(device="cpu", dtype=torch.float32)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    _encode_text_batches("cpu")
+                else:
+                    raise
+
+    if is_cuda:
+        torch.cuda.synchronize()
     del mdl, tok, preproc
     gc.collect()
     if torch.cuda.is_available():
@@ -559,6 +813,7 @@ def _encode_siglip2_frames_and_texts(
     all_images: Sequence[Any],
     texts: Sequence[str],
     device: str,
+    cache_root: Path | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Encode dense video frames & lowercased max_length=64 texts with SigLIP2-SO400M-384."""
     import gc
@@ -569,20 +824,23 @@ def _encode_siglip2_frames_and_texts(
     from transformers import AutoModel, AutoProcessor  # type: ignore
 
     t0 = time.perf_counter()
+    hf_cache_dir = str(_Path(cache_root) / "hf") if cache_root is not None else None
     w_path = _Path(
         hf_hub_download(
             repo_id=spec["model_id"],
             filename=spec["weights_file"],
             revision=spec["revision"],
+            cache_dir=hf_cache_dir,
         )
     )
-    if sha256_file(w_path) != spec["weights_sha256"]:
+    if _cached_weight_sha256(w_path) != spec["weights_sha256"]:
         raise RuntimeError(f"Weight SHA-256 mismatch for {spec['model_id']}")
 
-    dtype = torch.float16 if device.startswith("cuda") else torch.float32
-    proc = AutoProcessor.from_pretrained(spec["model_id"], revision=spec["revision"])
+    is_cuda = device.startswith("cuda") and torch.cuda.is_available()
+    dtype = torch.float16 if is_cuda else torch.float32
+    proc = AutoProcessor.from_pretrained(spec["model_id"], revision=spec["revision"], cache_dir=hf_cache_dir)
     mdl = AutoModel.from_pretrained(
-        spec["model_id"], revision=spec["revision"], torch_dtype=dtype
+        spec["model_id"], revision=spec["revision"], torch_dtype=dtype, cache_dir=hf_cache_dir
     ).eval().to(device)
     load_sec = time.perf_counter() - t0
     dim = int(spec["dim"])
@@ -595,16 +853,33 @@ def _encode_siglip2_frames_and_texts(
         )
 
     frame_vecs = np.zeros((len(all_images), dim), dtype=np.float16)
-    img_bs = 32
+    vram_s = _gpu_total_vram_gib() if is_cuda else 0.0
+    init_img_bs = 16 if (is_cuda and vram_s <= 8.5) else (64 if (is_cuda and vram_s >= 70.0) else 32)
     with torch.inference_mode():
-        for st in range(0, len(all_images), img_bs):
-            sub = list(all_images[st : st + img_bs])
-            inputs = proc(images=sub, return_tensors="pt")
-            inputs = {k: v.to(device=device, dtype=(dtype if v.is_floating_point() else None)) for k, v in inputs.items()}
-            raw = mdl.get_image_features(**inputs)
-            feats = _pool_feat(raw)
-            feats = feats / feats.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-            frame_vecs[st : st + len(sub)] = feats.cpu().numpy().astype(np.float16)
+        if all_images:
+            def _encode_img_slice(st: int, en: int) -> None:
+                sub = list(all_images[st:en])
+                inputs = proc(images=sub, return_tensors="pt")
+                if is_cuda:
+                    inputs = {
+                        k: v.pin_memory().to(
+                            device=device,
+                            dtype=(dtype if v.is_floating_point() else None),
+                            non_blocking=True,
+                        )
+                        for k, v in inputs.items()
+                    }
+                else:
+                    inputs = {
+                        k: v.to(device=device, dtype=(dtype if v.is_floating_point() else None))
+                        for k, v in inputs.items()
+                    }
+                raw = mdl.get_image_features(**inputs)
+                feats = _pool_feat(raw)
+                feats = feats / feats.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                frame_vecs[st:en] = feats.cpu().numpy().astype(np.float16)
+
+            _run_adaptive_image_batches(len(all_images), init_img_bs, _encode_img_slice, device)
 
         text_vecs = np.zeros((len(texts), dim), dtype=np.float32)
         txt_bs = 128
@@ -623,6 +898,8 @@ def _encode_siglip2_frames_and_texts(
             tf = tf / tf.norm(dim=-1, keepdim=True).clamp_min(1e-12)
             text_vecs[st : st + len(sub_t)] = tf.float().cpu().numpy().astype(np.float32)
 
+    if is_cuda:
+        torch.cuda.synchronize()
     del mdl, proc
     gc.collect()
     if torch.cuda.is_available():
@@ -640,14 +917,18 @@ def _extract_dense_embeddings_on_gpu(
     text_items: Sequence[Mapping[str, Any]],
     num_frames: int = 48,
     backbones: Sequence[str] = DEFAULT_EXTRACTION_BACKBONES,
+    raw_media_root: Path | None = None,
+    hf_cache_root: Path | None = None,
+    output_npz_path: Path | None = None,
+    output_receipt_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Shared L4/L40S dense PTS-ledger extraction worker saving compact validated `.npz` shards."""
+    """Shared local/cloud dense PTS-ledger extraction worker saving compact validated `.npz` shards."""
     import numpy as np
     import torch  # type: ignore
 
     sdir = shard_artifact_dir(vol_root, run_id=run_id, model_tag=f"features_{gpu_tag}", shard_id=shard_id)
-    out_npz = sdir / "shard_features.npz"
-    receipt_path = sdir / "shard_receipt.json"
+    out_npz = Path(output_npz_path) if output_npz_path is not None else (sdir / "shard_features.npz")
+    receipt_path = Path(output_receipt_path) if output_receipt_path is not None else (sdir / "shard_receipt.json")
     if receipt_path.is_file() and out_npz.is_file():
         try:
             rc = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -678,12 +959,12 @@ def _extract_dense_embeddings_on_gpu(
     vid_pts_padded = np.full((len(video_items), num_frames), np.nan, dtype=np.float32)
 
     decode_errors: list[dict[str, str]] = []
-    raw_media_root = vol_root / "raw_media"
+    media_root = Path(raw_media_root) if raw_media_root is not None else (vol_root / "raw_media")
 
     def _decode_one(idx_it: tuple[int, Mapping[str, Any]]) -> tuple[int, str, list[Any], list[int], list[float], float, str | None]:
         idx_loc, it = idx_it
         key_id = str(it["item_id"])
-        vpath = raw_media_root / str(it["rel_path"])
+        vpath = _resolve_video_media_path(media_root, str(it["rel_path"]))
         try:
             imgs, ords, pts_s, dur = _decode_presentation_order_bin_frames(
                 vpath,
@@ -728,18 +1009,20 @@ def _extract_dense_embeddings_on_gpu(
         "text_ids": np.asarray(text_ids),
     }
 
-    hf_cache_root = vol_root / "hf_cache"
+    cache_root = Path(hf_cache_root) if hf_cache_root is not None else (vol_root / "hf_cache")
     load_times: dict[str, float] = {}
+    encode_times: dict[str, float] = {}
     peak_nvml_mib = 0.0
     for b_name in backbones:
         spec = PINNED_BACKBONES[b_name]
+        tb0 = time.perf_counter()
         if b_name in ("pe_bigg", "pe_l"):
             f_mat, t_mat, l_sec = _encode_openclip_frames_and_texts(
-                spec=spec, all_images=all_images, texts=texts, device=dev, cache_root=hf_cache_root
+                spec=spec, all_images=all_images, texts=texts, device=dev, cache_root=cache_root
             )
         elif b_name == "sig400":
             f_mat, t_mat, l_sec = _encode_siglip2_frames_and_texts(
-                spec=spec, all_images=all_images, texts=texts, device=dev
+                spec=spec, all_images=all_images, texts=texts, device=dev, cache_root=cache_root
             )
         else:
             raise ValueError(f"Unsupported backbone key: {b_name}")
@@ -747,13 +1030,15 @@ def _extract_dense_embeddings_on_gpu(
         if cur_t.get("nvml_total_used_mib"):
             peak_nvml_mib = max(peak_nvml_mib, float(cur_t["nvml_total_used_mib"]))
         load_times[b_name] = round(l_sec, 3)
+        encode_times[b_name] = round(max(0.0, time.perf_counter() - tb0 - l_sec), 3)
         npz_payload[f"{b_name}_frames"] = f_mat
         npz_payload[f"{b_name}_texts"] = t_mat
 
     all_images.clear()
 
-    sdir.mkdir(parents=True, exist_ok=True)
-    tmp_npz = sdir / ".shard_features.npz.tmp"
+    out_npz.parent.mkdir(parents=True, exist_ok=True)
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_npz = out_npz.parent / f".{out_npz.name}.tmp"
     with tmp_npz.open("wb") as fh:
         np.savez_compressed(fh, **npz_payload)
     tmp_npz.replace(out_npz)
@@ -765,7 +1050,7 @@ def _extract_dense_embeddings_on_gpu(
     elapsed_sec = round(time.perf_counter() - t0, 3)
     receipt = {
         "status": "validated",
-        "output_filename": "shard_features.npz",
+        "output_filename": out_npz.name,
         "shard_id": shard_id,
         "gpu_tag": gpu_tag,
         "num_videos": len(video_items),
@@ -774,12 +1059,13 @@ def _extract_dense_embeddings_on_gpu(
         "decode_errors": decode_errors,
         "decode_sec": decode_sec,
         "model_load_sec": load_times,
+        "backbone_encode_sec": encode_times,
         "elapsed_sec": elapsed_sec,
         "output_sha256": sha256_file(out_npz),
         "output_mb": round(out_npz.stat().st_size / 1048576.0, 3),
         "telemetry": telem,
     }
-    tmp_rcpt = sdir / ".shard_receipt.json.tmp"
+    tmp_rcpt = receipt_path.parent / f".{receipt_path.name}.tmp"
     tmp_rcpt.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
     tmp_rcpt.replace(receipt_path)
     return {"reused_validated_shard": False, "receipt": receipt}

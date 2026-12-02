@@ -30,13 +30,11 @@ from videntra.evaluation.provenance import (
     hash_paths,
     load_ltr_model_info,
     resolve_a5_preset,
-    resolve_canonical_source_group,
     resolve_oof_fold_for_query,
     resolve_query_source_groups,
     sha256_file,
 )
 from videntra.evaluation.split_lock import freeze_split, verify_split_lock
-from videntra.query.llm import AdaptiveQueryDecomposer, LocalSmallLLMBackend
 from videntra.retrieval.clip_branch import (
     build_clip_branch_index,
     build_clip_reserve_pool,

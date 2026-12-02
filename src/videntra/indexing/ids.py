@@ -1,7 +1,6 @@
 """Deterministic int64 identifier mapping for indexed frame samples."""
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
 
 import pyarrow as pa
 import pyarrow.parquet as pq

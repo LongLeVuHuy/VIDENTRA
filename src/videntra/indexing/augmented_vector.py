@@ -520,14 +520,33 @@ def rebuild_augmented_864d_cache(
     cur.execute("SELECT video_id, duration_ms FROM Videos;")
     durations = {row[0]: float(row[1]) / 1000.0 for row in cur.fetchall() if row[1] is not None}
 
-    cur.execute("SELECT video_id, timestamp_ms, class_name, confidence FROM FrameObjects;")
+    fo_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(FrameObjects);").fetchall()}
+    has_fo_spatial = {"keyframe_id", "bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"}.issubset(fo_cols)
     objs: dict[str, list[dict]] = defaultdict(list)
-    for vid, ts_ms, cname, conf in cur.fetchall():
-        objs[vid].append({
-            "pts_sec": float(ts_ms) / 1000.0,
-            "class_name": cname,
-            "confidence": float(conf),
-        })
+    if has_fo_spatial:
+        cur.execute(
+            "SELECT video_id, timestamp_ms, class_name, confidence, "
+            "keyframe_id, bbox_x1, bbox_y1, bbox_x2, bbox_y2 FROM FrameObjects;"
+        )
+        for vid, ts_ms, cname, conf, kf_id, x1, y1, x2, y2 in cur.fetchall():
+            rec: dict[str, Any] = {
+                "pts_sec": float(ts_ms) / 1000.0 if ts_ms is not None else 0.0,
+                "class_name": cname,
+                "confidence": float(conf) if conf is not None else 1.0,
+            }
+            if kf_id is not None:
+                rec["keyframe_id"] = kf_id
+            if None not in (x1, y1, x2, y2):
+                rec["bbox"] = (float(x1), float(y1), float(x2), float(y2))
+            objs[vid].append(rec)
+    elif fo_cols:
+        cur.execute("SELECT video_id, timestamp_ms, class_name, confidence FROM FrameObjects;")
+        for vid, ts_ms, cname, conf in cur.fetchall():
+            objs[vid].append({
+                "pts_sec": float(ts_ms) / 1000.0 if ts_ms is not None else 0.0,
+                "class_name": cname,
+                "confidence": float(conf) if conf is not None else 1.0,
+            })
 
     cur.execute("SELECT video_id, timestamp_ms FROM OCRObservations;")
     ocr: dict[str, list[float]] = defaultdict(list)
@@ -554,9 +573,17 @@ def rebuild_augmented_864d_cache(
     )
 
     if output_npy_path is not None:
+        import os
         out_path = Path(output_npy_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        np.save(out_path, augmented)
+        tmp_path = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
+        try:
+            with tmp_path.open("wb") as fh:
+                np.save(fh, augmented)
+            os.replace(tmp_path, out_path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
 
     return augmented, mean_vec_768, coco_idf_map
 

@@ -1,6 +1,6 @@
 """Typed structures for VIDENTRA QueryGraph v1."""
 from dataclasses import dataclass, field, asdict
-from typing import Any, Sequence
+from typing import Any
 
 from videntra.contracts import validate
 

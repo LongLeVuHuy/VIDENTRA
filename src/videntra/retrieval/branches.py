@@ -1,10 +1,9 @@
 """Independent retrieval branches for Visual, OCR, and ASR modalities."""
 from dataclasses import dataclass
-from typing import Any, Sequence
-import uuid
+from typing import Any
 
-from videntra.retrieval.visual import VisualRetrievalEngine, RankedMoment
-from videntra.indexing.text_store import TextIndexStore, TextHit
+from videntra.retrieval.visual import VisualRetrievalEngine
+from videntra.indexing.text_store import TextIndexStore
 
 
 @dataclass(frozen=True)

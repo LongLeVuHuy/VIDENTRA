@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -29,7 +28,7 @@ from videntra.config.paths import (  # noqa: E402
     resolve_processed_root,
 )
 from videntra.evidence.normalize import fold_diacritics, normalize_text  # noqa: E402
-from videntra.storage.database import OfflineMetadataStore, PayloadConflictError, current_iso  # noqa: E402
+from videntra.storage.database import OfflineMetadataStore, current_iso  # noqa: E402
 from videntra.storage.grouping import OCREvidenceGrouper, ASREvidenceGrouper  # noqa: E402
 from videntra.storage.integrity import verify_offline_storage_integrity  # noqa: E402
 

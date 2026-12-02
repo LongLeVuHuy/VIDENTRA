@@ -1,7 +1,6 @@
 """Voice Activity Detection (VAD) with energy thresholds distinguishing silence from missing audio."""
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
 import av
 import numpy as np
 

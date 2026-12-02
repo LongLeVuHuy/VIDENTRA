@@ -13,11 +13,15 @@ from videntra.ranking.vedje_reranker import (
     TrainQueryBankHubness,
     apply_qb_dis_matrix,
     apply_qb_znorm_matrix,
+    compute_spaced_top2_frame_score,
+    compute_xpool_score,
+    detect_false_negative_mask,
+    score_vedje_reranker_batch,
+    train_vedje_reranker,
 )
-from videntra.retrieval.msrvtt_matrix import (
-    compute_vl3_gallery_score_matrices,
-    load_gallery_feature_bank,
-    sha256_text,
+from videntra.ranking.vlm_reranker import (
+    blend_stage1_and_vlm_predictions,
+    debias_vlm_scores,
 )
 
 
@@ -99,44 +103,74 @@ def test_residual_cross_modal_adapter_trains_and_projects_cleanly(tmp_path: Path
     np.testing.assert_allclose(v_norms, np.ones(n_vid), atol=1e-5)
 
 
-def test_load_gallery_feature_bank_supports_vl3_shards(tmp_path: Path) -> None:
-    mpath = tmp_path / "gallery.jsonl"
-    mpath.write_text('{"video_id": "v1"}\n{"video_id": "v2"}\n', encoding="utf-8")
-    qpath = tmp_path / "queries.jsonl"
-    qpath.write_text('{"query_id": "q1", "query_text": "cat on sofa"}\n', encoding="utf-8")
-
-    vl3_dir = tmp_path / "vl3_shard"
-    vl3_dir.mkdir()
-    (vl3_dir / "receipt.json").write_text('{"status": "SUCCESS"}', encoding="utf-8")
-    np.save(vl3_dir / "pe_bigg_video_vectors.npy", _norm((2, 16), seed=1))
-    np.save(vl3_dir / "pe_bigg_frame_vectors_fp16.npy", _norm((2, 4, 16), seed=2).astype(np.float16))
-    np.save(vl3_dir / "pe_bigg_query_vectors.npy", _norm((1, 16), seed=3))
-    np.save(vl3_dir / "dfn_video_vectors.npy", _norm((2, 12), seed=4))
-    np.save(vl3_dir / "dfn_frame_vectors_fp16.npy", _norm((2, 4, 12), seed=5).astype(np.float16))
-    np.save(vl3_dir / "dfn_query_vectors.npy", _norm((1, 12), seed=6))
-    (vl3_dir / "video_rows.jsonl").write_text('{"video_id": "v1"}\n{"video_id": "v2"}\n', encoding="utf-8")
-    q_sha = sha256_text("cat on sofa")
-    (vl3_dir / "query_rows.jsonl").write_text(json.dumps({"query_text": "cat on sofa", "query_text_sha256": q_sha}) + "\n", encoding="utf-8")
-
-    bank = load_gallery_feature_bank(
-        gallery_name="g_test",
-        gallery_manifest_path=mpath,
-        queries_path=qpath,
-        vl3_dirs=[vl3_dir],
-        train_pe_bigg_bank=_norm((10, 16), seed=8),
-        train_dfn_bank=_norm((10, 12), seed=9),
+def test_vedje_false_negative_filter_training_and_hubness_invariance(tmp_path: Path) -> None:
+    rng = np.random.default_rng(20261122)
+    q = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    pos_v = np.array([0.95, 0.31, 0.0, 0.0], dtype=np.float32)
+    fn_v = np.array([0.94, 0.34, 0.0, 0.0], dtype=np.float32)  # visually near-duplicate
+    tn_v = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)
+    keep = detect_false_negative_mask(
+        q,
+        [
+            np.zeros((0, 4), dtype=np.float32),
+            np.zeros((0, 4), dtype=np.float32),
+            np.array([[0.1, 0.1, 0.9, 0.0]], dtype=np.float32),
+        ],
+        pos_v,
+        np.stack([pos_v, fn_v, tn_v], axis=0),
+        [True, False, False],
+        text_sim_thresh=0.80,
+        vis_sim_thresh=0.95,
     )
-    assert bank.pe_bigg_video_vecs is not None and bank.pe_bigg_video_vecs.shape == (2, 16)
-    assert bank.dfn_video_vecs is not None and bank.dfn_video_vecs.shape == (2, 12)
-    assert bank.pe_bigg_hub_priors is not None and "lse_sum_005" in bank.pe_bigg_hub_priors
-    mats = compute_vl3_gallery_score_matrices(bank)
-    assert mats["pe_bigg_xpool"].shape == (1, 2)
-    assert mats["dfn_blend"].shape == (1, 2)
+    assert keep.tolist() == [True, False, True]
+
+    # Build synthetic Top-5 examples for VEDJE training
+    examples = []
+    for i in range(16):
+        q_vec = rng.normal(size=16).astype(np.float32)
+        q_vec /= np.linalg.norm(q_vec)
+        vp_whole = rng.normal(size=(5, 16)).astype(np.float32)
+        vp_whole[2] = 0.8 * q_vec + 0.2 * vp_whole[2]
+        vp_whole /= np.linalg.norm(vp_whole, axis=1, keepdims=True)
+        vp_wins = [rng.normal(size=(2, 16)).astype(np.float32) for _ in range(5)]
+        sig_fr = [rng.normal(size=(4, 16)).astype(np.float32) for _ in range(5)]
+        sig_fr[2][0] = q_vec.copy()
+        scalars = rng.normal(size=(5, 6)).astype(np.float32)
+        prior = np.array([0.2, 0.15, 0.12, 0.10, 0.08], dtype=np.float32)
+        examples.append({
+            "vp_q": q_vec,
+            "sig_q": q_vec,
+            "vp_whole": vp_whole,
+            "vp_wins": vp_wins,
+            "sig_frames": sig_fr,
+            "scalars": scalars,
+            "stage1_prior": prior,
+            "target_pos": 2,
+            "neg_keep_mask": np.array([True, False, True, True, True], dtype=bool),
+        })
+
+    ckpt = tmp_path / "vedje.pt"
+    train_res = train_vedje_reranker(examples[:12], examples[12:], checkpoint_out=ckpt, epochs=5, batch_size=4)
+    assert train_res.false_negatives_masked == 12
+    preds = score_vedje_reranker_batch(ckpt, examples[12:])
+    assert len(preds) == 4 and all(p.shape == (5,) and np.isfinite(p).all() for p in preds)
+
+    # X-Pool & spaced top-2 checks
+    f_bank = np.stack([q_vec, q_vec, -q_vec], axis=0)
+    assert compute_xpool_score(f_bank, q_vec) > 0.8
+    assert compute_spaced_top2_frame_score(f_bank, [0.0, 0.4, 2.5], q_vec, min_pts_gap=1.5) < 0.1
+
+    # QB-CSLS query-independence & order invariance check
+    train_bank = rng.normal(size=(30, 16)).astype(np.float32)
+    gal_vecs = rng.normal(size=(25, 16)).astype(np.float32)
+    qb = TrainQueryBankHubness(train_bank, k_hub=10)
+    priors = qb.compute_video_priors(gal_vecs)
+    s_single = qb.score_query_against_gallery(q_vec, gal_vecs @ q_vec, priors)["csls"]
+    s_again = qb.score_query_against_gallery(q_vec, gal_vecs @ q_vec, priors)["csls"]
+    assert np.allclose(s_single, s_again, atol=1e-7)
 
 
 def test_margin_gated_vlm_blending_preserves_confident_queries() -> None:
-    from scripts.run_msrvtt_matrix import _blend_stage1_and_vlm_preds
-
     base_preds = [
         {"query_id": "q_conf", "gallery": "g", "ranked_video_ids": ["v1", "v2", "v3", "v4"]},
         {"query_id": "q_unc", "gallery": "g", "ranked_video_ids": ["v1", "v2", "v3", "v4"]},
@@ -149,7 +183,7 @@ def test_margin_gated_vlm_blending_preserves_confident_queries() -> None:
         "q_conf": {"v1": -2.0, "v2": 3.0, "v3": 0.0},
         "q_unc": {"v1": -1.5, "v2": 3.2, "v3": 0.1},
     }
-    out = _blend_stage1_and_vlm_preds(
+    out = blend_stage1_and_vlm_predictions(
         base_preds, top20, vlm_scores, margin_gate=1.0, w_vlm=0.8, top_k_rerank=3,
     )
     assert out[0]["ranked_video_ids"] == ["v1", "v2", "v3", "v4"]
@@ -158,18 +192,16 @@ def test_margin_gated_vlm_blending_preserves_confident_queries() -> None:
 
 
 def test_vlm_debiasing_and_margin_raw_fusion() -> None:
-    from scripts.run_msrvtt_matrix import _blend_stage1_and_vlm_preds, _debias_vlm_scores
-
     raw_vlm = {
         "q1": {"v1": 2.0, "v2": 1.0, "v3": 0.0},
         "q2": {"v1": 2.0, "v2": 0.5, "v3": 1.5},
     }
-    deb = _debias_vlm_scores(raw_vlm, alpha=1.0, shrink=0.0)
+    deb = debias_vlm_scores(raw_vlm, alpha=1.0, shrink=0.0)
     # v1 appears high across queries so its debiased margin decreases relative to unbiased candidates
     assert deb["q1"]["v1"] < deb["q1"]["v2"]
     preds = [{"query_id": "q1", "gallery": "g", "ranked_video_ids": ["v1", "v2", "v3"]}]
     top20 = {"q1": {"v1": 1.1, "v2": 1.05, "v3": 0.2}}
-    out = _blend_stage1_and_vlm_preds(
+    out = blend_stage1_and_vlm_predictions(
         preds, top20, raw_vlm, margin_gate=0.5, w_vlm=0.8, top_k_rerank=3, mode="margin_raw", debias_alpha=1.0, debias_shrink=0.0,
     )
     assert out[0]["ranked_video_ids"][0] == "v2"

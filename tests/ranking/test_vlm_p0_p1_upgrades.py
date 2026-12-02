@@ -338,3 +338,25 @@ def test_p1_streaming_storyboard_low_ram_clip_slice_timestamps_and_oom_fallback(
     assert rerank_st["applied"] is False
     assert rerank_st["reason"] == "oom_fallback"
     assert rerank_st["oom_fallback"] == 2
+
+
+def test_weakest_event_focus_storyboard_prioritizes_low_score_spans() -> None:
+    from videntra.ranking.vlm_reranker import select_event_aligned_ordinals
+
+    frame_records = [(i, float(i)) for i in range(40)]
+    focus_intervals = [(2.0, 10.0), (14.0, 22.0), (26.0, 34.0)]
+    # Event 2 (26..34s) has lowest confidence (weight=3.0 vs 0.5, 0.5) -> gets majority of 8 storyboard frames
+    ords = select_event_aligned_ordinals(
+        frame_records,
+        0.0,
+        40.0,
+        focus_intervals=focus_intervals,
+        focus_weights=[0.5, 0.5, 3.0],
+        num_frames=8,
+    )
+    assert len(ords) == 8
+    assert ords == sorted(ords)
+    ev2_count = sum(1 for o in ords if 26 <= o < 34)
+    ev0_count = sum(1 for o in ords if 2 <= o < 10)
+    assert ev2_count > ev0_count
+

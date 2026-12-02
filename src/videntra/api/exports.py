@@ -38,11 +38,38 @@ def export_results(req: ExportRequest):
         }
         return JSONResponse(content=data)
 
-    if fmt not in ("csv", "aic_kis", "vbs_csv"):
+    if fmt not in ("csv", "aic_kis", "aic_trake", "vbs_csv"):
         raise HTTPException(status_code=400, detail=f"Unsupported export format: {req.format}")
 
     output = io.StringIO()
     writer = csv.writer(output, lineterminator="\n")
+
+    if fmt == "aic_trake":
+        for item in req.results:
+            spans = item.get("event_spans") or []
+            frame_cells: list[Any] = []
+            for sp in spans:
+                if not isinstance(sp, dict):
+                    continue
+                f_idx = sp.get("anchor_index")
+                if f_idx is None:
+                    f_idx = sp.get("start_frame_index")
+                if f_idx is not None:
+                    frame_cells.append(f_idx)
+            if not frame_cells:
+                rep_f = item.get("representative_original_frame_index")
+                if rep_f is None:
+                    rep_f = item.get("start_original_frame_index", 0)
+                frame_cells = [rep_f]
+            writer.writerow([
+                _safe_escape_csv_cell(item.get("video_id")),
+                *(_safe_escape_csv_cell(fc) for fc in frame_cells),
+            ])
+        return Response(
+            content=output.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="videntra_aic_trake.csv"'},
+        )
 
     if fmt == "aic_kis":
         for item in req.results:

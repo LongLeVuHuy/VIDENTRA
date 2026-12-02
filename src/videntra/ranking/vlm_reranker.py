@@ -136,6 +136,7 @@ def select_event_aligned_ordinals(
     focus_intervals: Sequence[tuple[float, float]] | None = None,
     *,
     num_frames: int = 8,
+    focus_weights: Sequence[float] | None = None,
 ) -> list[int]:
     """Select chronological frame ordinals biased toward localized event intervals when available."""
     if not focus_intervals:
@@ -157,13 +158,16 @@ def select_event_aligned_ordinals(
         )
 
     clipped: list[tuple[float, float]] = []
-    for a, b in focus_intervals:
+    clipped_weights: list[float] = []
+    for idx_iv, (a, b) in enumerate(focus_intervals):
         s_t = max(float(clip_start_sec), float(min(a, b)))
         e_t = min(float(clip_end_sec), float(max(a, b)))
         if e_t <= s_t:
             e_t = min(float(clip_end_sec), s_t + 0.5)
         if e_t > s_t:
             clipped.append((s_t, e_t))
+            w_val = float(focus_weights[idx_iv]) if (focus_weights is not None and idx_iv < len(focus_weights)) else 1.0
+            clipped_weights.append(max(1e-4, w_val))
     if not clipped:
         return select_bin_center_ordinals(
             frame_records, clip_start_sec, clip_end_sec, num_frames=num_frames
@@ -172,10 +176,29 @@ def select_event_aligned_ordinals(
     if len(clipped) > num_frames:
         pick_idx = np.linspace(0, len(clipped) - 1, num_frames, dtype=int)
         clipped = [clipped[int(i)] for i in pick_idx]
+        clipped_weights = [clipped_weights[int(i)] for i in pick_idx]
 
     n_int = len(clipped)
-    base_q, rem_q = divmod(num_frames, n_int)
-    quotas = [base_q + (1 if idx < rem_q else 0) for idx in range(n_int)]
+    if focus_weights is not None and n_int > 1:
+        w_arr = np.asarray(clipped_weights, dtype=np.float64)
+        w_norm = w_arr / max(1e-8, float(w_arr.sum()))
+        if num_frames >= n_int:
+            quotas = [1] * n_int
+            rem_q = num_frames - n_int
+            raw_extra = w_norm * float(rem_q)
+            extra_int = [int(np.floor(x)) for x in raw_extra]
+            for i_q in range(n_int):
+                quotas[i_q] += extra_int[i_q]
+            leftover = rem_q - sum(extra_int)
+            frac_order = sorted(range(n_int), key=lambda i_q: (-(raw_extra[i_q] - extra_int[i_q]), -w_arr[i_q], i_q))
+            for i_q in frac_order[:leftover]:
+                quotas[i_q] += 1
+        else:
+            top_idxs = sorted(range(n_int), key=lambda i_q: (-w_arr[i_q], i_q))[:num_frames]
+            quotas = [1 if i_q in top_idxs else 0 for i_q in range(n_int)]
+    else:
+        base_q, rem_q = divmod(num_frames, n_int)
+        quotas = [base_q + (1 if idx < rem_q else 0) for idx in range(n_int)]
     chosen: list[int] = []
     seen_ords: set[int] = set()
     for (s_t, e_t), q_cnt in zip(clipped, quotas):
@@ -212,6 +235,7 @@ def build_chronological_storyboard_with_meta(
     clip_end_sec: float | None = None,
     frame_ledger: Sequence[tuple[int, float | None]] | None = None,
     focus_intervals: Sequence[tuple[float, float]] | None = None,
+    focus_weights: Sequence[float] | None = None,
     annotate_timestamps: bool = False,
 ) -> tuple[bytes, dict[str, Any]]:
     """Stream-decode ONLY selected presentation-order ordinals into a bounded-RAM 2x4 JPEG + metadata."""
@@ -253,6 +277,7 @@ def build_chronological_storyboard_with_meta(
         eff_start,
         eff_end,
         focus_intervals=focus_intervals,
+        focus_weights=focus_weights,
         num_frames=num_frames,
     )
     if not ords:
@@ -310,6 +335,87 @@ def build_chronological_storyboard_with_meta(
     return jb, meta
 
 
+def build_storyboard_from_keyframes(
+    keyframe_entries: Sequence[Mapping[str, Any]],
+    *,
+    num_frames: int = 8,
+    tile_size: tuple[int, int] = (224, 168),
+    jpeg_quality: int = 88,
+    clip_start_sec: float | None = None,
+    clip_end_sec: float | None = None,
+    focus_intervals: Sequence[tuple[float, float]] | None = None,
+    focus_weights: Sequence[float] | None = None,
+    annotate_timestamps: bool = False,
+) -> tuple[bytes, dict[str, Any]]:
+    """Build 2x4 storyboard JPEG directly from pre-extracted disk keyframe JPEGs (~5-15ms, zero H.264 decode)."""
+    from PIL import Image, ImageDraw  # type: ignore
+
+    valid_kfs: list[tuple[int, float, Path]] = []
+    for i_k, kf in enumerate(keyframe_entries):
+        kp = Path(str(kf.get("keyframe_path") or ""))
+        pts = kf.get("pts_time")
+        if pts is None or not kp.is_file():
+            continue
+        ord_i = int(kf.get("source_frame_index") if kf.get("source_frame_index") is not None else i_k)
+        valid_kfs.append((ord_i, float(pts), kp))
+    if not valid_kfs:
+        raise ValueError("No readable pre-extracted keyframe JPEGs found")
+    valid_kfs.sort(key=lambda item: (item[0], item[1]))
+    records = [(ord_i, pts) for ord_i, pts, _ in valid_kfs]
+    path_by_ord = {ord_i: kp for ord_i, _pts, kp in valid_kfs}
+    pts_by_ord = {ord_i: pts for ord_i, pts, _ in valid_kfs}
+
+    min_ts = min(pts_by_ord.values())
+    max_ts = max(pts_by_ord.values()) + 1e-3
+    eff_start = float(clip_start_sec) if clip_start_sec is not None else min_ts
+    eff_end = float(clip_end_sec) if clip_end_sec is not None else max_ts
+    if eff_end <= eff_start:
+        eff_end = eff_start + 1e-3
+
+    ords = select_event_aligned_ordinals(
+        records,
+        eff_start,
+        eff_end,
+        focus_intervals=focus_intervals,
+        focus_weights=focus_weights,
+        num_frames=num_frames,
+    )
+    if not ords:
+        raise ValueError("Unable to select chronological keyframe storyboard ordinals")
+
+    tw, th = int(tile_size[0]), int(tile_size[1])
+    cols = 4
+    rows = max(1, (len(ords) + cols - 1) // cols)
+    canvas = Image.new("RGB", (cols * tw, rows * th))
+    draw = ImageDraw.Draw(canvas) if annotate_timestamps else None
+    for i_o, ord_idx in enumerate(ords):
+        x0 = (i_o % cols) * tw
+        y0 = (i_o // cols) * th
+        with Image.open(path_by_ord[ord_idx]) as im:
+            tile = im.convert("RGB").resize((tw, th), Image.BILINEAR)
+        canvas.paste(tile, (x0, y0))
+        if draw is not None:
+            label = f"#{i_o + 1} {_format_mmss(pts_by_ord.get(ord_idx, 0.0))}"
+            box_w = min(tw - 4, max(44, 6 * len(label) + 8))
+            draw.rectangle([x0 + 2, y0 + 2, x0 + box_w, y0 + 16], fill=(12, 14, 18))
+            draw.text((x0 + 5, y0 + 4), label, fill=(255, 255, 255))
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=int(jpeg_quality))
+    jb = buf.getvalue()
+    meta: dict[str, Any] = {
+        "frame_ordinals": [int(o) for o in ords],
+        "frame_pts_sec": [round(float(pts_by_ord[o]), 4) for o in ords],
+        "storyboard_sha256": hashlib.sha256(jb).hexdigest(),
+        "tile_size": [tw, th],
+        "clip_start_sec": round(eff_start, 4),
+        "clip_end_sec": round(eff_end, 4),
+        "annotate_timestamps": bool(annotate_timestamps),
+        "source": "preextracted_keyframes",
+    }
+    return jb, meta
+
+
 def build_chronological_storyboard_jpeg(
     video_path: Path,
     *,
@@ -320,6 +426,7 @@ def build_chronological_storyboard_jpeg(
     clip_end_sec: float | None = None,
     frame_ledger: Sequence[tuple[int, float | None]] | None = None,
     focus_intervals: Sequence[tuple[float, float]] | None = None,
+    focus_weights: Sequence[float] | None = None,
     annotate_timestamps: bool = False,
 ) -> bytes:
     """Decode only selected presentation-order frames via PyAV and pack `num_frames` PTS bin-centers into a 2x4 JPEG."""
@@ -332,6 +439,7 @@ def build_chronological_storyboard_jpeg(
         clip_end_sec=clip_end_sec,
         frame_ledger=frame_ledger,
         focus_intervals=focus_intervals,
+        focus_weights=focus_weights,
         annotate_timestamps=annotate_timestamps,
     )
     return jb
@@ -688,9 +796,15 @@ class Qwen25VLReranker:
 
         use_cuda = (self.device_pref in ("auto", "cuda")) and torch.cuda.is_available()
         dev = "cuda:0" if use_cuda else "cpu"
-        rev_kw: dict[str, Any] = {"revision": self.model_revision} if self.model_revision else {}
+        local_dir = Path("models/llm/qwen2.5-vl-3b-instruct")
+        if self.model_id == VLM_3B_MODEL_ID and (local_dir / "config.json").is_file():
+            load_src = str(local_dir)
+            rev_kw: dict[str, Any] = {"local_files_only": True}
+        else:
+            load_src = self.model_id
+            rev_kw = {"revision": self.model_revision} if self.model_revision else {}
 
-        self._processor = AutoProcessor.from_pretrained(self.model_id, use_fast=False, **rev_kw)
+        self._processor = AutoProcessor.from_pretrained(load_src, use_fast=False, **rev_kw)
         if use_cuda and self.quant == "nf4_4bit":
             from transformers import BitsAndBytesConfig  # type: ignore
 
@@ -701,7 +815,7 @@ class Qwen25VLReranker:
                 bnb_4bit_use_double_quant=True,
             )
             mdl = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                self.model_id,
+                load_src,
                 quantization_config=bnb_cfg,
                 device_map=dev,
                 **rev_kw,
@@ -709,7 +823,7 @@ class Qwen25VLReranker:
         else:
             dtype = torch.float16 if use_cuda else torch.float32
             mdl = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                self.model_id,
+                load_src,
                 torch_dtype=dtype,
                 low_cpu_mem_usage=False,
                 **rev_kw,
@@ -775,6 +889,8 @@ class Qwen25VLReranker:
         clip_window: tuple[float, float] | None = None,
         frame_ledger: Sequence[tuple[int, float | None]] | None = None,
         focus_intervals: Sequence[tuple[float, float]] | None = None,
+        focus_weights: Sequence[float] | None = None,
+        keyframe_entries: Sequence[Mapping[str, Any]] | None = None,
     ) -> tuple[Any, dict[str, Any]]:
         from PIL import Image  # type: ignore
 
@@ -783,14 +899,32 @@ class Qwen25VLReranker:
             (int(tile_size[0]), int(tile_size[1])),
             (float(clip_window[0]), float(clip_window[1])) if clip_window is not None else None,
             tuple((float(a), float(b)) for a, b in focus_intervals) if focus_intervals else None,
+            tuple(round(float(w), 4) for w in focus_weights) if focus_weights else None,
             int(self.num_frames),
             bool(self.annotate_timestamps),
-            len(frame_ledger) if frame_ledger is not None else None,
+            len(keyframe_entries) if keyframe_entries is not None else (len(frame_ledger) if frame_ledger is not None else None),
         )
         cached = self._storyboard_cache.get(cache_key)
         if cached is not None:
             jb, meta = cached
             return Image.open(io.BytesIO(jb)).convert("RGB"), dict(meta)
+
+        if keyframe_entries:
+            try:
+                jb, meta = build_storyboard_from_keyframes(
+                    keyframe_entries,
+                    num_frames=self.num_frames,
+                    tile_size=tile_size,
+                    clip_start_sec=clip_window[0] if clip_window is not None else None,
+                    clip_end_sec=clip_window[1] if clip_window is not None else None,
+                    focus_intervals=focus_intervals,
+                    focus_weights=focus_weights,
+                    annotate_timestamps=self.annotate_timestamps,
+                )
+                self._storyboard_cache[cache_key] = (jb, dict(meta))
+                return Image.open(io.BytesIO(jb)).convert("RGB"), meta
+            except Exception:
+                pass
 
         jb, meta = build_chronological_storyboard_with_meta(
             vpath,
@@ -800,6 +934,7 @@ class Qwen25VLReranker:
             clip_end_sec=clip_window[1] if clip_window is not None else None,
             frame_ledger=frame_ledger,
             focus_intervals=focus_intervals,
+            focus_weights=focus_weights,
             annotate_timestamps=self.annotate_timestamps,
         )
         self._storyboard_cache[cache_key] = (jb, dict(meta))
@@ -827,6 +962,8 @@ class Qwen25VLReranker:
         clip_windows_by_id: Mapping[str, tuple[float, float]] | None = None,
         frame_ledgers_by_id: Mapping[str, Sequence[tuple[int, float | None]]] | None = None,
         focus_intervals_by_id: Mapping[str, Sequence[tuple[float, float]]] | None = None,
+        focus_weights_by_id: Mapping[str, Sequence[float]] | None = None,
+        keyframes_by_id: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
         storyboard_sha256_by_id: Mapping[str, str] | None = None,
     ) -> dict[str, float]:
         """Compute Yes-vs-No log-odds per pair (pair provenance cache-first, incremental live scoring + OOM fallback)."""
@@ -847,13 +984,14 @@ class Qwen25VLReranker:
         for raw_vid in candidate_video_ids:
             vid = str(raw_vid)
             vpath = video_paths_by_id.get(vid)
+            kf_entries = keyframes_by_id.get(vid) if keyframes_by_id else None
+            has_local_media = (vpath is not None and Path(vpath).is_file()) or bool(kf_entries)
             cfg_key = self._pair_config_key(qsha, vid)
             cfg_entries = self._pair_config_entries.get(cfg_key)
 
             # Fast path when no local clip overrides or when legacy cache satisfies CPU precomputed evaluation
             if vid in pre_cached and (
-                vpath is None
-                or not Path(vpath).is_file()
+                not has_local_media
                 or storyboard_sha256_by_id is not None
                 or not cfg_entries
             ):
@@ -861,15 +999,17 @@ class Qwen25VLReranker:
                 cache_hits += 1
                 continue
 
-            # If local video file exists AND strict pair cache exists, validate storyboard hash match
-            if vpath is not None and Path(vpath).is_file() and cfg_entries:
+            # If local video/keyframes exist AND strict pair cache exists, validate storyboard hash match
+            if has_local_media and cfg_entries:
                 try:
                     _, sb_meta = self._build_candidate_storyboard(
-                        Path(vpath),
+                        Path(vpath) if vpath is not None else Path(vid),
                         tile_size=self.tile_size,
                         clip_window=clip_windows_by_id.get(vid) if clip_windows_by_id else None,
                         frame_ledger=frame_ledgers_by_id.get(vid) if frame_ledgers_by_id else None,
                         focus_intervals=focus_intervals_by_id.get(vid) if focus_intervals_by_id else None,
+                        focus_weights=focus_weights_by_id.get(vid) if focus_weights_by_id else None,
+                        keyframe_entries=kf_entries,
                     )
                     sb_sha = str(sb_meta["storyboard_sha256"])
                     if sb_sha in cfg_entries:
@@ -895,14 +1035,18 @@ class Qwen25VLReranker:
         prepared: list[tuple[str, Path, Any, str]] = []
         for vid in missing_vids:
             vpath = video_paths_by_id.get(vid)
-            if vpath is None or not Path(vpath).is_file():
+            kf_entries = keyframes_by_id.get(vid) if keyframes_by_id else None
+            if (vpath is None or not Path(vpath).is_file()) and not kf_entries:
                 continue
+            resolved_vpath = Path(vpath) if vpath is not None else Path(vid)
             img, sb_meta = self._build_candidate_storyboard(
-                Path(vpath),
+                resolved_vpath,
                 tile_size=self.tile_size,
                 clip_window=clip_windows_by_id.get(vid) if clip_windows_by_id else None,
                 frame_ledger=frame_ledgers_by_id.get(vid) if frame_ledgers_by_id else None,
                 focus_intervals=focus_intervals_by_id.get(vid) if focus_intervals_by_id else None,
+                focus_weights=focus_weights_by_id.get(vid) if focus_weights_by_id else None,
+                keyframe_entries=kf_entries,
             )
             sb_sha = str(sb_meta["storyboard_sha256"])
             cfg_key = self._pair_config_key(qsha, vid)
@@ -911,7 +1055,7 @@ class Qwen25VLReranker:
                 stats["cache_hits"] += 1
                 stats["cache_misses"] = max(0, int(stats["cache_misses"]) - 1)
                 continue
-            prepared.append((vid, Path(vpath), img, sb_sha))
+            prepared.append((vid, resolved_vpath, img, sb_sha))
 
         if not prepared:
             return scores_out
@@ -945,6 +1089,8 @@ class Qwen25VLReranker:
                     clip_window=clip_windows_by_id.get(vid) if clip_windows_by_id else None,
                     frame_ledger=frame_ledgers_by_id.get(vid) if frame_ledgers_by_id else None,
                     focus_intervals=focus_intervals_by_id.get(vid) if focus_intervals_by_id else None,
+                    focus_weights=focus_weights_by_id.get(vid) if focus_weights_by_id else None,
+                    keyframe_entries=keyframes_by_id.get(vid) if keyframes_by_id else None,
                 )
                 sc_shrunk = self._score_images([shrunk_img], [prompt])[0]
                 stats["oom_shrunk"] += 1
@@ -997,6 +1143,8 @@ class Qwen25VLReranker:
         clip_windows_by_id: Mapping[str, tuple[float, float]] | None = None,
         frame_ledgers_by_id: Mapping[str, Sequence[tuple[int, float | None]]] | None = None,
         focus_intervals_by_id: Mapping[str, Sequence[tuple[float, float]]] | None = None,
+        focus_weights_by_id: Mapping[str, Sequence[float]] | None = None,
+        keyframes_by_id: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     ) -> tuple[list[str], dict[str, Any]]:
         """Apply margin-gated VLM reranking over ranked `(video_id, stage1_score)` pairs."""
         if not self.enabled or len(ordered_video_scores) < 2 or float(self.fusion_config.w_vlm) == 0.0:
@@ -1024,6 +1172,8 @@ class Qwen25VLReranker:
             clip_windows_by_id=clip_windows_by_id,
             frame_ledgers_by_id=frame_ledgers_by_id,
             focus_intervals_by_id=focus_intervals_by_id,
+            focus_weights_by_id=focus_weights_by_id,
+            keyframes_by_id=keyframes_by_id,
         )
         score_stats = dict(self.last_score_stats)
         if len(raw_vlm) < 2:

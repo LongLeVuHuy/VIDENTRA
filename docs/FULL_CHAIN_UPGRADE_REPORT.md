@@ -1,0 +1,83 @@
+# Báo Cáo Chẩn Đoán & Nâng Cấp Full-Chain Hit@1 (`Tune 200q`, RTX 3060 6GB)
+
+Báo cáo tổng hợp kết quả thực thi [implementation_roadmap.md](plans/implementation_roadmap.md) và [full_chain_hit1_improvement_plan.md](plans/full_chain_hit1_improvement_plan.md) theo quy trình Zero Leakage `40/40/20` (chỉ huấn luyện trên `train_clean`, chẩn đoán và chọn cấu hình trên `Tune`, không chạm `Test` và `fresh_test`).
+
+## 1. Chẩn đoán Baseline `Grounder v4` & Trần Oracle (`scripts/diagnose_v4_full_chain.py`)
+
+- **Tái lập baseline `Grounder v4-3bb ChainRank (M=128)`** (`work/experiments/grounder_v4_diag_20261128/diag_v4_report.json`, `trace_off_on_parity_ok = true`):
+  - `160/200` đúng video Top-1 (`40` sai video), **`Full-Chain Hit@1 = 44/200 (22.00%)`** (`FC@5 = 55/200`, `Given-Video = 56/200`, `K=3: 34/86 = 39.53%`, `K>=4: 9/113 = 7.96%`).
+  - **`116` ca đúng video nhưng trượt chuỗi:**
+    - `A` (thiếu trace/số span): `1` (`K=3: 1`)
+    - `B2` (trên lưới `M=128` không tồn tại span đạt `tIoU>=0.5` cho ít nhất 1 clause): `5` (`K>=4: 5`)
+    - `C1` (tồn tại từng clause nhưng thiếu chuỗi hợp lệ về mặt hình học): `0`
+    - `C2` (bị chặn bởi ràng buộc solver DP `max_ov_ratio` / `k_scale_overlap`): **`20`** (`K=3: 2`, `K>=4: 18`)
+    - `B1` (chuỗi đạt tồn tại nhưng emission DP chọn đường khác, ngoài NMS Top-5): **`75`** (`K=3: 23`, `K>=4: 52`)
+    - `D` (chuỗi đạt có trong NMS Top-5 nhưng thua điểm DP): **`15`** (`K=3: 7`, `K>=4: 8`)
+  - **Full-Grid Oracle Ceiling:** **`134/200 (67.00%)`** (`90` ca có thể cứu trên lưới hiện có: `K=3: 30`, `K>=4: 60`).
+  - **Lỗi phụ áp đảo:** **`100/116` (`86.2%`) chuỗi trượt mắc cờ `too_long`** (`median dur_ratio = 2.0974x`, `median tIoU = 0.24` trên `355` span trượt); `short_event = 79/116`, `wrong_occurrence = 14/116`. Độ phủ hạng đơn clause ở clause tệ nhất rất thấp (Raw Top-1/5/20 = `4/8/10`, NMS Top-1/5/20 = `4/16/38`).
+
+## 2. Huấn luyện `Grounder v5` & Kết quả Ablation + Sweep (`Tune 200q`)
+
+- **`Grounder v5` (`scripts/train_grounder_v5.py`):** Cài đặt đủ nâng cấp `32d` đặc trưng liên mệnh đề & đa tỷ lệ (`NUM_FRAME_FEATURES_V5 = 32`), `ListNet KL (w=0.15)`, `Asymmetric Over-Length Penalty (w=0.50)`, `Chain-Weighted LGBM (sqrt(k_ev/3))`, `Multi-Res {32, 48, 64}` (`p=0.35`), và chọn epoch theo serving-aligned validation (`val_chain_hit_at_1` đạt `0.3600` cho `v5-3bb` và `0.3700` cho `v5-1bb`, peak VRAM `5360.0 MiB`).
+- **Kết quả Ablation (`work/experiments/grounder_v5_ablations_20261128/ablation_v5_report.json` & `focused_sweep_report.json`):**
+  - `Grounder v5-3bb Direct High-Res` giảm mạnh độ phình span (`failed_dur_ratio_median: 2.0944x -> 1.4420x`), và trên `3-bb Tune Hook (M=48)` tăng `Per-Event tIoU>=0.5` lên **`45.34%`** (`+4.83 pp`), nhưng thua `Grounder v4` & `Grounder v3` ở chỉ số chuỗi chặt `Full-Chain Hit@1` (`35–40/200`, `rescued` ở `B1`/`D` nhỏ hơn số ca `lost`), nên **không promote `v5` và giữ nguyên `Grounder v3` cho 3-backbone**.
+  - `PTS-Space DP` (`w_gap=0.35/0.20`), `Frame Heads`, và `Exact LGBM` cô lập trên `v4` đều làm giảm `-2` đến `-7` câu so với `44/200`.
+  - **`PTS-Uniform Sampling (M=128)`** trên `v4` tăng **`44/200 -> 46/200 (23.00%)`**, `Given-Video = 29.50%`, `K=3 = 41.86%`, `K>=4 = 7.96%`, `rescued = 2, lost = 0`, giảm latency `554.3 ms -> 480.9 ms`.
+  - **Cấu hình thắng cuộc — `Grounder v4-3bb ChainRank + PTS-Uniform Sampling (M=128) + Strong P05` (`w_net_iou=0.25, w_net_logp=0.30, w_lgb_iou=0.35, w_lgb_logp=0.30`):** Cải thiện **cả tổng thể lẫn `K>=4`**: **`46/200 (23.00%)`**, **`K=3 = 40.70%`**, **`K>=4 = 8.85%` (`10/113`)**, `Given-Video = 28.50%`, `rescued = 5 (D=4, B1=1), lost = 3`, latency `477.3 ms`, VRAM `680.0 MiB`.
+
+## 3. Kiểm chứng End-to-End & Solo Stage-2 `Qwen2.5-VL-3B NF4` (`200q`)
+
+| Phương pháp | Video Hit@1 | MRR@20 | Full-Chain Hit@1 (`tIoU>=0.5`) | `K=3` | `K>=4` | Per-Event `tIoU>=0.5` | Latency Median | Peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Unified + Rules + Grounder v4 (`v4` trước nâng cấp) | 79.50% | 0.8701 | 22.00% (`44/200`) | 39.53% | 7.96% | 40.28% | 2502.8 ms | 898.0 MiB |
+| **Unified + Rules + Grounder v4 + PTS-Uniform M=128 + Strong P05 (Mặc định mới)** | **81.50%** | **0.8798** | **23.50%** (`47/200`) | **41.86%** | **8.85%** | **41.89%** | **2153.7 ms** | **898.0 MiB** |
+| **Sau Solo Stage-2 `Qwen2.5-VL-3B NF4` Top-5 Rerank (`N=200`, `pre_vlm_parity_ok=true`)** | **90.00%** | **0.9397** | **26.00%** (`52/200`) | **47.67%** | **9.73%** | **48.68%** | 2450.7 ms *(VLM)* | **3730.0 MiB** |
+
+- Đã promote `grounder_pts_uniform_sampling=True` và `_GROUNDER_LOCAL_1BB_DEFAULT_CFG` (`Strong P05`) cho chế độ local 1-backbone trong [`UnifiedMultimodalSearchPipeline`](../src/videntra/retrieval/unified_pipeline.py) (bảo toàn nguyên vẹn cấu hình 3-backbone `Grounder v3` + `_GROUNDER_V2_LOCKED_CFG`).
+- Bảo tồn toàn bộ `grounder_v2`, `grounder_v3`, `grounder_v4_*`, `grounder_v5_*` và bản benchmark `benchmark/local_unified_benchmark_results_v4_20261128.{json,md}`. Không chạm `Test` hay `fresh_test`.
+
+## 4. `CrossModalVPGTransformer` (`vpg_axial_v1/rl`) + GIRL-RL + Multi-Signal DMR-JRG (`02/12/2026`)
+
+- **Kiến trúc & Nghiên cứu ([`vpg_sota_full_chain_methods.md`](research/vpg_sota_full_chain_methods.md), [`vpg_transformer.py`](../src/videntra/localization/vpg_transformer.py)):** Khắc phục nút cổ chai scalar-curve & discrete 2D grid hedging của `CrossEventSpanNet`/`DP` bằng Axial `K × M` attention có decoupled multi-backbone adapters (`FDAP`), paragraph discourse FiLM (`HSCNet`), Dual-Pathway continuous boundary distribution regression, PAVA monotonic start projection, Soft-Min Chain loss và post-training GRPO RL (`GIRL-DETR`) tối ưu trực tiếp Full-Chain `tIoU >= 0.5` + `min_k tIoU_k`, kết hợp `video_match_logit` (`DMR-JRG`) tái xếp hạng Top-K video.
+- **Kết quả `Tune 400q` vs `Valid-Confirm 400q` (3-backbone `48f`, `Zero Leakage`, `Test` & `fresh_test` giữ nguyên niêm phong):**
+
+| Phân vùng | Phương pháp | Video Hit@1 | Full-Chain Hit@1 (`tIoU>=0.5`) | Hit@5 | Given-Video Hit@1 | `K=3` | `K>=4` | Per-Event `tIoU>=0.5` | Peak VRAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Tune` (`400q`) | Grounder v3 (BiGRU + LGBM + K-Scaled DP) | — | 28.50% (`114/400`) | 32.75% | 32.75% | 46.52% | **11.96%** | 52.43% | — |
+| `Tune` (`400q`) | **`CrossModalVPGTransformer` + GIRL-RL + Multi-Signal DMR-JRG** | **90.50%** | **30.75%** (`123/400`) | **33.50%** | **33.75%** | **51.34%** | **11.96%** | **55.23%** | **80.9 MiB** |
+| `Valid-Confirm` (`400q`) | Grounder v3 (BiGRU + LGBM + K-Scaled DP) | — | 24.75% (`99/400`) | 27.00% | 27.00% | 35.50% | **12.89%** | 49.06% | — |
+| `Valid-Confirm` (`400q`) | **`CrossModalVPGTransformer` + GIRL-RL + Multi-Signal DMR-JRG** | **92.25%** | **26.25%** (`105/400`) | **29.25%** | **29.25%** | **41.50%** | 9.79% | **52.00%** | **80.9 MiB** |
+
+- **Xác nhận paired bootstrap 95% CI trên `Valid-Confirm 400q`:** `+1.50 pp` (`rescued=36 / lost=30`, `net=+6`, `95% CI = [-2.25%, +5.50%]`), median latency `499.14 ms`.
+- **Benchmark Local Unified Pipeline RTX 3060 6GB (`benchmark/vpg_transformer_benchmark_results.{json,md}`, `200q` Tune, `w_vpg=0.15`):**
+  - Stage-1: `Video Hit@1 = 89.50%` (tăng `+8.00 pp` vs `81.50%`), `Video Hit@5 = 99.00%`, `MRR@20 = 0.9360`, `Full-Chain Hit@1 = 25.00% (50/200)`, `K=3 = 47.67%`, `K>=4 = 7.96%`, `Per-Event tIoU>=0.5 = 50.29%` (`+8.40 pp` vs `41.89%`), median `1490.26 ms`, peak VRAM `874.0 MiB`.
+  - Stage-2 Solo `Qwen2.5-VL-3B NF4`: `Video Hit@1 = 93.00%` (`MRR@20 = 0.9575`), `Full-Chain Hit@1 = 26.00% (52/200)`, `K=3 = 50.00%`, `K>=4 = 7.96%`, `Per-Event = 52.13%` (`K=3: 69.77%`, `K>=4: 44.83%`), VLM median `2478.7 ms` (E2E `3987.95 ms`), peak VRAM `3770.0 MiB`.
+- **Nút thắt để vượt mốc >50% toàn tập:** Với `K=3`, mô hình đã đạt **`51.34%`** trên `Tune 400q` (`69.34%` Per-Event) và **`50.00%`** kèm Solo VLM trên local `200q`. Tuy nhiên, `K>=4` mới đạt `11.96%` (`Tune`) / `9.79%` (`Valid-Confirm`) do `train_clean` chỉ có `2.400` video huấn luyện (mẫu `K>=4` hạn chế, dẫn tới overfit nặng khi train lâu: `train_sample_chain = 79.5%` vs `val = 43.7%`).
+
+## 5. `CrossModalVPGTransformer` Quy Mô `9.207` Video + `PR-DETR` Relation Prior + `CCL` Consistency (`vpg_sota_v3`, `02/12/2026`)
+
+- **Dữ liệu & Cải tiến SOTA (`train_clean + train_clean_ext` = `9.207` video sạch):** Mở rộng thêm `6.807` video ActivityNet sạch (ưu tiên `2.599` chuỗi `K>=4`), tích hợp 6D pairwise location-relation prior (`PR-DETR`, bias trực tiếp lên axial clause self-attention), EMA Mean Teacher + Sentence-Removal Context Consistency (`CCL`, bước mỗi 4 step trên chuỗi `K>=4`), `ABRR` boundary sharpness metric, và tối ưu I/O + dynamic batching (`bk_cap=192`, `neg_every=6`, vectorized `torch._foreach_lerp_`) giúp huấn luyện 3 seeds trên RTX 3060 6GB ở tốc độ `~38s/epoch`, peak VRAM `1,858.4 MiB`.
+- **Kết quả `Tune 400q` & Kiểm chứng Một lần `Valid-Confirm 400q` (3-backbone `48f`, `Zero Leakage`, `Test` & `fresh_test` niêm phong):**
+
+| Phân vùng | Phương pháp | Video Hit@1 | Full-Chain Hit@1 (`tIoU>=0.5`) | Hit@5 | Given-Video Hit@1 | `K=3` | `K>=4` | Per-Event `tIoU>=0.5` | Peak VRAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Tune` (`400q`) | `CrossModalVPGTransformer` + GIRL-RL (`2.4K` videos) | **90.50%** | 30.75% (`123/400`) | 33.50% | 33.75% | **51.34%** | 11.96% | 55.23% | 80.9 MiB |
+| `Tune` (`400q`) | **`CrossModalVPGTransformer` (`9.2K` videos + `PR-DETR` Relation Prior + `CCL`)** | 90.25% | **33.25%** (`133/400`) | **36.50%** | **36.75%** | **51.34%** | **16.75%** | **59.25%** | 92.0 MiB |
+| `Valid-Confirm` (`400q`) | `CrossModalVPGTransformer` + GIRL-RL (`2.4K` videos) | 92.25% | 26.25% (`105/400`) | 29.25% | 29.25% | 41.50% | 9.79% | 52.00% | 80.9 MiB |
+| `Valid-Confirm` (`400q`) | **`CrossModalVPGTransformer` (`9.2K` videos + `PR-DETR` Relation Prior + `CCL`)** | **92.50%** | **30.75%** (`123/400`) | **34.00%** | **34.00%** | **45.00%** | **15.46%** | **57.34%** | 83.9 MiB |
+
+- **Xác nhận paired source-group bootstrap 95% CI trên `Valid-Confirm 400q`:**
+  - Vượt `Grounder v3` (`24.75% = 99/400`): **`+6.00 pp`** (`95% CI = [+2.50%, +10.00%]`, `rescued=41 / lost=17`, `net=+24`, `significant_gt_zero=true`).
+  - Vượt `CrossModalVPGTransformer` + GIRL-RL `2.4K` (`26.25% = 105/400`): **`+4.50 pp`** (`95% CI = [+1.25%, +7.75%]`, `rescued=33 / lost=15`, `net=+18`, `significant_gt_zero=true`).
+- **Benchmark Local Unified Pipeline RTX 3060 6GB (`benchmark/vpg_sota_v3_benchmark_results.{json,md}`, `200q` Tune, `w_vpg=0.15`):**
+  - Stage-1: `Video Hit@1 = 89.50%`, `Hit@5 = 99.00%`, `MRR@20 = 0.9363`, **`Full-Chain Hit@1 = 27.00% (54/200)`**, `K=3 = 46.51%`, **`K>=4 = 12.39%`**, **`Per-Event tIoU>=0.5 = 56.39%`**, median `2046.5 ms`, peak VRAM `876.0 MiB`.
+  - Stage-2 Solo `Qwen2.5-VL-3B NF4`: `Video Hit@1 = 93.00%` (`MRR@20 = 0.9567`), **`Full-Chain Hit@1 = 28.00% (56/200)`**, `K=3 = 46.51%`, **`K>=4 = 14.16%`** (`16/113`, gần gấp đôi mốc `7.96%`), **`Per-Event = 58.34%`** (`K=3: 68.99%`, `K>=4: 54.02%`), VLM median `2579.3 ms` (E2E `4657.1 ms`), peak VRAM `3,772.0 MiB`.
+
+## 6. Tối ưu Latency (`< 5s`), Lean 3-Stage VPG Cascade (`48f/128f`), Weakest-Event VLM & Web Workstation
+
+- **Tối ưu GPU Batching & Hoisted `.npz` (`benchmark/vpg_sota_v3_latency_optimized_results.json`):** Gộp inference GPU theo batch trong `JointVPGTransformerGrounder.localize_batch_with_signals()`, loại bỏ vòng lặp đọc lặp `.npz`, bỏ DP đuôi thừa khi `vpg_batch_active` và căn chỉnh `margin_gate=0.20` (chỉ gọi VLM ở `34%` ca khó). Trên `Tune 200q` (RTX 3060 6GB, live uncached VLM `bs=1`):
+  - **Stage-1 median `247.7 ms` (`p95 = 393.4 ms`, tăng tốc `8.26×`)**, **E2E median `281.9 ms` (`16.52×`)**, mean `1,108.8 ms`, **`p95 = 2,795.4 ms`**, **`p99 = 3,179.8 ms`**, `Video Hit@1 = 93.50%`, `Full-Chain Hit@1 = 28.00% (56/200)`, `Per-Event = 58.69%`, peak VRAM `3,984.0 MiB`.
+- **Lean 3-Stage VPG Cascade + Adaptive `48f`/`128f` (`benchmark/vpg_sota_v3_lean_cascade_results.json`):**
+  - Rút gọn pipeline truy xuất đa sự kiện thành 3 tầng không làm mờ tín hiệu: *(1)* `_shortlist_3bb_candidates()` cosine 3-backbone chuẩn hóa `< 2ms` (+ SigLIP2 safety net); *(2)* `JointVPGTransformerGrounder` theo mật độ thích ứng dựa trên đối chứng `Tune 400q` (`48f` thắng ở `K<=3`: `51.34%` vs `49.20%`; `dense128` thắng ở `K>=4`: `17.22%` vs `16.75%` và rơi về `48f` từng video nếu shard `dense128` không phủ); *(3)* Weakest-Event VLM Storyboard (`focus_weights` dồn tile vào span điểm tin cậy thấp nhất).
+  - Kết quả `Tune 200q` (RTX 3060 6GB, live uncached VLM `margin_gate=0.32`): Stage-1+2 đạt **`Video Recall@20 = 99.50%`**, **`Full-Chain Hit@1 = 28.50% (57/200)`** (`K>=4 = 15.04%`), median `310.0 ms` (`p95 = 567.3 ms`); E2E sau VLM đạt **`Video Hit@1 = 91.50%`**, **`Per-Event = 57.65%`**, `Full-Chain Hit@1 = 27.50%`, E2E median **`381.0 ms`**, **`p95 = 2,909.4 ms`**, **`p99 = 3,138.4 ms`**, peak VRAM `4,052.0 MiB`.
+- **Nâng cấp REST API, Export `aic_trake` & Web Inspector Workstation (`src/videntra/api/`, `src/videntra/cli.py`):** Bổ sung telemetry `/health`, `lean_vpg` & `video_durations` trên `/v1/search`, format `aic_trake` (thoát ký tự công thức CSV) trên `/v1/exports`, tự động nhận diện Champion `vpg_sota_v3` + startup warmup trên `videntra serve`, và giao diện VBS/HCMC Dark OLED Slate (`#0F172A`, `IBM Plex Sans`/`JetBrains Mono`, thanh chuỗi sự kiện `E1..EK` đa màu trên card/modal, `Shortlist Pinning`, `Grid Density 2/3/4/5`, thanh phân rã latency thực tế, phím tắt `/`, `1–9`, `[`/`]`, `P`).

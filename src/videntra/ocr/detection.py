@@ -1,6 +1,5 @@
 """Scene text detection and bounding box operations."""
 from dataclasses import dataclass
-from typing import Sequence
 import numpy as np
 
 

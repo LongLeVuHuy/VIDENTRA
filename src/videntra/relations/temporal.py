@@ -1,5 +1,4 @@
 """Temporal order evaluation between events enforcing interval boundaries and tolerances."""
-from typing import Any
 import math
 from videntra.query.schemas import Predicate
 from .predicates import PredicateEvaluation, MatchState

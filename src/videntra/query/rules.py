@@ -11,7 +11,6 @@ from .schemas import (
     Entity,
     EntityAttribute,
     Predicate,
-    PredicateScope,
     LogicNode,
     ParserMetadata,
 )
@@ -311,6 +310,15 @@ _FORWARD_SPLIT_RE = re.compile(
 )
 
 
+def split_query_sentences(query: str) -> list[str]:
+    """Split query on sentence punctuation while keeping intra-sentence clauses intact."""
+    raw = str(query or "").strip()
+    if not raw:
+        return []
+    parts = [s.strip() for s in re.split(r"(?<=[.!?])\s+", raw) if s.strip()]
+    return parts if len(parts) >= 2 else [raw]
+
+
 def _normalize_clause_fragment(fragment: str) -> tuple[str, str]:
     """Strip edge punctuation & discourse connectives, returning (cleaned_text, relation_hint)."""
     text = fragment.strip().strip(".,;:!?").strip()
@@ -339,53 +347,70 @@ def decompose_query_event_chain(query: str) -> list[EventClause]:
     ordered_pairs: list[tuple[str, str]] = []
     first_subject = ""
 
-    for sent in sentence_parts:
-        sent_clean, sent_rel = _normalize_clause_fragment(sent)
-        if not sent_clean:
-            continue
+    if len(sentence_parts) >= 2:
+        # Preserve 1 sentence = 1 EventClause so GT multi-sentence clause IDs stay aligned.
+        for s_idx, sent in enumerate(sentence_parts):
+            frag, frag_rel = _normalize_clause_fragment(sent)
+            if not frag:
+                frag = sent.strip().strip(".,;:!?").strip()
+            if not frag:
+                continue
+            words = frag.split()
+            if s_idx == 0 and len(words) >= 2 and words[0].lower() in (
+                "a", "an", "the", "two", "three", "four", "five", "multiple"
+            ):
+                first_subject = f"{words[0]} {words[1]}"
+            elif first_subject and words and words[0].lower().endswith("ing") and s_idx > 0:
+                frag = f"{first_subject} {frag}"
+            ordered_pairs.append((frag, "start" if s_idx == 0 else frag_rel))
+    else:
+        for sent in sentence_parts:
+            sent_clean, sent_rel = _normalize_clause_fragment(sent)
+            if not sent_clean:
+                continue
 
-        if _AFTER_SPLIT_RE.search(sent_clean):
-            sub_parts = _AFTER_SPLIT_RE.split(sent_clean, maxsplit=1)
-            if len(sub_parts) == 2:
-                first_frag, _ = _normalize_clause_fragment(sub_parts[0])
-                second_frag, _ = _normalize_clause_fragment(sub_parts[1])
-                if len(first_frag.split()) >= 2 and len(second_frag.split()) >= 2:
-                    ordered_pairs.append((second_frag, sent_rel))
-                    ordered_pairs.append((first_frag, "before"))
+            if _AFTER_SPLIT_RE.search(sent_clean):
+                sub_parts = _AFTER_SPLIT_RE.split(sent_clean, maxsplit=1)
+                if len(sub_parts) == 2:
+                    first_frag, _ = _normalize_clause_fragment(sub_parts[0])
+                    second_frag, _ = _normalize_clause_fragment(sub_parts[1])
+                    if len(first_frag.split()) >= 2 and len(second_frag.split()) >= 2:
+                        ordered_pairs.append((second_frag, sent_rel))
+                        ordered_pairs.append((first_frag, "before"))
+                        continue
+
+            tokens = _FORWARD_SPLIT_RE.split(sent_clean)
+            next_rel = sent_rel
+            local_idx = 0
+            for tok in tokens:
+                if tok is None or not tok.strip():
+                    continue
+                tok_low = tok.strip().lower()
+                if _FORWARD_SPLIT_RE.fullmatch(tok.strip()):
+                    if re.fullmatch(
+                        r"while|meanwhile|at\s+the\s+same\s+time|simultaneously|trong\s+khi|trong\s+lúc",
+                        tok_low,
+                    ):
+                        next_rel = "simultaneous"
+                    else:
+                        next_rel = "before"
                     continue
 
-        tokens = _FORWARD_SPLIT_RE.split(sent_clean)
-        next_rel = sent_rel
-        local_idx = 0
-        for tok in tokens:
-            if tok is None or not tok.strip():
-                continue
-            tok_low = tok.strip().lower()
-            if _FORWARD_SPLIT_RE.fullmatch(tok.strip()):
-                if re.fullmatch(
-                    r"while|meanwhile|at\s+the\s+same\s+time|simultaneously|trong\s+khi|trong\s+lúc",
-                    tok_low,
-                ):
-                    next_rel = "simultaneous"
-                else:
-                    next_rel = "before"
-                continue
+                frag, frag_rel = _normalize_clause_fragment(tok)
+                words = frag.split()
+                if len(words) < 2:
+                    continue
 
-            frag, frag_rel = _normalize_clause_fragment(tok)
-            words = frag.split()
-            if len(words) < 2:
-                continue
+                eff_rel = "simultaneous" if ("simultaneous" in (frag_rel, next_rel)) else next_rel
+                if not ordered_pairs and local_idx == 0:
+                    if words[0].lower() in ("a", "an", "the", "two", "three", "four", "five", "multiple"):
+                        first_subject = f"{words[0]} {words[1]}"
+                elif first_subject and words[0].lower().endswith("ing") and (local_idx > 0 or ordered_pairs):
+                    frag = f"{first_subject} {frag}"
 
-            eff_rel = "simultaneous" if ("simultaneous" in (frag_rel, next_rel)) else next_rel
-            if not ordered_pairs and local_idx == 0:
-                if words[0].lower() in ("a", "an", "the", "two", "three", "four", "five", "multiple"):
-                    first_subject = f"{words[0]} {words[1]}"
-            elif first_subject and words[0].lower().endswith("ing") and (local_idx > 0 or ordered_pairs):
-                frag = f"{first_subject} {frag}"
-
-            ordered_pairs.append((frag, eff_rel))
-            local_idx += 1
-            next_rel = "before"
+                ordered_pairs.append((frag, eff_rel))
+                local_idx += 1
+                next_rel = "before"
 
     # Deduplicate consecutive duplicates while retaining full chain length (>=4 supported)
     deduped: list[tuple[str, str]] = []

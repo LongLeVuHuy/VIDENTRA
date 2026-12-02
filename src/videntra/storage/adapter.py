@@ -2,11 +2,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
 from pathlib import Path
 import sqlite3
-from typing import Any, Sequence
-import uuid
 
 import numpy as np
 
@@ -16,7 +13,7 @@ from videntra.config.paths import DEFAULT_KEYFRAME_FAISS_PATH, DEFAULT_METADATA_
 from videntra.indexing.text_store import build_fts5_query
 from videntra.relations.entities import compute_object_verification_boost
 from videntra.retrieval.fusion import aggregate_video_moments
-from videntra.localization.refine import adaptive_temporal_boundary_expansion, smooth_1d_temporal_scores
+from videntra.localization.refine import adaptive_temporal_boundary_expansion
 
 
 class UnifiedSearchEngine:

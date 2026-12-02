@@ -1,5 +1,5 @@
 """SigLIP 2 vision-language encoder adapter with batching, L2 normalization, and mock fallback."""
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
@@ -95,8 +95,9 @@ class SigLIP2Encoder:
         from transformers import AutoProcessor, AutoModel
 
         model_dir = self.config.resolve_model_path()
-        self._processor = AutoProcessor.from_pretrained(str(model_dir))
-        model = AutoModel.from_pretrained(str(model_dir))
+        local_only = model_dir.is_dir()
+        self._processor = AutoProcessor.from_pretrained(str(model_dir), local_files_only=local_only)
+        model = AutoModel.from_pretrained(str(model_dir), local_files_only=local_only)
 
         target_device = resolve_device(self.config.device, default="auto")
         target_dtype = self._resolve_target_dtype(target_device)
@@ -110,6 +111,20 @@ class SigLIP2Encoder:
         self.device = target_device
         self._model_dtype = target_dtype
         self._model = model
+
+    def unload(self) -> None:
+        """Release model, processor, and GPU cache after finishing an encoding phase."""
+        self._model = None
+        self._processor = None
+        self._model_dtype = None
+        import gc
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     def encode_images(self, images: Sequence[np.ndarray | Image.Image]) -> np.ndarray:
         """Encode a sequence of RGB images into normalized 768-dim float32 embeddings."""

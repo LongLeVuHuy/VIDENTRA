@@ -1,7 +1,6 @@
 """In-memory LRU cache for parsed QueryGraph instances."""
 from collections import OrderedDict
 import hashlib
-from typing import Any
 
 from .schemas import QueryGraph
 from videntra.evidence.normalize import normalize_text

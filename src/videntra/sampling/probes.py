@@ -1,7 +1,7 @@
 """Independent OCR probe frame selection."""
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Iterator, Sequence
 import uuid
 
 import pyarrow as pa

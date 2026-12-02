@@ -1,6 +1,5 @@
 """Run end-to-end multimodal search ablations and evaluation on VIDENTRA."""
 import json
-import os
 from pathlib import Path
 import time
 from typing import Any
@@ -10,8 +9,8 @@ import pyarrow.parquet as pq
 from videntra.indexing.ids import IDMappingStore
 from videntra.indexing.faiss_store import VisualIndexStore
 from videntra.indexing.text_store import TextIndexStore
-from videntra.retrieval.visual import VisualRetrievalEngine, RankedMoment, temporal_iou
-from videntra.retrieval.branches import VisualBranch, OCRBranch, ASRBranch, BranchCandidate
+from videntra.retrieval.visual import VisualRetrievalEngine, temporal_iou
+from videntra.retrieval.branches import VisualBranch, OCRBranch, ASRBranch
 from videntra.retrieval.union import IndependentBranchUnion
 from videntra.retrieval.fusion import MultimodalMomentFusion
 from videntra.query.rules import RuleBasedQueryParser

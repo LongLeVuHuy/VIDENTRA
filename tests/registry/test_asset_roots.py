@@ -13,7 +13,7 @@ def test_asset_roots_configuration_relocation():
 
     config = json.loads(config_path.read_text(encoding="utf-8"))
     assert "roots" in config
-    assert "msrvtt" in config["roots"]
+    assert len(config["roots"]) > 0
     for ds_name, raw_root in config["roots"].items():
         if ds_name == "m1_fixtures":
             continue

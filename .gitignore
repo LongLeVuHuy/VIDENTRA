@@ -25,6 +25,7 @@ dist/
 .vscode/
 .idea/
 .agents/
+graphify-out/
 *.tmp
 *.bak
 
@@ -38,9 +39,6 @@ data/*
 data/datasets.json
 data/datasets/*
 !data/datasets/.gitkeep
-!data/datasets/msrvtt/
-!data/datasets/msrvtt_val_tune/
-!data/datasets/msrvtt_val_confirm/
 data/datasets/*/*
 !data/datasets/*/.gitkeep
 
@@ -85,22 +83,9 @@ work/*
 
 validation/*
 !validation/.gitkeep
-!validation/msrvtt/
-validation/msrvtt/*
-!validation/msrvtt/.gitkeep
-!validation/msrvtt/valid_tuning/
-!validation/msrvtt/valid_confirm/
-validation/msrvtt/*/*
-!validation/msrvtt/*/.gitkeep
 
 test_queries/*
 !test_queries/.gitkeep
-!test_queries/msrvtt/
-test_queries/msrvtt/*
-!test_queries/msrvtt/.gitkeep
-!test_queries/msrvtt/test_1ka_benchmark/
-test_queries/msrvtt/*/*
-!test_queries/msrvtt/*/.gitkeep
 
 # Local path configs (keep template example only)
 configs/local/*

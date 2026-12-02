@@ -672,7 +672,7 @@ def _solve_chain_dp_path(
     lambda_same: float,
     simultaneous_max_delta_sec: float,
 ) -> tuple[float, list[int]] | None:
-    """Solve forward DP path over `(K, M_v)` event curves respecting `before` vs `simultaneous`."""
+    """Solve vectorized forward DP path over `(K, M_v)` event curves respecting `before` vs `simultaneous`."""
     k_events, m_v = phi.shape
     if m_v == 0 or k_events == 0:
         return None
@@ -680,43 +680,47 @@ def _solve_chain_dp_path(
         best_idx = int(np.argmax(phi[0]))
         return float(phi[0, best_idx]), [best_idx]
 
+    ts_arr = np.asarray(ts, dtype=np.float64)
+    dt_mat = ts_arr[:, None] - ts_arr[None, :]
+    abs_dt_mat = np.abs(dt_mat)
+    causal_mask = np.tril(np.ones((m_v, m_v), dtype=bool))
+    excess_gap = np.maximum(0.0, np.maximum(0.0, dt_mat) - float(max_gap_sec))
+    base_causal_penalty = float(lambda_gap) * excess_gap
+    same_pen_diag = np.eye(m_v, dtype=np.float64) * float(lambda_same) if m_v >= 2 else np.zeros((m_v, m_v), dtype=np.float64)
+    sim_mask = abs_dt_mat <= float(simultaneous_max_delta_sec)
+    sim_penalty = 0.005 * abs_dt_mat
+    row_idx = np.arange(m_v, dtype=np.int32)
+
     dp = np.full((k_events, m_v), -np.inf, dtype=np.float64)
     parent = np.full((k_events, m_v), -1, dtype=np.int32)
     dp[0] = phi[0].astype(np.float64)
 
     for k in range(1, k_events):
         rel = relations[k] if k < len(relations) else "before"
-        for i in range(m_v):
-            t_curr = ts[i]
-            emit = float(phi[k, i])
-            best_val = -np.inf
-            best_prev = -1
-            if rel == "simultaneous":
-                for j in range(m_v):
-                    dt_abs = abs(t_curr - ts[j])
-                    if dt_abs > float(simultaneous_max_delta_sec):
-                        continue
-                    prev_val = dp[k - 1, j]
-                    if prev_val == -np.inf:
-                        continue
-                    cand = prev_val + emit - 0.005 * dt_abs
-                    if cand > best_val:
-                        best_val = cand
-                        best_prev = j
-            if best_prev == -1:
-                for j in range(i + 1):
-                    prev_val = dp[k - 1, j]
-                    if prev_val == -np.inf:
-                        continue
-                    dt = max(0.0, t_curr - ts[j])
-                    excess_gap = max(0.0, dt - float(max_gap_sec))
-                    same_pen = float(lambda_same) if (m_v >= 2 and j == i and rel != "simultaneous") else 0.0
-                    cand = prev_val + emit - float(lambda_gap) * excess_gap - same_pen
-                    if cand > best_val:
-                        best_val = cand
-                        best_prev = j
-            dp[k, i] = best_val
-            parent[k, i] = best_prev
+        prev_dp = dp[k - 1]
+        emit_k = phi[k].astype(np.float64)
+        valid_prev = np.isfinite(prev_dp)[None, :]
+
+        causal_pen = base_causal_penalty if rel == "simultaneous" else (base_causal_penalty + same_pen_diag)
+        causal_cand = np.where(causal_mask & valid_prev, prev_dp[None, :] - causal_pen, -np.inf)
+        causal_j = np.argmax(causal_cand, axis=1)
+        causal_v = causal_cand[row_idx, causal_j]
+        causal_ok = np.isfinite(causal_v)
+
+        if rel == "simultaneous":
+            sim_cand = np.where(sim_mask & valid_prev, prev_dp[None, :] - sim_penalty, -np.inf)
+            sim_j = np.argmax(sim_cand, axis=1)
+            sim_v = sim_cand[row_idx, sim_j]
+            sim_ok = np.isfinite(sim_v)
+            best_v = np.where(sim_ok, sim_v, causal_v)
+            best_j = np.where(sim_ok, sim_j, np.where(causal_ok, causal_j, -1))
+        else:
+            best_v = causal_v
+            best_j = np.where(causal_ok, causal_j, -1)
+
+        ok = (best_j >= 0) & np.isfinite(emit_k)
+        dp[k] = np.where(ok, best_v + emit_k, -np.inf)
+        parent[k] = np.where(ok, best_j, -1)
 
     best_last = int(np.argmax(dp[k_events - 1]))
     best_total = float(dp[k_events - 1, best_last])
@@ -1439,23 +1443,67 @@ def build_zeroshot_soft_dp_emissions(
 def _solve_pairwise_soft_dp(
     emit_scores: np.ndarray,
     *,
+    timestamps_sec: Sequence[float] | None = None,
+    v_dur_sec: float | None = None,
+    use_pts_space: bool = False,
+    local_max_ov_ratio: float | None = None,
+    relations_to_prev: Sequence[str] | None = None,
     pair_transition_bonus: np.ndarray | None = None,
     w_gap: float = 0.8,
     w_ov: float = 0.6,
     w_edge: float = 0.2,
     max_ov_ratio: float = 0.5,
     enforce_end_order: bool = True,
+    k_scale_overlap: bool = False,
 ) -> tuple[float, list[tuple[int, int]]] | None:
     """Solve exact O(K*M^2) Soft-Overlap Semi-Markov DP (`a_k >= a_{k-1}`, bounded overlap)."""
     k_events, m_v, m_v2 = emit_scores.shape
     if k_events == 0 or m_v == 0 or m_v != m_v2:
         return None
 
+    eff_w_gap = float(w_gap)
+    eff_w_ov = float(w_ov)
+    eff_max_ov_ratio = float(max_ov_ratio)
+    if k_scale_overlap and k_events >= 4:
+        eff_max_ov_ratio = min(eff_max_ov_ratio, max(0.08, 1.5 / float(k_events)))
+        eff_w_ov = eff_w_ov * (1.0 + 0.15 * float(k_events - 3))
+        eff_w_gap = eff_w_gap / (1.0 + 0.08 * float(k_events - 3))
+
     tri_mask = np.triu(np.ones((m_v, m_v), dtype=bool))
-    idx = np.arange(m_v)
+    idx = np.arange(m_v, dtype=np.int32)
+    pts_mode = bool(use_pts_space and timestamps_sec is not None and len(timestamps_sec) == m_v)
+    if pts_mode:
+        le_l, re_l = _voronoi_frame_edges(list(timestamps_sec), v_dur_sec=v_dur_sec)  # type: ignore[arg-type]
+        le = np.asarray(le_l, dtype=np.float64)
+        re = np.asarray(re_l, dtype=np.float64)
+        dur = max(1e-6, float(re[-1] - le[0]), float(v_dur_sec or 0.0))
+        edge_start = le / dur
+        edge_end = (dur - re) / dur
+        gap_f = np.maximum(0.0, le[:, None] - re[None, :]) / dur
+        ov_abs = np.maximum(0.0, re[None, :] - le[:, None])
+        ov_f = ov_abs / dur
+        if local_max_ov_ratio is not None:
+            dur_ab = np.maximum(1e-6, re[None, :] - le[:, None])
+            bp_lim = (np.searchsorted(re, le[:, None] + float(local_max_ov_ratio) * dur_ab + 1e-6, side="right") - 1).astype(np.int32)
+        else:
+            bp_lim = None
+    else:
+        edge_start = idx / float(m_v)
+        edge_end = (m_v - 1 - idx) / float(m_v)
+        a_grid = idx[:, None]
+        bp_grid = idx[None, :]
+        gap_f = np.maximum(0, a_grid - bp_grid - 1) / float(m_v)
+        ov_abs = np.maximum(0, bp_grid - a_grid + 1).astype(np.float64)
+        ov_f = ov_abs / float(m_v)
+        if local_max_ov_ratio is not None:
+            dur_ab_i = np.maximum(1.0, (idx[None, :] - idx[:, None] + 1).astype(np.float64))
+            bp_lim = np.floor(idx[:, None] + float(local_max_ov_ratio) * dur_ab_i - 1.0 + 1e-9).astype(np.int32)
+        else:
+            bp_lim = None
+
     e0 = np.where(tri_mask, emit_scores[0].astype(np.float64), -np.inf)
     if k_events >= 2 and float(w_edge) != 0.0:
-        e0 = e0 - float(w_edge) * (idx[:, None] / float(m_v))
+        e0 = e0 - float(w_edge) * edge_start[:, None]
 
     if k_events == 1:
         flat0 = int(np.argmax(e0))
@@ -1465,14 +1513,16 @@ def _solve_pairwise_soft_dp(
             return None
         return val0, [(int(a0), int(b0))]
 
-    a_grid = idx[:, None]
-    bp_grid = idx[None, :]
-    gap_f = np.maximum(0, a_grid - bp_grid - 1) / float(m_v)
-    ov_frames = np.maximum(0, bp_grid - a_grid + 1)
-    ov_f = ov_frames / float(m_v)
-    max_ov_frames = max(0, int(round(float(max_ov_ratio) * float(m_v))))
-    valid_abp = (bp_grid < a_grid) if float(max_ov_ratio) <= 0.0 else (ov_frames <= max_ov_frames)
-    base_trans = np.where(valid_abp, -float(w_gap) * gap_f - float(w_ov) * ov_f, -np.inf)
+    def _build_trans(cap_glob: float, w_ov_k: float) -> tuple[np.ndarray, np.ndarray]:
+        if cap_glob <= 0.0:
+            v_mask = idx[None, :] < idx[:, None]
+        elif pts_mode:
+            v_mask = ov_abs <= cap_glob * dur + 1e-6
+        else:
+            v_mask = ov_abs <= float(max(0, int(round(cap_glob * float(m_v)))))
+        return v_mask, np.where(v_mask, -eff_w_gap * gap_f - w_ov_k * ov_f, -np.inf)
+
+    base_valid_abp, base_trans = _build_trans(eff_max_ov_ratio, eff_w_ov)
 
     dp = np.full((k_events, m_v, m_v), -np.inf, dtype=np.float64)
     pa = np.full((k_events, m_v, m_v), -1, dtype=np.int32)
@@ -1482,29 +1532,44 @@ def _solve_pairwise_soft_dp(
     for k in range(1, k_events):
         prev = dp[k - 1]
         pref_v = np.maximum.accumulate(prev, axis=0)
-        pref_pa = np.zeros((m_v, m_v), dtype=np.int32)
-        for a_i in range(1, m_v):
-            pref_pa[a_i] = np.where(prev[a_i] > pref_v[a_i - 1], a_i, pref_pa[a_i - 1])
+        is_new_a = np.empty((m_v, m_v), dtype=bool)
+        is_new_a[0] = True
+        is_new_a[1:] = prev[1:] > pref_v[:-1]
+        pref_pa = np.maximum.accumulate(np.where(is_new_a, idx[:, None], 0), axis=0)
 
-        trans_k = base_trans
+        is_sim = bool(relations_to_prev is not None and k < len(relations_to_prev) and str(relations_to_prev[k]) == "simultaneous")
+        if is_sim:
+            valid_abp, trans_k = _build_trans(max(eff_max_ov_ratio, 0.75), eff_w_ov * 0.25)
+        else:
+            valid_abp, trans_k = base_valid_abp, base_trans
+
         if pair_transition_bonus is not None and (k - 1) < pair_transition_bonus.shape[0]:
             # Input `pair_transition_bonus[k-1]` is `[prev_b, curr_a]`; transpose to `[curr_a, prev_b]`
-            trans_k = np.where(valid_abp, base_trans + pair_transition_bonus[k - 1].T, -np.inf)
+            trans_k = np.where(valid_abp, trans_k + pair_transition_bonus[k - 1].T, -np.inf)
 
         cand_a_bp = pref_v + trans_k  # (curr_a, prev_b)
         ek = np.where(tri_mask, emit_scores[k].astype(np.float64), -np.inf)
         if k == k_events - 1 and float(w_edge) != 0.0:
-            ek = ek - float(w_edge) * ((m_v - 1 - idx[None, :]) / float(m_v))
+            ek = ek - float(w_edge) * edge_end[None, :]
 
-        if enforce_end_order:
+        if enforce_end_order or (bp_lim is not None and not is_sim):
             row_max = np.maximum.accumulate(cand_a_bp, axis=1)
-            row_pb = np.zeros((m_v, m_v), dtype=np.int32)
-            for b_i in range(1, m_v):
-                row_pb[:, b_i] = np.where(cand_a_bp[:, b_i] > row_max[:, b_i - 1], b_i, row_pb[:, b_i - 1])
-            valid = tri_mask & np.isfinite(row_max) & np.isfinite(ek)
-            dp[k] = np.where(valid, row_max + ek, -np.inf)
-            pb[k] = np.where(valid, row_pb, -1)
-            pa[k] = np.where(valid, pref_pa[idx[:, None], row_pb], -1)
+            is_new_b = np.empty((m_v, m_v), dtype=bool)
+            is_new_b[:, 0] = True
+            is_new_b[:, 1:] = cand_a_bp[:, 1:] > row_max[:, :-1]
+            row_pb = np.maximum.accumulate(np.where(is_new_b, idx[None, :], 0), axis=1)
+            if bp_lim is not None and not is_sim:
+                b_cap = np.minimum(idx[None, :], bp_lim) if enforce_end_order else np.minimum(m_v - 1, bp_lim)
+            else:
+                b_cap = np.broadcast_to(idx[None, :], (m_v, m_v))
+            cap_ok = b_cap >= 0
+            b_clip = np.maximum(0, b_cap)
+            sel_max = np.where(cap_ok, row_max[idx[:, None], b_clip], -np.inf)
+            sel_pb = np.where(cap_ok, row_pb[idx[:, None], b_clip], -1)
+            valid = tri_mask & np.isfinite(sel_max) & np.isfinite(ek)
+            dp[k] = np.where(valid, sel_max + ek, -np.inf)
+            pb[k] = np.where(valid, sel_pb, -1)
+            pa[k] = np.where(valid, pref_pa[idx[:, None], np.maximum(0, sel_pb)], -1)
         else:
             best_bp_a = np.argmax(cand_a_bp, axis=1)
             best_v_a = cand_a_bp[idx, best_bp_a]
@@ -1544,8 +1609,12 @@ def localize_soft_overlap_segment_dp(
     w_edge: float = 0.2,
     max_ov_ratio: float = 0.5,
     enforce_end_order: bool = True,
+    k_scale_overlap: bool = False,
+    use_pts_space: bool = False,
+    local_max_ov_ratio: float | None = None,
     phi_curves: np.ndarray | None = None,
     missing_evidence_threshold: float = -1e9,
+    compute_reverse: bool = True,
 ) -> EventChainLocalizationResult | None:
     """Localize event chain using Pairwise Soft-Overlap Semi-Markov DP over arbitrary `(K, M, M)` emissions."""
     ts = [float(t) for t in timestamps_sec]
@@ -1558,12 +1627,18 @@ def localize_soft_overlap_segment_dp(
 
     fwd = _solve_pairwise_soft_dp(
         emit,
+        timestamps_sec=ts,
+        v_dur_sec=v_dur_sec,
+        use_pts_space=use_pts_space,
+        local_max_ov_ratio=local_max_ov_ratio,
+        relations_to_prev=relations_to_prev,
         pair_transition_bonus=pair_transition_bonus,
         w_gap=w_gap,
         w_ov=w_ov,
         w_edge=w_edge,
         max_ov_ratio=max_ov_ratio,
         enforce_end_order=enforce_end_order,
+        k_scale_overlap=k_scale_overlap,
     )
     if fwd is None:
         return None
@@ -1571,15 +1646,21 @@ def localize_soft_overlap_segment_dp(
     fwd_avg = float(fwd_total) / float(k_events)
 
     rev_avg = fwd_avg
-    if k_events >= 2:
+    if compute_reverse and k_events >= 2:
         rev_sol = _solve_pairwise_soft_dp(
             emit[::-1],
+            timestamps_sec=ts,
+            v_dur_sec=v_dur_sec,
+            use_pts_space=use_pts_space,
+            local_max_ov_ratio=local_max_ov_ratio,
+            relations_to_prev=relations_to_prev[::-1] if relations_to_prev is not None else None,
             pair_transition_bonus=None,
             w_gap=w_gap,
             w_ov=w_ov,
             w_edge=w_edge,
             max_ov_ratio=max_ov_ratio,
             enforce_end_order=enforce_end_order,
+            k_scale_overlap=k_scale_overlap,
         )
         if rev_sol is not None:
             rev_avg = float(rev_sol[0]) / float(k_events)

@@ -37,11 +37,8 @@ _SCORED_STATUSES = frozenset({"ok", "scored", "success"})
 
 def sha256_file(path: Path) -> str:
     """Return hex SHA-256 of a file."""
-    h = hashlib.sha256()
     with path.open("rb") as f:
-        while chunk := f.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def _validate_vl_row_contract(

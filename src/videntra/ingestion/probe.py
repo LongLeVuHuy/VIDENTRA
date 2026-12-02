@@ -88,13 +88,120 @@ def _parse_time_base(tb_str: str | None) -> tuple[int, int]:
         return 1, 1000
 
 
+def _probe_media_via_pyav(
+    media_path: Path,
+    actual_hash: str,
+    sel: StreamSelectionConfig,
+) -> ProbeResult:
+    """Fallback media stream probing using PyAV when external ffprobe binary is absent."""
+    import av
+
+    try:
+        container = av.open(str(media_path))
+    except Exception as exc:
+        raise ProbeError(f"PyAV failed to open {media_path.name}: {exc}") from exc
+
+    with container:
+        container_format = str(getattr(container.format, "name", None) or "unknown")
+        duration_sec = (
+            float(container.duration) / float(av.time_base)
+            if container.duration is not None
+            else None
+        )
+        duration_us = round(duration_sec * 1_000_000) if duration_sec is not None else None
+
+        video_streams_by_idx: dict[int, StreamInfo] = {}
+        audio_streams_by_idx: dict[int, StreamInfo] = {}
+
+        for s in container.streams:
+            idx = int(s.index)
+            ctype = str(s.type)
+            tb = s.time_base
+            tb_num = int(tb.numerator) if tb is not None else 1
+            tb_den = int(tb.denominator) if tb is not None else 1000
+            codec_name = str(getattr(getattr(s, "codec_context", None), "name", None) or "unknown")
+            start_pts = int(s.start_time) if getattr(s, "start_time", None) is not None else None
+            duration_pts = int(s.duration) if getattr(s, "duration", None) is not None else None
+
+            if ctype == "video":
+                avg_rate = str(s.average_rate) if getattr(s, "average_rate", None) else None
+                base_rate = str(s.base_rate) if getattr(s, "base_rate", None) else None
+                info = StreamInfo(
+                    index=idx,
+                    codec_name=codec_name,
+                    codec_type="video",
+                    time_base_num=tb_num,
+                    time_base_den=tb_den,
+                    start_pts=start_pts,
+                    duration_pts=duration_pts,
+                    width=int(s.width) if getattr(s, "width", None) else None,
+                    height=int(s.height) if getattr(s, "height", None) else None,
+                    avg_frame_rate=avg_rate,
+                    r_frame_rate=base_rate,
+                    nb_frames=int(s.frames) if getattr(s, "frames", None) else None,
+                )
+                video_streams_by_idx[idx] = info
+            elif ctype == "audio":
+                sample_rate = getattr(s, "sample_rate", None) or getattr(getattr(s, "codec_context", None), "sample_rate", None)
+                channels = getattr(s, "channels", None) or getattr(getattr(s, "codec_context", None), "channels", None)
+                info = StreamInfo(
+                    index=idx,
+                    codec_name=codec_name,
+                    codec_type="audio",
+                    time_base_num=tb_num,
+                    time_base_den=tb_den,
+                    start_pts=start_pts,
+                    duration_pts=duration_pts,
+                    sample_rate=int(sample_rate) if sample_rate else None,
+                    channels=int(channels) if channels else None,
+                )
+                audio_streams_by_idx[idx] = info
+
+    chosen_video: StreamInfo | None = None
+    if sel.video_stream_index is not None:
+        if sel.video_stream_index not in video_streams_by_idx:
+            raise StreamSelectionError(
+                f"Selected video stream index {sel.video_stream_index} not found or is not a video stream"
+            )
+        chosen_video = video_streams_by_idx[sel.video_stream_index]
+    elif video_streams_by_idx:
+        chosen_video = list(video_streams_by_idx.values())[0]
+
+    chosen_audio: StreamInfo | None = None
+    if sel.audio_stream_index is not None:
+        if sel.audio_stream_index not in audio_streams_by_idx:
+            raise StreamSelectionError(
+                f"Selected audio stream index {sel.audio_stream_index} not found or is not an audio stream"
+            )
+        chosen_audio = audio_streams_by_idx[sel.audio_stream_index]
+    elif audio_streams_by_idx:
+        chosen_audio = list(audio_streams_by_idx.values())[0]
+    elif not sel.allow_missing_audio:
+        raise StreamSelectionError("Audio stream required but container contains no audio")
+
+    return ProbeResult(
+        video_path=media_path,
+        sha256=actual_hash,
+        container_format=container_format,
+        duration_seconds=duration_sec,
+        duration_us=duration_us,
+        video_stream=chosen_video,
+        audio_stream=chosen_audio,
+        has_video=chosen_video is not None,
+        has_audio=chosen_audio is not None,
+        selected_video_stream_index=chosen_video.index if chosen_video else None,
+        selected_audio_stream_index=chosen_audio.index if chosen_audio else None,
+        raw_probe={"backend": "pyav"},
+    )
+
+
 def probe_media(
     asset: Path | str | dict[str, Any],
     stream_selection: StreamSelectionConfig | dict[str, Any] | None = None,
     tools: dict[str, str] | None = None,
     timeout_seconds: float = 30.0,
 ) -> ProbeResult:
-    """Probe media container and streams using ffprobe."""
+    """Probe media container and streams using ffprobe, with PyAV fallback if ffprobe is not on PATH."""
     if isinstance(asset, (Path, str)):
         media_path = Path(asset).resolve()
         expected_hash = None
@@ -130,6 +237,7 @@ def probe_media(
     else:
         raise ProbeError("Invalid stream_selection specification")
 
+    explicit_ffprobe = tools is not None and "ffprobe" in tools
     ffprobe_bin = (tools or {}).get("ffprobe", "ffprobe")
     cmd = [
         ffprobe_bin,
@@ -150,6 +258,10 @@ def probe_media(
         )
     except subprocess.TimeoutExpired as exc:
         raise ProbeTimeoutError(f"ffprobe timed out after {timeout_seconds}s for {media_path.name}") from exc
+    except FileNotFoundError as exc:
+        if not explicit_ffprobe:
+            return _probe_media_via_pyav(media_path, actual_hash, sel)
+        raise ProbeError(f"Failed to execute ffprobe binary '{ffprobe_bin}': {exc}") from exc
     except OSError as exc:
         raise ProbeError(f"Failed to execute ffprobe binary '{ffprobe_bin}': {exc}") from exc
 

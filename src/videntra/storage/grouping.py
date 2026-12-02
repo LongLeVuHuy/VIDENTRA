@@ -11,6 +11,7 @@ from __future__ import annotations
 import difflib
 from typing import Any, Sequence
 from videntra.evidence.normalize import normalize_text, fold_diacritics
+from videntra.ocr.detection import box_2d_iou
 
 
 def text_similarity(s1: str, s2: str) -> float:
@@ -22,18 +23,6 @@ def text_similarity(s1: str, s2: str) -> float:
     if not f1 or not f2:
         return 0.0
     return difflib.SequenceMatcher(None, f1, f2).ratio()
-
-
-def box_2d_iou(b1: tuple[float, float, float, float], b2: tuple[float, float, float, float]) -> float:
-    ix1 = max(b1[0], b2[0])
-    iy1 = max(b1[1], b2[1])
-    ix2 = min(b1[2], b2[2])
-    iy2 = min(b1[3], b2[3])
-    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-    a1 = max(0.0, b1[2] - b1[0]) * max(0.0, b1[3] - b1[1])
-    a2 = max(0.0, b2[2] - b2[0]) * max(0.0, b2[3] - b2[1])
-    union = a1 + a2 - inter
-    return inter / union if union > 0 else 0.0
 
 
 class OCREvidenceGrouper:

@@ -113,17 +113,6 @@ def _read_jsonl_gz(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _atomic_write_via_temp(target: Path, writer_fn) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f"{target.name}.tmp.{os.getpid()}")
-    try:
-        writer_fn(tmp)
-        os.replace(tmp, target)
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-
-
 def _probe_via_pyav(video_path: Path) -> tuple[ProbeResult, float, int]:
     """Probe media stream metadata directly using PyAV without spawning ffprobe."""
     resolved = video_path.resolve()

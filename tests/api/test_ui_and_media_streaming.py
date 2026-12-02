@@ -106,6 +106,22 @@ def test_inspector_layout_prevents_video_shrinking_and_has_upgrades(media_client
     assert "evidenceFilterTabs" in html
     assert "setEvidenceFilter" in html
 
+    # VBS/HCMC Workstation upgrades
+    for token in (
+        "healthTelemetryStrip",
+        "quickSampleRow",
+        "leanVpgChk",
+        "gridDensityControls",
+        "shortlistTray",
+        "latencyBreakdownBar",
+        "exportTrakeBtn",
+        "aic_trake",
+        "cycleCandidate",
+        "IBM Plex Sans",
+        "JetBrains Mono",
+    ):
+        assert token in html
+
 
 def test_media_streaming_content_types_and_headers(media_client):
     client, payloads = media_client

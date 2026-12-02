@@ -1,0 +1,1360 @@
+"""Axial Cross-Modal `(K × M)` Video Paragraph Grounding Transformer (`CrossModalVPGTransformer`).
+
+Combines:
+- Decoupled multi-backbone visual/text adapters & query-conditioned gating (FDAP, TMM 2026)
+- Hierarchical paragraph discourse modulation (HSCNet, CVPR 2023)
+- Dense `(K × M)` cross-modal event-time grid with clause competition, rising/falling edges & axial BiGRU/Transformer
+- Continuous PTS boundary-aligned parallel regression without center-pull bias (PRVG, BAM-DETR, Sim-DETR)
+- Optional 2D span emission head for Hybrid Axial-VPG + Soft-Overlap DP decoding
+- Full-chain soft-min GIoU & order-margin losses + GIRL-DETR RL post-training
+- Dual-task video-paragraph match head for grounding-reinforced reranking (DMR-JRG)
+"""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from videntra.retrieval.alignment import (
+    EventChainLocalizationResult,
+    EventSpanPrediction,
+)
+
+RELATION_TO_ID: dict[str, int] = {
+    "start": 0,
+    "before": 1,
+    "after": 2,
+    "simultaneous": 3,
+}
+
+
+def _sinusoidal_pe_1d(pos: torch.Tensor, dim: int) -> torch.Tensor:
+    """Compute sinusoidal positional encoding for arbitrary continuous positions `(...,)`."""
+    half = dim // 2
+    if half == 0:
+        return pos.unsqueeze(-1).expand(*pos.shape, dim)
+    freqs = torch.exp(
+        -math.log(10000.0) * torch.arange(half, device=pos.device, dtype=pos.dtype) / max(1, half)
+    )
+    angles = pos.unsqueeze(-1) * freqs * (2.0 * math.pi)
+    emb = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+    if emb.shape[-1] < dim:
+        emb = F.pad(emb, (0, dim - emb.shape[-1]))
+    return emb
+
+
+def _compute_voronoi_dtau(tau: torch.Tensor) -> torch.Tensor:
+    """Compute normalized Voronoi interval widths `dtau` for `tau` shape `(B, M)`."""
+    b_sz, m_v = tau.shape
+    if m_v <= 1:
+        return torch.ones_like(tau)
+    mids = 0.5 * (tau[:, :-1] + tau[:, 1:])
+    zeros = torch.zeros((b_sz, 1), device=tau.device, dtype=tau.dtype)
+    ones = torch.ones((b_sz, 1), device=tau.device, dtype=tau.dtype)
+    le = torch.cat([zeros, mids], dim=1)
+    re = torch.cat([mids, ones], dim=1)
+    return torch.clamp(re - le, min=1e-4, max=1.0)
+
+
+def _compute_multiscale_jumps(v_emb: torch.Tensor) -> torch.Tensor:
+    """Compute 1-step & 2-step cosine visual boundary jumps `(B, M, 4)`."""
+    b_sz, m_v, _ = v_emb.shape
+    v_n = F.normalize(v_emb, dim=-1)
+    jumps = torch.zeros((b_sz, m_v, 4), device=v_emb.device, dtype=v_emb.dtype)
+    if m_v >= 2:
+        d1 = 1.0 - torch.sum(v_n[:, 1:] * v_n[:, :-1], dim=-1)
+        jumps[:, 1:, 0] = d1
+        jumps[:, :-1, 1] = d1
+    if m_v >= 3:
+        d2 = 1.0 - torch.sum(v_n[:, 2:] * v_n[:, :-2], dim=-1)
+        jumps[:, 2:, 2] = d2
+        jumps[:, :-2, 3] = d2
+    return jumps
+
+
+class _MultiScaleTemporalBlock(nn.Module):
+    """Residual multi-scale depthwise-separable Conv1d temporal encoder."""
+
+    def __init__(self, d_model: int, dropout: float = 0.15) -> None:
+        super().__init__()
+        self.c3 = nn.Conv1d(d_model, d_model, kernel_size=3, padding=1, groups=d_model)
+        self.c5 = nn.Conv1d(d_model, d_model, kernel_size=5, padding=2, groups=d_model)
+        self.c9 = nn.Conv1d(d_model, d_model, kernel_size=9, padding=4, groups=d_model)
+        self.proj = nn.Linear(d_model * 3, d_model)
+        self.norm = nn.LayerNorm(d_model)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xt = x.transpose(1, 2)
+        h = torch.cat(
+            [F.gelu(self.c3(xt)), F.gelu(self.c5(xt)), F.gelu(self.c9(xt))],
+            dim=1,
+        ).transpose(1, 2)
+        return self.norm(x + self.drop(self.proj(h)))
+
+
+class _AxialVPGBlock(nn.Module):
+    """Axial Cross-Modal block: Temporal Multi-Scale Conv + BiGRU along `M`, then Clause Self-Attention along `K`."""
+
+    def __init__(self, d_grid: int, n_heads: int = 4, dropout: float = 0.20) -> None:
+        super().__init__()
+        self.d_grid = int(d_grid)
+        self.n_heads = int(n_heads)
+
+        # 1. Temporal axis along M (per clause k)
+        self.norm_t = nn.LayerNorm(d_grid)
+        self.ms_conv = _MultiScaleTemporalBlock(d_grid, dropout=dropout)
+        self.t_gru = nn.GRU(
+            d_grid,
+            d_grid // 2,
+            num_layers=1,
+            batch_first=True,
+            bidirectional=True,
+        )
+        self.drop_t = nn.Dropout(dropout)
+
+        # 2. Clause axis along K (per frame t) with relative clause distance bias
+        self.norm_c = nn.LayerNorm(d_grid)
+        self.clause_attn = nn.MultiheadAttention(d_grid, n_heads, dropout=dropout, batch_first=True)
+        self.rel_bias_emb = nn.Embedding(33, n_heads)
+        self.drop_c = nn.Dropout(dropout)
+
+        # 3. Pointwise FFN
+        self.norm_ffn = nn.LayerNorm(d_grid)
+        self.ffn = nn.Sequential(
+            nn.Linear(d_grid, d_grid * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_grid * 2, d_grid),
+            nn.Dropout(dropout),
+        )
+
+    def forward(
+        self,
+        g: torch.Tensor,
+        rel_attn_bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Transform grid `g` of shape `(B, K, M, D_grid)` with optional PR-DETR `(B, H, K, K)` bias."""
+        b_sz, k_ev, m_v, d_g = g.shape
+
+        # Temporal axis: (B*K, M, D_grid)
+        gt = self.norm_t(g).reshape(b_sz * k_ev, m_v, d_g)
+        gt_conv = self.ms_conv(gt)
+        self.t_gru.flatten_parameters()
+        gt_rnn, _ = self.t_gru(gt_conv)
+        g = g + self.drop_t(gt_rnn.reshape(b_sz, k_ev, m_v, d_g))
+
+        # Clause axis: (B*M, K, D_grid)
+        gc_in = self.norm_c(g).permute(0, 2, 1, 3).reshape(b_sz * m_v, k_ev, d_g)
+        idx = torch.arange(k_ev, device=g.device)
+        rel_idx = torch.clamp(idx[:, None] - idx[None, :], -16, 16) + 16
+        attn_bias = self.rel_bias_emb(rel_idx).permute(2, 0, 1).unsqueeze(0).expand(b_sz * m_v, -1, -1, -1)
+        if rel_attn_bias is not None:
+            pair_b = rel_attn_bias.unsqueeze(1).expand(b_sz, m_v, self.n_heads, k_ev, k_ev).reshape(
+                b_sz * m_v, self.n_heads, k_ev, k_ev
+            )
+            attn_bias = attn_bias + pair_b.to(dtype=attn_bias.dtype)
+        attn_bias_flat = attn_bias.reshape(b_sz * m_v * self.n_heads, k_ev, k_ev)
+        gc_out, _ = self.clause_attn(gc_in, gc_in, gc_in, attn_mask=attn_bias_flat, need_weights=False)
+        gc_out = gc_out.reshape(b_sz, m_v, k_ev, d_g).permute(0, 2, 1, 3)
+        g = g + self.drop_c(gc_out)
+
+        # FFN
+        g = g + self.ffn(self.norm_ffn(g))
+        return g
+
+
+def _compute_pairwise_relation_prior(ref_spans: torch.Tensor, t_ctx: torch.Tensor) -> torch.Tensor:
+    """Compute 6 PR-DETR geometric + semantic pairwise features `(B, K, K, 6)` from layer spans."""
+    sp = ref_spans.detach().float()
+    si, ei = sp[:, :, 0:1], sp[:, :, 1:2]  # (B, K, 1)
+    sj, ej = sp[:, :, 0].unsqueeze(1), sp[:, :, 1].unsqueeze(1)  # (B, 1, K)
+
+    inter = torch.minimum(ei, ej) - torch.maximum(si, sj)
+    enclosing = torch.clamp(torch.maximum(ei, ej) - torch.minimum(si, sj), min=1e-4)
+    loc_corr = 1.0 + inter / enclosing
+
+    dur_i = torch.clamp(ei - si, min=1e-4)
+    dur_j = torch.clamp(ej - sj, min=1e-4)
+    ov_ratio = torch.clamp(inter, min=0.0) / torch.minimum(dur_i, dur_j)
+    signed_gap = sj - ei
+    center_diff = 0.5 * (sj + ej) - 0.5 * (si + ei)
+    log_dur_ratio = torch.log(dur_j / dur_i)
+
+    t_norm = F.normalize(t_ctx.detach().float(), dim=-1)
+    text_sim = torch.bmm(t_norm, t_norm.transpose(1, 2))
+    return torch.stack([loc_corr, ov_ratio, signed_gap, center_diff, log_dur_ratio, text_sim], dim=-1)
+
+
+def _peak_anchored_boundary_prob(logits: torch.Tensor, radius: int) -> torch.Tensor:
+    """Compute local-window softmax around peak logit `t* = argmax(logits)` in float32."""
+    logits_f = logits.float()
+    if radius <= 0:
+        return F.softmax(logits_f, dim=-1).to(logits.dtype)
+    m_v = logits_f.shape[-1]
+    peak_idx = logits_f.argmax(dim=-1, keepdim=True)
+    idx = torch.arange(m_v, device=logits.device).view(1, 1, m_v)
+    in_win = (idx - peak_idx).abs() <= int(radius)
+    masked = logits_f.masked_fill(~in_win, -1e4)
+    return F.softmax(masked, dim=-1).to(logits.dtype)
+
+
+def _build_adapter(in_dim: int, d_model: int, dropout: float, bottleneck: int) -> nn.Sequential:
+    if bottleneck > 0:
+        return nn.Sequential(
+            nn.Linear(in_dim, bottleneck),
+            nn.LayerNorm(bottleneck),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(bottleneck, d_model),
+            nn.LayerNorm(d_model),
+        )
+    return nn.Sequential(
+        nn.Linear(in_dim, d_model),
+        nn.LayerNorm(d_model),
+        nn.GELU(),
+        nn.Dropout(dropout),
+    )
+
+
+class CrossModalVPGTransformer(nn.Module):
+    """Axial Cross-Modal `(K × M)` Transformer for Video Paragraph Grounding & Reranking."""
+
+    def __init__(
+        self,
+        backbone_dims: Mapping[str, int],
+        *,
+        d_model: int = 192,
+        d_grid: int = 128,
+        n_heads: int = 8,
+        n_enc_layers: int = 2,
+        n_dec_layers: int = 3,
+        dropout: float = 0.22,
+        min_span_dur: float = 0.015,
+        adapter_bottleneck: int = 0,
+        peak_window_radius: int = 0,
+        use_relation_prior: bool = False,
+    ) -> None:
+        super().__init__()
+        if not backbone_dims:
+            raise ValueError("backbone_dims must be non-empty")
+        self.backbone_names = tuple(sorted(backbone_dims.keys()))
+        self.backbone_dims = {b: int(backbone_dims[b]) for b in self.backbone_names}
+        self.d_model = int(d_model)
+        self.d_grid = int(d_grid)
+        self.n_heads = int(n_heads)
+        self.n_enc_layers = int(n_enc_layers)
+        self.n_dec_layers = int(n_dec_layers)
+        self.dropout_p = float(dropout)
+        self.min_span_dur = float(min_span_dur)
+        self.adapter_bottleneck = int(adapter_bottleneck)
+        self.peak_window_radius = int(peak_window_radius)
+        self.use_relation_prior = bool(use_relation_prior)
+
+        n_bb = len(self.backbone_names)
+
+        # 1. Decoupled per-backbone visual & textual adapters (FDAP)
+        self.v_adapters = nn.ModuleDict({
+            b: _build_adapter(self.backbone_dims[b], d_model, dropout, self.adapter_bottleneck)
+            for b in self.backbone_names
+        })
+        self.t_adapters = nn.ModuleDict({
+            b: _build_adapter(self.backbone_dims[b], d_model, dropout, self.adapter_bottleneck)
+            for b in self.backbone_names
+        })
+        self.bb_gate = nn.Sequential(
+            nn.Linear(d_model * n_bb, max(64, d_model // 2)),
+            nn.GELU(),
+            nn.Linear(max(64, d_model // 2), n_bb),
+        )
+
+        # 2. Visual temporal encoder with continuous PTS + boundary jumps
+        self.vis_pos_proj = nn.Sequential(
+            nn.Linear(32 + 7, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+        )
+        self.ms_temporal = _MultiScaleTemporalBlock(d_model, dropout=dropout)
+        vis_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=n_heads,
+            dim_feedforward=d_model * 2,
+            dropout=dropout,
+            batch_first=True,
+            activation="gelu",
+            norm_first=True,
+        )
+        self.vis_encoder = nn.TransformerEncoder(vis_layer, num_layers=n_enc_layers, enable_nested_tensor=False)
+
+        # 3. Hierarchical paragraph discourse encoder (HSCNet)
+        self.clause_meta_proj = nn.Sequential(
+            nn.Linear(32 + 7, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+        )
+        txt_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=n_heads,
+            dim_feedforward=d_model * 2,
+            dropout=dropout,
+            batch_first=True,
+            activation="gelu",
+            norm_first=True,
+        )
+        self.discourse_encoder = nn.TransformerEncoder(txt_layer, num_layers=2, enable_nested_tensor=False)
+        self.film_proj = nn.Linear(d_model, d_model * 2)
+
+        # 4. Dense (K x M) Cross-Modal Grid Construction
+        self.grid_v_proj = nn.Linear(d_model, d_grid)
+        self.grid_t_proj = nn.Linear(d_model, d_grid)
+        self.grid_hadamard_norm = nn.LayerNorm(d_grid)
+
+        n_sim_meta = 3 * n_bb + 21
+        self.sim_meta_proj = nn.Sequential(
+            nn.Linear(n_sim_meta, d_grid),
+            nn.LayerNorm(d_grid),
+            nn.GELU(),
+            nn.Dropout(dropout * 0.5),
+        )
+        self.grid_fuse = nn.Sequential(
+            nn.Linear(d_grid * 2, d_grid),
+            nn.LayerNorm(d_grid),
+            nn.GELU(),
+        )
+
+        # 5. Axial Cross-Modal Interaction Blocks
+        grid_heads = max(2, min(4, d_grid // 32))
+        self.axial_blocks = nn.ModuleList([
+            _AxialVPGBlock(d_grid, n_heads=grid_heads, dropout=dropout)
+            for _ in range(n_dec_layers)
+        ])
+        if self.use_relation_prior:
+            hid_rel = max(16, grid_heads * 4)
+            self.rel_prior_proj: nn.Sequential | None = nn.Sequential(
+                nn.Linear(6, hid_rel),
+                nn.GELU(),
+                nn.Linear(hid_rel, grid_heads),
+            )
+            nn.init.zeros_(self.rel_prior_proj[-1].weight)
+            nn.init.zeros_(self.rel_prior_proj[-1].bias)
+        else:
+            self.rel_prior_proj = None
+
+        # 6. Boundary-Aligned Frame Head: [inside_logit, start_logit, end_logit] (no center-pull bias!)
+        self.frame_head = nn.Sequential(
+            nn.Linear(d_grid, d_grid // 2),
+            nn.GELU(),
+            nn.Dropout(dropout * 0.5),
+            nn.Linear(d_grid // 2, 3),
+        )
+        self.t_ctx_to_grid = nn.Linear(d_model, d_grid)
+        self.offset_head = nn.Sequential(
+            nn.Linear(d_grid * 2 + 2, d_grid // 2),
+            nn.GELU(),
+            nn.Dropout(dropout * 0.5),
+            nn.Linear(d_grid // 2, 2),
+        )
+        nn.init.zeros_(self.offset_head[-1].weight)
+        nn.init.zeros_(self.offset_head[-1].bias)
+
+        # 7. Optional 2D span head for Hybrid Axial-VPG + Soft-Overlap DP
+        self.span2d_a_proj = nn.Linear(d_grid, 48)
+        self.span2d_b_proj = nn.Linear(d_grid, 48)
+        self.span2d_in_proj = nn.Linear(d_grid, 48)
+        self.span2d_pos_proj = nn.Linear(4, 48)
+        self.span2d_head = nn.Sequential(
+            nn.GELU(),
+            nn.Linear(48, 32),
+            nn.GELU(),
+            nn.Linear(32, 2),  # [tiou_logit, p05_logit]
+        )
+
+        # 8. DMR-JRG Video-Paragraph Match Confidence Head
+        self.match_head = nn.Sequential(
+            nn.Linear(d_grid + d_model * 2 + 4, d_grid // 2),
+            nn.GELU(),
+            nn.Dropout(dropout * 0.5),
+            nn.Linear(d_grid // 2, 1),
+        )
+
+    def encode_and_decode(
+        self,
+        *,
+        frame_embs: Mapping[str, torch.Tensor],
+        clause_embs: Mapping[str, torch.Tensor],
+        pts_sec: torch.Tensor,
+        duration_sec: torch.Tensor,
+        word_shares: torch.Tensor | None = None,
+        rel_ids: torch.Tensor | None = None,
+        backbone_drop_mask: torch.Tensor | None = None,
+    ) -> dict[str, Any]:
+        """Run decoupled cross-modal encoding, axial `(K × M)` interaction, and continuous boundary regression."""
+        first_b = next(b for b in self.backbone_names if b in frame_embs)
+        b_sz, m_v, _ = frame_embs[first_b].shape
+        k_ev = clause_embs[first_b].shape[1]
+        device = pts_sec.device
+        dtype = frame_embs[first_b].dtype
+
+        dur = torch.clamp(duration_sec.to(device=device, dtype=dtype), min=1.0).view(b_sz, 1)
+        tau = torch.clamp(pts_sec.to(device=device, dtype=dtype) / dur, 0.0, 1.0)  # (B, M)
+        dtau = _compute_voronoi_dtau(tau)
+
+        v_proj_list: list[torch.Tensor] = []
+        t_proj_list: list[torch.Tensor] = []
+        sim_z_list: list[torch.Tensor] = []
+        sim_raw_list: list[torch.Tensor] = []
+        sim_col_list: list[torch.Tensor] = []
+        jumps_accum = torch.zeros((b_sz, m_v, 4), device=device, dtype=dtype)
+        active_cnt = 0.0
+
+        for idx_b, b in enumerate(self.backbone_names):
+            if b in frame_embs and b in clause_embs:
+                v_raw = F.normalize(frame_embs[b].to(device=device, dtype=dtype), dim=-1)
+                t_raw = F.normalize(clause_embs[b].to(device=device, dtype=dtype), dim=-1)
+                s_raw = torch.einsum("bkd,bmd->bkm", t_raw, v_raw)
+                mu = s_raw.mean(dim=-1, keepdim=True)
+                sd = torch.clamp(s_raw.std(dim=-1, keepdim=True, unbiased=False), min=1e-4)
+                s_z = (s_raw - mu) / sd
+                s_col = F.softmax(s_z * 2.0, dim=1)
+                vp = self.v_adapters[b](v_raw)
+                tp = self.t_adapters[b](t_raw)
+                jumps_accum = jumps_accum + _compute_multiscale_jumps(v_raw)
+                active_cnt += 1.0
+            else:
+                vp = torch.zeros((b_sz, m_v, self.d_model), device=device, dtype=dtype)
+                tp = torch.zeros((b_sz, k_ev, self.d_model), device=device, dtype=dtype)
+                s_z = torch.zeros((b_sz, k_ev, m_v), device=device, dtype=dtype)
+                s_raw = torch.zeros((b_sz, k_ev, m_v), device=device, dtype=dtype)
+                s_col = torch.zeros((b_sz, k_ev, m_v), device=device, dtype=dtype)
+
+            if backbone_drop_mask is not None:
+                m_b = backbone_drop_mask[:, idx_b].view(b_sz, 1, 1).to(dtype=dtype)
+                vp = vp * m_b
+                tp = tp * m_b
+                s_z = s_z * m_b
+                s_raw = s_raw * m_b
+                s_col = s_col * m_b
+
+            v_proj_list.append(vp)
+            t_proj_list.append(tp)
+            sim_z_list.append(s_z)
+            sim_raw_list.append(s_raw)
+            sim_col_list.append(s_col)
+
+        # Query-conditioned backbone gating (FDAP)
+        t_cat = torch.cat(t_proj_list, dim=-1)
+        bb_weights = F.softmax(self.bb_gate(t_cat), dim=-1)  # (B, K, N_bb)
+        v_stack = torch.stack(v_proj_list, dim=-2)
+        t_stack = torch.stack(t_proj_list, dim=-2)
+        w_vid = bb_weights.mean(dim=1).view(b_sz, 1, len(self.backbone_names), 1)
+        v_fused = torch.sum(v_stack * w_vid, dim=-2)
+        t_fused = torch.sum(t_stack * bb_weights.unsqueeze(-1), dim=-2)
+
+        sim_z_stack = torch.stack(sim_z_list, dim=-1)      # (B, K, M, N_bb)
+        sim_raw_stack = torch.stack(sim_raw_list, dim=-1)  # (B, K, M, N_bb)
+        sim_col_stack = torch.stack(sim_col_list, dim=-1)  # (B, K, M, N_bb)
+        s_fused = torch.sum(sim_z_stack * bb_weights.unsqueeze(2), dim=-1)       # (B, K, M)
+        s_raw_fused = torch.sum(sim_raw_stack * bb_weights.unsqueeze(2), dim=-1) # (B, K, M)
+        s_col_fused = F.softmax(s_fused * 2.0, dim=1)
+
+        # Visual temporal encoding
+        jumps = jumps_accum / max(1.0, active_cnt)
+        log_dur = torch.log1p(dur).expand(b_sz, m_v) / 6.0
+        vis_meta = torch.cat(
+            [
+                _sinusoidal_pe_1d(tau, 32),
+                tau.unsqueeze(-1),
+                dtau.unsqueeze(-1),
+                log_dur.unsqueeze(-1),
+                jumps,
+            ],
+            dim=-1,
+        )
+        v_enc = v_fused + self.vis_pos_proj(vis_meta)
+        v_enc = self.ms_temporal(v_enc)
+        v_enc = self.vis_encoder(v_enc)
+
+        # Hierarchical paragraph discourse encoding (HSCNet)
+        p0 = t_fused.mean(dim=1, keepdim=True)
+        disc_in = torch.cat([p0, t_fused], dim=1)
+        ord_pos = torch.arange(k_ev + 1, device=device, dtype=dtype).unsqueeze(0).expand(b_sz, -1)
+        ord_k = torch.arange(k_ev, device=device, dtype=dtype).unsqueeze(0).expand(b_sz, -1) / max(1.0, float(k_ev - 1))
+        ord_norm = torch.cat([torch.zeros((b_sz, 1), device=device, dtype=dtype), ord_k], dim=1)
+        inv_k = torch.full((b_sz, k_ev + 1, 1), 1.0 / max(1.0, float(k_ev)), device=device, dtype=dtype)
+        if word_shares is None:
+            ws = torch.full((b_sz, k_ev), 1.0 / max(1.0, float(k_ev)), device=device, dtype=dtype)
+        else:
+            ws = word_shares.to(device=device, dtype=dtype)
+        ws_full = torch.cat([torch.ones((b_sz, 1), device=device, dtype=dtype), ws], dim=1)
+        if rel_ids is None:
+            r_oh = torch.zeros((b_sz, k_ev + 1, 4), device=device, dtype=dtype)
+            r_oh[:, 1, 0] = 1.0
+            if k_ev > 1:
+                r_oh[:, 2:, 1] = 1.0
+        else:
+            r_oh_c = F.one_hot(torch.clamp(rel_ids.to(device=device), 0, 3), num_classes=4).to(dtype=dtype)
+            r_oh = torch.cat([torch.zeros((b_sz, 1, 4), device=device, dtype=dtype), r_oh_c], dim=1)
+
+        clause_meta = torch.cat(
+            [
+                _sinusoidal_pe_1d(ord_pos / max(1.0, float(k_ev)), 32),
+                ord_norm.unsqueeze(-1),
+                inv_k,
+                ws_full.unsqueeze(-1),
+                r_oh,
+            ],
+            dim=-1,
+        )
+        disc_out = self.discourse_encoder(disc_in + self.clause_meta_proj(clause_meta))
+        p0_ctx = disc_out[:, :1, :]
+        t_ctx = disc_out[:, 1:, :]
+
+        # FiLM conditioning
+        gamma, beta = self.film_proj(p0_ctx).chunk(2, dim=-1)
+        v_mod = v_enc * (1.0 + 0.5 * torch.tanh(gamma)) + beta  # (B, M, D)
+
+        # Build dense (B, K, M, D_grid) cross-modal interaction grid
+        gv = self.grid_v_proj(v_mod).unsqueeze(1)  # (B, 1, M, D_g)
+        gt = self.grid_t_proj(t_ctx).unsqueeze(2)  # (B, K, 1, D_g)
+        hadamard = self.grid_hadamard_norm(gv * gt)
+
+        # Clause competition & rising/falling semantic edge channels
+        if k_ev > 1:
+            eye_k = torch.eye(k_ev, device=device, dtype=dtype).view(1, k_ev, k_ev, 1)
+            s_other_max = (s_fused.unsqueeze(1) - 1e4 * eye_k).max(dim=2).values  # (B, K, M)
+            clause_margin = s_fused - s_other_max
+            prev_diff = F.pad(s_fused[:, 1:] - s_fused[:, :-1], (0, 0, 1, 0))
+            next_diff = F.pad(s_fused[:, :-1] - s_fused[:, 1:], (0, 0, 0, 1))
+        else:
+            clause_margin = torch.zeros_like(s_fused)
+            prev_diff = torch.zeros_like(s_fused)
+            next_diff = torch.zeros_like(s_fused)
+
+        rise_1 = F.pad(s_fused[:, :, 1:] - s_fused[:, :, :-1], (1, 0)) if m_v >= 2 else torch.zeros_like(s_fused)
+        fall_1 = F.pad(s_fused[:, :, :-1] - s_fused[:, :, 1:], (0, 1)) if m_v >= 2 else torch.zeros_like(s_fused)
+        rise_2 = F.pad(s_fused[:, :, 2:] - s_fused[:, :, :-2], (2, 0)) if m_v >= 3 else torch.zeros_like(s_fused)
+        fall_2 = F.pad(s_fused[:, :, :-2] - s_fused[:, :, 2:], (0, 2)) if m_v >= 3 else torch.zeros_like(s_fused)
+
+        cum_mass = torch.cumsum(F.softmax(s_fused * 2.0, dim=-1), dim=-1)
+        tau_bk = tau.unsqueeze(1).expand(b_sz, k_ev, m_v)
+        dtau_bk = dtau.unsqueeze(1).expand(b_sz, k_ev, m_v)
+        jumps_bk = jumps.unsqueeze(1).expand(b_sz, k_ev, m_v, 4)
+        k_rel_bk = ord_k.unsqueeze(-1).expand(b_sz, k_ev, m_v)
+        inv_k_bk = torch.full((b_sz, k_ev, m_v), 1.0 / max(1.0, float(k_ev)), device=device, dtype=dtype)
+        prior_c = ((torch.arange(k_ev, device=device, dtype=dtype) + 0.5) / max(1.0, float(k_ev))).view(1, k_ev, 1)
+        tau_dev = tau_bk - prior_c
+        ws_bk = ws.unsqueeze(-1).expand(b_sz, k_ev, m_v)
+
+        sim_meta = torch.cat(
+            [
+                sim_raw_stack,
+                sim_z_stack,
+                sim_col_stack,
+                torch.stack(
+                    [
+                        s_fused,
+                        s_raw_fused,
+                        s_col_fused,
+                        clause_margin,
+                        prev_diff,
+                        next_diff,
+                        rise_1,
+                        fall_1,
+                        rise_2,
+                        fall_2,
+                        cum_mass,
+                        tau_bk,
+                        dtau_bk,
+                        k_rel_bk,
+                        inv_k_bk,
+                        tau_dev,
+                        ws_bk,
+                    ],
+                    dim=-1,
+                ),
+                jumps_bk,
+            ],
+            dim=-1,
+        )
+        g = self.grid_fuse(torch.cat([hadamard, self.sim_meta_proj(sim_meta)], dim=-1))
+
+        t_ctx_g = self.t_ctx_to_grid(t_ctx)
+        layer_spans: list[torch.Tensor] = []
+        attn_maps: list[torch.Tensor] = []
+        inside_logits_last = torch.zeros((b_sz, k_ev, m_v), device=device, dtype=dtype)
+        p_start = torch.full((b_sz, k_ev, m_v), 1.0 / max(1, m_v), device=device, dtype=dtype)
+        p_end = p_start
+        p_start_global = p_start
+        p_end_global = p_end
+        ref_spans = torch.zeros((b_sz, k_ev, 2), device=device, dtype=dtype)
+
+        for l_idx, blk in enumerate(self.axial_blocks):
+            rel_bias = None
+            if self.rel_prior_proj is not None and l_idx > 0:
+                rel_feat = _compute_pairwise_relation_prior(ref_spans, t_ctx).to(dtype=g.dtype)
+                rel_bias = self.rel_prior_proj(rel_feat).permute(0, 3, 1, 2)  # (B, H_grid, K, K)
+            g = blk(g, rel_attn_bias=rel_bias)
+            fr_logits = self.frame_head(g)  # (B, K, M, 3)
+            inside_logits_last = fr_logits[..., 0]
+            start_logits = fr_logits[..., 1]
+            end_logits = fr_logits[..., 2]
+
+            p_in = torch.sigmoid(inside_logits_last)
+            p_in_norm = p_in / torch.clamp(p_in.sum(dim=-1, keepdim=True), min=1e-6)
+            attn_maps.append(p_in_norm)
+
+            p_start_global = F.softmax(start_logits.float(), dim=-1).to(dtype)
+            p_end_global = F.softmax(end_logits.float(), dim=-1).to(dtype)
+            p_start = _peak_anchored_boundary_prob(start_logits, self.peak_window_radius)
+            p_end = _peak_anchored_boundary_prob(end_logits, self.peak_window_radius)
+            s_base = torch.sum(p_start * tau.unsqueeze(1), dim=-1)
+            e_base = torch.sum(p_end * tau.unsqueeze(1), dim=-1)
+
+            g_in_pool = torch.einsum("bkm,bkmd->bkd", p_in_norm, g)
+            delta = 0.15 * torch.tanh(
+                self.offset_head(torch.cat([g_in_pool, t_ctx_g, s_base.unsqueeze(-1), e_base.unsqueeze(-1)], dim=-1))
+            )
+            s_pred = torch.clamp(s_base + delta[..., 0], 0.0, 1.0 - self.min_span_dur)
+            e_pred = torch.clamp(
+                torch.maximum(s_pred + self.min_span_dur, e_base + delta[..., 1]),
+                self.min_span_dur,
+                1.0,
+            )
+            ref_spans = torch.stack([s_pred, e_pred], dim=-1)
+            layer_spans.append(ref_spans)
+
+        # Video-paragraph match confidence head (DMR-JRG)
+        s_fin = ref_spans[:, :, 0:1]
+        e_fin = ref_spans[:, :, 1:2]
+        inside_soft = torch.sigmoid(25.0 * (tau.unsqueeze(1) - s_fin)) * torch.sigmoid(25.0 * (e_fin - tau.unsqueeze(1)))
+        inside_norm = inside_soft / torch.clamp(inside_soft.sum(dim=-1, keepdim=True), min=1e-6)
+        outside_soft = 1.0 - inside_soft
+        outside_norm = outside_soft / torch.clamp(outside_soft.sum(dim=-1, keepdim=True), min=1e-6)
+
+        v_in = torch.einsum("bkm,bmd->bkd", inside_norm, v_mod)
+        g_in = torch.einsum("bkm,bkmd->bkd", inside_norm, g)
+        raw_in = torch.sum(inside_norm * s_raw_fused, dim=-1, keepdim=True)
+        raw_out = torch.sum(outside_norm * s_raw_fused, dim=-1, keepdim=True)
+        z_in = torch.sum(inside_norm * s_fused, dim=-1, keepdim=True)
+        dur_pred = e_fin - s_fin
+
+        match_feats = torch.cat(
+            [g_in, t_ctx, v_in, raw_in, raw_in - raw_out, z_in, dur_pred],
+            dim=-1,
+        )
+        clause_match_logits = self.match_head(match_feats).squeeze(-1)
+        video_match_logit = 0.65 * clause_match_logits.mean(dim=-1) + 0.35 * clause_match_logits.min(dim=-1).values
+
+        # ABRR boundary sharpness precision: 1 - mean normalized entropy of start & end distributions
+        log_m = float(np.log(max(2, m_v)))
+        ps_f = torch.clamp(p_start_global.float(), min=1e-6)
+        pe_f = torch.clamp(p_end_global.float(), min=1e-6)
+        ent_s = -(ps_f * torch.log(ps_f)).sum(dim=-1) / log_m
+        ent_e = -(pe_f * torch.log(pe_f)).sum(dim=-1) / log_m
+        boundary_precision = torch.clamp(1.0 - 0.5 * (ent_s + ent_e), 0.0, 1.0).mean(dim=-1)
+
+        return {
+            "pred_spans": ref_spans,
+            "layer_spans": layer_spans,
+            "p_start": p_start,
+            "p_end": p_end,
+            "p_start_global": p_start_global,
+            "p_end_global": p_end_global,
+            "inside_logits": inside_logits_last,
+            "attn_maps": attn_maps,
+            "grid": g,
+            "tau": tau,
+            "clause_match_logits": clause_match_logits,
+            "video_match_logit": video_match_logit,
+            "boundary_precision": boundary_precision,
+        }
+
+    def predict_2d_span_maps(
+        self,
+        grid: torch.Tensor,
+        tau: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute factored 2D upper-triangular `[tiou_logit, p05_logit]` over `(B, K, S)` from final grid `G`."""
+        b_sz, k_ev, m_v, _ = grid.shape
+        ta_np, tb_np = np.triu_indices(m_v)
+        ta = torch.from_numpy(ta_np).long().to(grid.device)
+        tb = torch.from_numpy(tb_np).long().to(grid.device)
+        cnt = torch.clamp((tb - ta + 1).to(dtype=grid.dtype), min=1.0).view(1, 1, -1, 1)
+
+        ga = self.span2d_a_proj(grid)[:, :, ta, :]
+        gb = self.span2d_b_proj(grid)[:, :, tb, :]
+        g_p = self.span2d_in_proj(grid)
+        csum = torch.cat([torch.zeros((b_sz, k_ev, 1, 48), device=grid.device, dtype=grid.dtype), torch.cumsum(g_p, dim=2)], dim=2)
+        g_in = (csum[:, :, tb + 1, :] - csum[:, :, ta, :]) / cnt
+
+        tau_a = tau[:, ta]
+        tau_b = tau[:, tb]
+        dur_ab = torch.clamp(tau_b - tau_a, min=1e-4)
+        pos4 = torch.stack([tau_a, tau_b, dur_ab, torch.log1p(dur_ab * 10.0) / 2.4], dim=-1).unsqueeze(1)
+        h = ga + gb + g_in + self.span2d_pos_proj(pos4)
+        out2d = self.span2d_head(h)
+        return out2d[..., 0], out2d[..., 1], ta, tb
+
+    def forward(
+        self,
+        *,
+        frame_embs: Mapping[str, torch.Tensor],
+        clause_embs: Mapping[str, torch.Tensor],
+        pts_sec: torch.Tensor,
+        duration_sec: torch.Tensor,
+        word_shares: torch.Tensor | None = None,
+        rel_ids: torch.Tensor | None = None,
+        backbone_drop_mask: torch.Tensor | None = None,
+    ) -> dict[str, Any]:
+        return self.encode_and_decode(
+            frame_embs=frame_embs,
+            clause_embs=clause_embs,
+            pts_sec=pts_sec,
+            duration_sec=duration_sec,
+            word_shares=word_shares,
+            rel_ids=rel_ids,
+            backbone_drop_mask=backbone_drop_mask,
+        )
+
+
+def compute_1d_giou_loss(
+    pred_spans: torch.Tensor,
+    gt_spans: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute mean 1D Generalized IoU loss and per-clause tIoU `(B, K)`."""
+    ps, pe = pred_spans[..., 0], pred_spans[..., 1]
+    gs, ge = gt_spans[..., 0], gt_spans[..., 1]
+
+    inter = torch.clamp(torch.minimum(pe, ge) - torch.maximum(ps, gs), min=0.0)
+    dur_p = torch.clamp(pe - ps, min=1e-6)
+    dur_g = torch.clamp(ge - gs, min=1e-6)
+    union = torch.clamp(dur_p + dur_g - inter, min=1e-6)
+    iou = inter / union
+    enclosing = torch.clamp(torch.maximum(pe, ge) - torch.minimum(ps, gs), min=1e-6)
+    giou = iou - (enclosing - union) / enclosing
+    loss = (1.0 - giou).mean()
+    return loss, iou
+
+
+def compute_1d_wasserstein_distance(
+    pred_spans: torch.Tensor,
+    gt_spans: torch.Tensor,
+) -> torch.Tensor:
+    """Exact 1D W1 distance between uniform distributions on `[s, e]` and `[g_s, g_e]` (TimeLens2)."""
+    ps = pred_spans[..., 0].float()
+    pe = pred_spans[..., 1].float()
+    gs = gt_spans[..., 0].float()
+    ge = gt_spans[..., 1].float()
+    a = ps - gs
+    b = pe - ge
+    same_sign = (a * b) >= 0.0
+    w_same = 0.5 * (a.abs() + b.abs())
+    denom = torch.clamp((b - a).abs(), min=1e-6)
+    w_cross = (a * a + b * b) / (2.0 * denom)
+    return torch.where(same_sign, w_same, w_cross)
+
+
+def compute_temporal_wasserstein_reward(
+    pred_spans: torch.Tensor,
+    gt_spans: torch.Tensor,
+    *,
+    eps: float = 0.02,
+) -> torch.Tensor:
+    """Scale-normalized Temporal Wasserstein reward `exp(-W1 / (dur_gt + eps))` in `(0, 1]`."""
+    w1 = compute_1d_wasserstein_distance(pred_spans, gt_spans)
+    dur_g = torch.clamp(gt_spans[..., 1].float() - gt_spans[..., 0].float(), min=1e-4)
+    return torch.exp(-w1 / (dur_g + float(eps)))
+
+
+def compute_worst_clause_chain_loss(
+    pred_spans: torch.Tensor,
+    gt_spans: torch.Tensor,
+    *,
+    tau: float = 6.0,
+) -> torch.Tensor:
+    """Smooth LogSumExp soft-max over `(1 - GIoU_k)` focusing gradients on the weakest clause."""
+    ps, pe = pred_spans[..., 0], pred_spans[..., 1]
+    gs, ge = gt_spans[..., 0], gt_spans[..., 1]
+    inter = torch.clamp(torch.minimum(pe, ge) - torch.maximum(ps, gs), min=0.0)
+    dur_p = torch.clamp(pe - ps, min=1e-6)
+    dur_g = torch.clamp(ge - gs, min=1e-6)
+    union = torch.clamp(dur_p + dur_g - inter, min=1e-6)
+    iou = inter / union
+    enclosing = torch.clamp(torch.maximum(pe, ge) - torch.minimum(ps, gs), min=1e-6)
+    giou = iou - (enclosing - union) / enclosing
+    deficit = 1.0 - giou
+    soft_worst = torch.logsumexp(float(tau) * deficit, dim=-1) / float(tau)
+    return soft_worst.mean()
+
+
+def compute_order_margin_loss(
+    pred_spans: torch.Tensor,
+    gt_spans: torch.Tensor,
+    *,
+    margin: float = 0.0,
+) -> torch.Tensor:
+    """Penalize chronological order inversions on non-overlapping and start-ordered GT pairs."""
+    k_ev = pred_spans.shape[1]
+    if k_ev < 2:
+        return pred_spans.new_zeros(())
+
+    ps, pe = pred_spans[..., 0], pred_spans[..., 1]
+    gs, ge = gt_spans[..., 0], gt_spans[..., 1]
+
+    strict_mask = (ge[:, :, None] <= gs[:, None, :] + 1e-4) & (
+        (gs[:, :, None] < gs[:, None, :] - 1e-4) | (ge[:, :, None] < ge[:, None, :] - 1e-4)
+    )
+    inv_s = F.relu(ps[:, :, None] - ps[:, None, :] + float(margin))
+    inv_e = F.relu(pe[:, :, None] - pe[:, None, :] + float(margin))
+    strict_loss = (inv_s + inv_e) * strict_mask.to(pred_spans.dtype)
+
+    idx = torch.arange(k_ev, device=pred_spans.device)
+    seq_mask = (idx[:, None] < idx[None, :]).unsqueeze(0) & (gs[:, :, None] <= gs[:, None, :] + 1e-4)
+    start_loss = F.relu(ps[:, :, None] - ps[:, None, :]) * seq_mask.to(pred_spans.dtype)
+
+    denom = torch.clamp(strict_mask.sum() + seq_mask.sum(), min=1).to(pred_spans.dtype)
+    return (strict_loss.sum() + 0.5 * start_loss.sum()) / denom
+
+
+def compute_attention_alignment_loss(
+    attn_maps: Sequence[torch.Tensor],
+    p_start: torch.Tensor,
+    p_end: torch.Tensor,
+    tau: torch.Tensor,
+    gt_spans: torch.Tensor,
+    *,
+    inside_logits: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Supervise inside-span mask (`inside_logits`/`attn_maps`) and boundary distributions `(p_start, p_end)`."""
+    gs = gt_spans[..., 0:1]
+    ge = gt_spans[..., 1:2]
+    tau_k = tau.unsqueeze(1)
+
+    dur_gt = torch.clamp(ge - gs, min=0.03)
+    sigma = torch.clamp(dur_gt * 0.16, min=0.02, max=0.07)
+
+    inside_hard = ((tau_k >= gs - 0.35 * sigma) & (tau_k <= ge + 0.35 * sigma)).to(tau.dtype)
+    has_inside = inside_hard.sum(dim=-1) > 0.5
+
+    if inside_logits is not None:
+        l_in = F.binary_cross_entropy_with_logits(inside_logits, inside_hard)
+    elif attn_maps:
+        in_mass = torch.clamp((attn_maps[-1] * inside_hard).sum(dim=-1), min=1e-5, max=1.0)
+        l_in = ((-torch.log(in_mass)) * has_inside.to(tau.dtype)).sum() / torch.clamp(has_inside.sum(), min=1).to(tau.dtype)
+    else:
+        l_in = tau.new_zeros(())
+
+    tgt_s = torch.exp(-0.5 * ((tau_k - gs) / sigma) ** 2)
+    tgt_s = tgt_s / torch.clamp(tgt_s.sum(dim=-1, keepdim=True), min=1e-6)
+    tgt_e = torch.exp(-0.5 * ((tau_k - ge) / sigma) ** 2)
+    tgt_e = tgt_e / torch.clamp(tgt_e.sum(dim=-1, keepdim=True), min=1e-6)
+
+    l_bs = -(tgt_s * torch.log(torch.clamp(p_start, min=1e-6))).sum(dim=-1).mean()
+    l_be = -(tgt_e * torch.log(torch.clamp(p_end, min=1e-6))).sum(dim=-1).mean()
+    return 0.5 * l_in + 0.5 * (l_bs + l_be)
+
+
+def enforce_monotonic_start_order(
+    spans_sec: np.ndarray,
+    duration_sec: float,
+    *,
+    min_dur_sec: float = 0.5,
+) -> np.ndarray:
+    """Minimally project start timestamps via PAVA isotonic regression while preserving valid overlaps."""
+    arr = np.asarray(spans_sec, dtype=np.float64).copy()
+    k_ev = arr.shape[0]
+    dur = max(float(min_dur_sec) + 0.1, float(duration_sec))
+    if k_ev == 0:
+        return arr
+
+    arr[:, 0] = np.clip(arr[:, 0], 0.0, dur - min_dur_sec)
+    arr[:, 1] = np.clip(np.maximum(arr[:, 0] + min_dur_sec, arr[:, 1]), min_dur_sec, dur)
+    if k_ev == 1 or np.all(np.diff(arr[:, 0]) >= -1e-6):
+        return arr
+
+    durs = np.maximum(min_dur_sec, arr[:, 1] - arr[:, 0])
+    blocks: list[list[float]] = []
+    for s_val in arr[:, 0]:
+        blocks.append([float(s_val), 1.0])
+        while len(blocks) >= 2 and (blocks[-2][0] / blocks[-2][1]) > (blocks[-1][0] / blocks[-1][1]):
+            b_last = blocks.pop()
+            blocks[-1][0] += b_last[0]
+            blocks[-1][1] += b_last[1]
+
+    iso_starts = np.empty(k_ev, dtype=np.float64)
+    idx = 0
+    for s_sum, cnt in blocks:
+        val = s_sum / cnt
+        c_int = int(round(cnt))
+        iso_starts[idx : idx + c_int] = val
+        idx += c_int
+
+    iso_starts = np.clip(iso_starts, 0.0, dur - min_dur_sec)
+    arr[:, 0] = iso_starts
+    arr[:, 1] = np.clip(np.maximum(arr[:, 0] + min_dur_sec, arr[:, 0] + durs), min_dur_sec, dur)
+    return arr
+
+
+def save_vpg_checkpoint(
+    model: CrossModalVPGTransformer,
+    path: str | Path,
+    extra_meta: Mapping[str, Any] | None = None,
+) -> Path:
+    """Save `CrossModalVPGTransformer` state_dict and architecture config."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {
+        "model_type": "CrossModalVPGTransformer",
+        "backbone_dims": dict(model.backbone_dims),
+        "d_model": int(model.d_model),
+        "d_grid": int(model.d_grid),
+        "n_heads": int(model.n_heads),
+        "n_enc_layers": int(model.n_enc_layers),
+        "n_dec_layers": int(model.n_dec_layers),
+        "dropout": float(model.dropout_p),
+        "min_span_dur": float(model.min_span_dur),
+        "adapter_bottleneck": int(model.adapter_bottleneck),
+        "peak_window_radius": int(model.peak_window_radius),
+        "use_relation_prior": bool(model.use_relation_prior),
+        "state_dict": model.state_dict(),
+    }
+    if extra_meta:
+        payload["extra_meta"] = dict(extra_meta)
+    torch.save(payload, out)
+    return out
+
+
+def load_vpg_checkpoint(path: str | Path, *, device: str | torch.device = "cpu") -> CrossModalVPGTransformer:
+    """Load `CrossModalVPGTransformer` from a saved checkpoint."""
+    ckpt = torch.load(Path(path), map_location="cpu", weights_only=False)
+    model = CrossModalVPGTransformer(
+        backbone_dims=ckpt["backbone_dims"],
+        d_model=int(ckpt["d_model"]),
+        d_grid=int(ckpt.get("d_grid", 128)),
+        n_heads=int(ckpt["n_heads"]),
+        n_enc_layers=int(ckpt["n_enc_layers"]),
+        n_dec_layers=int(ckpt["n_dec_layers"]),
+        dropout=float(ckpt.get("dropout", 0.22)),
+        min_span_dur=float(ckpt.get("min_span_dur", 0.015)),
+        adapter_bottleneck=int(ckpt.get("adapter_bottleneck", 0)),
+        peak_window_radius=int(ckpt.get("peak_window_radius", 0)),
+        use_relation_prior=bool(ckpt.get("use_relation_prior", False)),
+    )
+    model.load_state_dict(ckpt["state_dict"], strict=True)
+    model.to(device)
+    model.eval()
+    return model
+
+
+class JointVPGTransformerGrounder:
+    """Inference wrapper supporting multi-seed continuous ensemble & DMR-JRG match scoring."""
+
+    def __init__(
+        self,
+        models: Sequence[CrossModalVPGTransformer],
+        *,
+        device: str | torch.device = "cpu",
+        apply_order_projection: bool = True,
+    ) -> None:
+        if not models:
+            raise ValueError("JointVPGTransformerGrounder requires at least one model")
+        self.device = torch.device(device)
+        self.models = [m.to(self.device).eval() for m in models]
+        self.apply_order_projection = bool(apply_order_projection)
+        self.backbone_names = self.models[0].backbone_names
+        self.last_boundary_precision: float = 0.0
+
+    @classmethod
+    def from_dir(
+        cls,
+        model_dir: str | Path,
+        *,
+        device: str | torch.device = "cpu",
+        apply_order_projection: bool = True,
+    ) -> "JointVPGTransformerGrounder":
+        return cls.from_dirs([model_dir], device=device, apply_order_projection=apply_order_projection)
+
+    @classmethod
+    def from_dirs(
+        cls,
+        model_dirs: Sequence[str | Path],
+        *,
+        device: str | torch.device = "cpu",
+        apply_order_projection: bool = True,
+    ) -> "JointVPGTransformerGrounder":
+        ckpts: list[Path] = []
+        for md in model_dirs:
+            root = Path(md)
+            ckpts.extend(sorted(root.glob("vpg_transformer*.pt")))
+        if not ckpts:
+            raise FileNotFoundError(f"No vpg_transformer*.pt checkpoints found in {model_dirs}")
+        models = [load_vpg_checkpoint(p, device=device) for p in ckpts]
+        return cls(models, device=device, apply_order_projection=apply_order_projection)
+
+    @staticmethod
+    def _compute_span_align_score(
+        ts: np.ndarray,
+        spans: Sequence[EventSpanPrediction],
+        frame_embeddings_by_backbone: Mapping[str, np.ndarray],
+        clause_embeddings_by_backbone: Mapping[str, np.ndarray],
+        backbone_names: Sequence[str],
+    ) -> float:
+        """Compute span-aligned multi-backbone cosine margin (in-span vs out-of-span)."""
+        if len(ts) == 0 or not spans:
+            return 0.0
+        sim_sum = None
+        used_bb = 0
+        for b in backbone_names:
+            if b in frame_embeddings_by_backbone and b in clause_embeddings_by_backbone:
+                fe = np.asarray(frame_embeddings_by_backbone[b], dtype=np.float32)
+                ce = np.asarray(clause_embeddings_by_backbone[b], dtype=np.float32)
+                fe = fe / np.maximum(1e-6, np.linalg.norm(fe, axis=-1, keepdims=True))
+                ce = ce / np.maximum(1e-6, np.linalg.norm(ce, axis=-1, keepdims=True))
+                s_mat = ce @ fe.T
+                sim_sum = s_mat if sim_sum is None else (sim_sum + s_mat)
+                used_bb += 1
+        if sim_sum is None or used_bb == 0:
+            return 0.0
+        s_avg = sim_sum / float(used_bb)
+        clause_margins: list[float] = []
+        in_means: list[float] = []
+        for k, sp in enumerate(spans):
+            in_m = (ts >= sp.start_sec - 0.5) & (ts <= sp.end_sec + 0.5)
+            if not np.any(in_m):
+                in_m[int(np.argmin(np.abs(ts - 0.5 * (sp.start_sec + sp.end_sec))))] = True
+            in_val = float(np.mean(s_avg[k, in_m]))
+            out_m = ~in_m
+            out_val = float(np.mean(s_avg[k, out_m])) if np.any(out_m) else in_val
+            in_means.append(in_val)
+            clause_margins.append(in_val - out_val)
+        return float(0.6 * np.mean(in_means) + 0.4 * np.min(in_means) + 0.5 * np.mean(clause_margins))
+
+    def _build_chain_result(
+        self,
+        ts: np.ndarray,
+        dur: float,
+        spans_sec: np.ndarray,
+        clause_scores: np.ndarray,
+        eff_cids: Sequence[str],
+        eff_txts: Sequence[str],
+        eff_rels: Sequence[str],
+        eff_ords: Sequence[int],
+    ) -> EventChainLocalizationResult:
+        """Apply optional PAVA order projection and package `EventChainLocalizationResult`."""
+        m_v = len(ts)
+        k_ev = len(eff_cids)
+        if self.apply_order_projection:
+            spans_sec = enforce_monotonic_start_order(spans_sec, dur)
+
+        pred_objs: list[EventSpanPrediction] = []
+        for k in range(k_ev):
+            st_s = float(spans_sec[k, 0])
+            et_s = float(spans_sec[k, 1])
+            mid_s = 0.5 * (st_s + et_s)
+            a_idx = int(np.argmin(np.abs(ts - st_s))) if m_v > 0 else 0
+            b_idx = int(np.argmin(np.abs(ts - et_s))) if m_v > 0 else 0
+            anc_idx = int(np.argmin(np.abs(ts - mid_s))) if m_v > 0 else 0
+            b_idx = max(a_idx, b_idx)
+            pred_objs.append(
+                EventSpanPrediction(
+                    clause_id=eff_cids[k],
+                    clause_text=eff_txts[k],
+                    relation_to_prev=eff_rels[k],
+                    start_sec=round(st_s, 4),
+                    end_sec=round(et_s, 4),
+                    anchor_index=anc_idx,
+                    anchor_sec=round(float(ts[anc_idx]) if m_v > 0 else mid_s, 4),
+                    start_frame_index=eff_ords[a_idx] if m_v > 0 else 0,
+                    end_frame_index=eff_ords[b_idx] if m_v > 0 else 0,
+                    score=float(clause_scores[k]),
+                    status="supported",
+                )
+            )
+
+        avg_sc = float(np.mean(clause_scores)) if k_ev > 0 else 0.0
+        tot_sc = float(np.sum(clause_scores))
+        overall_s = min(sp.start_sec for sp in pred_objs) if pred_objs else 0.0
+        overall_e = max(sp.end_sec for sp in pred_objs) if pred_objs else dur
+        return EventChainLocalizationResult(
+            total_score=tot_sc,
+            avg_score=avg_sc,
+            reverse_avg_score=0.0,
+            directional_order_margin=0.1,
+            spans=tuple(pred_objs),
+            overall_start_sec=overall_s,
+            overall_end_sec=overall_e,
+            all_supported=True,
+        )
+
+    @torch.no_grad()
+    def localize_with_signals(
+        self,
+        timestamps_sec: Sequence[float],
+        duration_sec: float,
+        frame_embeddings_by_backbone: Mapping[str, np.ndarray],
+        clause_embeddings_by_backbone: Mapping[str, np.ndarray],
+        *,
+        clause_ids: Sequence[str] | None = None,
+        clause_texts: Sequence[str] | None = None,
+        relations_to_prev: Sequence[str] | None = None,
+        frame_ordinals: Sequence[int] | None = None,
+    ) -> tuple[EventChainLocalizationResult, float, float]:
+        """Localize clauses and return `(result, video_match_score, span_align_score)`."""
+        res, vid_score = self.localize_with_score(
+            timestamps_sec,
+            duration_sec,
+            frame_embeddings_by_backbone,
+            clause_embeddings_by_backbone,
+            clause_ids=clause_ids,
+            clause_texts=clause_texts,
+            relations_to_prev=relations_to_prev,
+            frame_ordinals=frame_ordinals,
+        )
+        ts = np.asarray(timestamps_sec, dtype=np.float64)
+        span_align_score = self._compute_span_align_score(
+            ts,
+            res.spans,
+            frame_embeddings_by_backbone,
+            clause_embeddings_by_backbone,
+            self.backbone_names,
+        )
+        return res, vid_score, span_align_score
+
+    @torch.no_grad()
+    def localize_batch_with_signals(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        clause_embeddings_by_backbone: Mapping[str, np.ndarray],
+        *,
+        clause_ids: Sequence[str] | None = None,
+        clause_texts: Sequence[str] | None = None,
+        relations_to_prev: Sequence[str] | None = None,
+    ) -> list[tuple[EventChainLocalizationResult, float, float]]:
+        """Batch-localize multiple candidate videos sharing the same query clauses in one GPU pass per seed."""
+        if not items:
+            return []
+
+        first_b = next(b for b in self.backbone_names if b in clause_embeddings_by_backbone)
+        k_ev = int(clause_embeddings_by_backbone[first_b].shape[0])
+        eff_cids = [str(clause_ids[i]) if (clause_ids and i < len(clause_ids)) else f"e{i}" for i in range(k_ev)]
+        eff_txts = [str(clause_texts[i]) if (clause_texts and i < len(clause_texts)) else "" for i in range(k_ev)]
+        eff_rels = [
+            "start" if i == 0 else (str(relations_to_prev[i]) if (relations_to_prev and i < len(relations_to_prev)) else "before")
+            for i in range(k_ev)
+        ]
+
+        word_counts = np.array([max(1.0, float(len(t.split()))) for t in eff_txts], dtype=np.float32)
+        word_shares_1 = torch.from_numpy(word_counts / max(1.0, float(word_counts.sum()))).unsqueeze(0).to(self.device)
+        rel_ids_1 = torch.tensor([[RELATION_TO_ID.get(r, 1) for r in eff_rels]], dtype=torch.long, device=self.device)
+        c_tens_1 = {
+            b: torch.from_numpy(np.asarray(clause_embeddings_by_backbone[b], dtype=np.float32)).unsqueeze(0).to(self.device)
+            for b in self.backbone_names
+            if b in clause_embeddings_by_backbone
+        }
+
+        groups: dict[tuple[int, tuple[str, ...]], list[int]] = {}
+        for idx, it in enumerate(items):
+            ts_it = it["timestamps_sec"]
+            f_map = it["frame_embeddings_by_backbone"]
+            bb_sig = tuple(b for b in self.backbone_names if b in f_map and b in c_tens_1)
+            groups.setdefault((len(ts_it), bb_sig), []).append(idx)
+
+        results: list[tuple[EventChainLocalizationResult, float, float] | None] = [None] * len(items)
+        n_m = float(len(self.models))
+
+        for (m_v, bb_sig), grp_idxs in groups.items():
+            if m_v == 0 or not bb_sig:
+                for idx in grp_idxs:
+                    it = items[idx]
+                    results[idx] = self.localize_with_signals(
+                        it["timestamps_sec"],
+                        it["duration_sec"],
+                        it["frame_embeddings_by_backbone"],
+                        clause_embeddings_by_backbone,
+                        clause_ids=clause_ids,
+                        clause_texts=clause_texts,
+                        relations_to_prev=relations_to_prev,
+                        frame_ordinals=it.get("frame_ordinals"),
+                    )
+                continue
+
+            b_sz = len(grp_idxs)
+            ts_list = [np.asarray(items[idx]["timestamps_sec"], dtype=np.float64) for idx in grp_idxs]
+            durs = [
+                max(1.0, float(items[idx]["duration_sec"]), float(ts_list[bi][-1]))
+                for bi, idx in enumerate(grp_idxs)
+            ]
+            f_tens = {
+                b: torch.from_numpy(
+                    np.stack([np.asarray(items[idx]["frame_embeddings_by_backbone"][b], dtype=np.float32) for idx in grp_idxs], axis=0)
+                ).to(self.device)
+                for b in bb_sig
+            }
+            c_tens = {b: c_tens_1[b].expand(b_sz, -1, -1).contiguous() for b in bb_sig}
+            pts_t = torch.from_numpy(np.stack([t.astype(np.float32) for t in ts_list], axis=0)).to(self.device)
+            dur_t = torch.tensor(durs, dtype=torch.float32, device=self.device)
+            ws_b = word_shares_1.expand(b_sz, -1)
+            rel_b = rel_ids_1.expand(b_sz, -1)
+
+            spans_acc = np.zeros((b_sz, k_ev, 2), dtype=np.float64)
+            clause_score_acc = np.zeros((b_sz, k_ev), dtype=np.float64)
+            vid_score_acc = np.zeros((b_sz,), dtype=np.float64)
+            prec_acc = 0.0
+
+            durs_arr = np.asarray(durs, dtype=np.float64)[:, None, None]
+            for mdl in self.models:
+                out = mdl(
+                    frame_embs=f_tens,
+                    clause_embs=c_tens,
+                    pts_sec=pts_t,
+                    duration_sec=dur_t,
+                    word_shares=ws_b,
+                    rel_ids=rel_b,
+                )
+                spans_acc += out["pred_spans"].detach().cpu().numpy().astype(np.float64) * durs_arr
+                clause_score_acc += torch.sigmoid(out["clause_match_logits"]).detach().cpu().numpy().astype(np.float64)
+                vid_score_acc += torch.sigmoid(out["video_match_logit"]).detach().cpu().numpy().astype(np.float64)
+                if "boundary_precision" in out:
+                    prec_acc += float(out["boundary_precision"].mean().item())
+
+            self.last_boundary_precision = float(prec_acc / n_m)
+            spans_batch = spans_acc / n_m
+            clause_scores_batch = clause_score_acc / n_m
+            vid_scores_batch = vid_score_acc / n_m
+
+            for bi, idx in enumerate(grp_idxs):
+                it = items[idx]
+                f_ords = it.get("frame_ordinals")
+                eff_ords = [int(f_ords[i]) for i in range(m_v)] if (f_ords and len(f_ords) == m_v) else list(range(m_v))
+                res = self._build_chain_result(
+                    ts_list[bi],
+                    durs[bi],
+                    spans_batch[bi],
+                    clause_scores_batch[bi],
+                    eff_cids,
+                    eff_txts,
+                    eff_rels,
+                    eff_ords,
+                )
+                sp_align = self._compute_span_align_score(
+                    ts_list[bi],
+                    res.spans,
+                    it["frame_embeddings_by_backbone"],
+                    clause_embeddings_by_backbone,
+                    self.backbone_names,
+                )
+                results[idx] = (res, float(vid_scores_batch[bi]), sp_align)
+
+        return [r for r in results if r is not None]
+
+    @torch.no_grad()
+    def localize_with_score(
+        self,
+        timestamps_sec: Sequence[float],
+        duration_sec: float,
+        frame_embeddings_by_backbone: Mapping[str, np.ndarray],
+        clause_embeddings_by_backbone: Mapping[str, np.ndarray],
+        *,
+        clause_ids: Sequence[str] | None = None,
+        clause_texts: Sequence[str] | None = None,
+        relations_to_prev: Sequence[str] | None = None,
+        frame_ordinals: Sequence[int] | None = None,
+    ) -> tuple[EventChainLocalizationResult, float]:
+        """Localize all clauses jointly and return `(EventChainLocalizationResult, video_match_score)`."""
+        ts = np.asarray(timestamps_sec, dtype=np.float64)
+        m_v = len(ts)
+        first_b = next(b for b in self.backbone_names if b in clause_embeddings_by_backbone)
+        k_ev = int(clause_embeddings_by_backbone[first_b].shape[0])
+        dur = max(1.0, float(duration_sec), float(ts[-1]) if m_v > 0 else 1.0)
+
+        eff_cids = [str(clause_ids[i]) if (clause_ids and i < len(clause_ids)) else f"e{i}" for i in range(k_ev)]
+        eff_txts = [str(clause_texts[i]) if (clause_texts and i < len(clause_texts)) else "" for i in range(k_ev)]
+        eff_rels = [
+            "start" if i == 0 else (str(relations_to_prev[i]) if (relations_to_prev and i < len(relations_to_prev)) else "before")
+            for i in range(k_ev)
+        ]
+        eff_ords = [int(frame_ordinals[i]) for i in range(m_v)] if (frame_ordinals and len(frame_ordinals) == m_v) else list(range(m_v))
+
+        word_counts = np.array([max(1.0, float(len(t.split()))) for t in eff_txts], dtype=np.float32)
+        word_shares = torch.from_numpy(word_counts / max(1.0, float(word_counts.sum()))).unsqueeze(0).to(self.device)
+        rel_ids = torch.tensor([[RELATION_TO_ID.get(r, 1) for r in eff_rels]], dtype=torch.long, device=self.device)
+
+        f_tens = {
+            b: torch.from_numpy(np.asarray(frame_embeddings_by_backbone[b], dtype=np.float32)).unsqueeze(0).to(self.device)
+            for b in self.backbone_names
+            if b in frame_embeddings_by_backbone
+        }
+        c_tens = {
+            b: torch.from_numpy(np.asarray(clause_embeddings_by_backbone[b], dtype=np.float32)).unsqueeze(0).to(self.device)
+            for b in self.backbone_names
+            if b in clause_embeddings_by_backbone
+        }
+        pts_t = torch.from_numpy(ts.astype(np.float32)).unsqueeze(0).to(self.device)
+        dur_t = torch.tensor([dur], dtype=torch.float32, device=self.device)
+
+        spans_acc = np.zeros((k_ev, 2), dtype=np.float64)
+        clause_score_acc = np.zeros((k_ev,), dtype=np.float64)
+        vid_score_acc = 0.0
+        prec_acc = 0.0
+
+        for mdl in self.models:
+            out = mdl(
+                frame_embs=f_tens,
+                clause_embs=c_tens,
+                pts_sec=pts_t,
+                duration_sec=dur_t,
+                word_shares=word_shares,
+                rel_ids=rel_ids,
+            )
+            spans_acc += out["pred_spans"][0].detach().cpu().numpy().astype(np.float64) * dur
+            clause_score_acc += torch.sigmoid(out["clause_match_logits"][0]).detach().cpu().numpy().astype(np.float64)
+            vid_score_acc += float(torch.sigmoid(out["video_match_logit"][0]).item())
+            if "boundary_precision" in out:
+                prec_acc += float(out["boundary_precision"][0].item())
+
+        n_m = float(len(self.models))
+        self.last_boundary_precision = float(prec_acc / n_m)
+        spans_sec = spans_acc / n_m
+        clause_scores = clause_score_acc / n_m
+        vid_score = vid_score_acc / n_m
+
+        res = self._build_chain_result(
+            ts,
+            dur,
+            spans_sec,
+            clause_scores,
+            eff_cids,
+            eff_txts,
+            eff_rels,
+            eff_ords,
+        )
+        return res, float(vid_score)
+
+    def localize(
+        self,
+        timestamps_sec: Sequence[float],
+        duration_sec: float,
+        frame_embeddings_by_backbone: Mapping[str, np.ndarray],
+        clause_embeddings_by_backbone: Mapping[str, np.ndarray],
+        *,
+        clause_ids: Sequence[str] | None = None,
+        clause_texts: Sequence[str] | None = None,
+        relations_to_prev: Sequence[str] | None = None,
+        frame_ordinals: Sequence[int] | None = None,
+    ) -> EventChainLocalizationResult:
+        res, _ = self.localize_with_score(
+            timestamps_sec,
+            duration_sec,
+            frame_embeddings_by_backbone,
+            clause_embeddings_by_backbone,
+            clause_ids=clause_ids,
+            clause_texts=clause_texts,
+            relations_to_prev=relations_to_prev,
+            frame_ordinals=frame_ordinals,
+        )
+        return res

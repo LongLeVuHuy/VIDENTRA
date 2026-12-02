@@ -1,8 +1,6 @@
 """Visual retrieval engine combining SigLIP 2 encoder, stable ID mapping, and FAISS index."""
 from dataclasses import dataclass
-from fractions import Fraction
 from pathlib import Path
-import time
 from typing import Any, Sequence
 import uuid
 
@@ -10,9 +8,9 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from videntra.encoders.siglip2 import SigLIP2Encoder, MockSigLIP2Encoder
-from videntra.indexing.ids import IDMappingStore, SampleCoordinate
+from videntra.indexing.ids import IDMappingStore
 from videntra.indexing.faiss_store import VisualIndexStore
-from videntra.timeline.ledger import exact_seek_frame, read_frame_record
+from videntra.timeline.ledger import exact_seek_frame
 from videntra.query.rules import decompose_query_clauses
 
 

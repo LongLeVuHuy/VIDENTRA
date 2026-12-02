@@ -6,10 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
-import time
 from typing import Any, Sequence
-import urllib.error
-import urllib.request
 
 import modal
 
@@ -18,6 +15,7 @@ from scripts.modal_videntra_worker import (
     DEFAULT_VOLUME_NAME,
     VOLUME_MOUNT_PATH,
     _ConcatPartReader,
+    _ConcatURLReader,
     _extract_dense_embeddings_on_gpu,
     _probe_video_file_pts,
     normalize_media_key,
@@ -67,6 +65,9 @@ gpu_image = (
     )
     .env({
         "HF_HUB_ENABLE_HF_TRANSFER": "1",
+        "HF_HUB_DISABLE_XET": "1",
+        "HF_XET_CACHE": "/tmp/hf_xet_cache",
+        "HF_XET_LOG_PATH": "/tmp/hf_xet.log",
         "HF_HOME": f"{VOLUME_MOUNT_PATH}/hf_cache",
         "PYTHONPATH": "/root",
     })
@@ -213,130 +214,6 @@ def sync_raw_media_to_volume(
     catalog_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     vol.commit()
     return payload
-
-
-class _ConcatURLReader(io.RawIOBase):
-    """Stream concatenated multi-part HTTP URLs sequentially with Range-resume on drops."""
-
-    def __init__(self, urls: Sequence[str], headers: dict[str, str] | None = None, max_retries: int = 8) -> None:
-        self._urls = list(urls)
-        self._headers = dict(headers or {})
-        self._max_retries = int(max_retries)
-        self._idx = 0
-        self._offset = 0
-        self._expected_part_len: int | None = None
-        self._resp = None
-        self.total_bytes_read = 0
-        self._open_current(resume_offset=0)
-
-    def readable(self) -> bool:
-        return True
-
-    def _open_current(self, resume_offset: int) -> None:
-        if self._resp is not None:
-            try:
-                self._resp.close()
-            except Exception:
-                pass
-            self._resp = None
-        if self._idx >= len(self._urls):
-            return
-        url = self._urls[self._idx]
-        for attempt in range(self._max_retries):
-            hdrs = dict(self._headers)
-            hdrs.setdefault("User-Agent", "VIDENTRA-ModalSync/1.0")
-            if resume_offset > 0:
-                hdrs["Range"] = f"bytes={resume_offset}-"
-            req = urllib.request.Request(url, headers=hdrs)
-            try:
-                resp = urllib.request.urlopen(req, timeout=120)
-                status = getattr(resp, "status", 200)
-                if resume_offset > 0 and status == 200:
-                    # Server ignored Range header; discard prefix safely or reset
-                    resp.close()
-                    raise RuntimeError(f"Server did not honor Range request for {url}")
-                cr = resp.headers.get("Content-Range")
-                cl = resp.headers.get("Content-Length")
-                if cr and "/" in cr:
-                    tot_s = cr.rsplit("/", 1)[-1].strip()
-                    if tot_s.isdigit():
-                        self._expected_part_len = int(tot_s)
-                elif resume_offset == 0 and cl and cl.isdigit():
-                    self._expected_part_len = int(cl)
-                self._resp = resp
-                return
-            except Exception as exc:
-                if attempt + 1 >= self._max_retries:
-                    raise RuntimeError(f"Failed opening {url} at offset {resume_offset}: {exc}") from exc
-                time.sleep(min(30.0, 2.0 ** attempt))
-
-    def _advance_part(self) -> bool:
-        if self._resp is not None:
-            try:
-                self._resp.close()
-            except Exception:
-                pass
-            self._resp = None
-        self._idx += 1
-        self._offset = 0
-        self._expected_part_len = None
-        if self._idx < len(self._urls):
-            print(f"[sync-yc2] Advancing to archive part {self._idx + 1}/{len(self._urls)}", flush=True)
-            self._open_current(resume_offset=0)
-            return self._resp is not None
-        return False
-
-    def read(self, size: int = -1) -> bytes:
-        if self._resp is None and self._idx >= len(self._urls):
-            return b""
-        want = 1024 * 1024 if (size is None or size < 0) else int(size)
-        if want == 0:
-            return b""
-        buf = bytearray()
-        retries = 0
-        while len(buf) < want and self._idx < len(self._urls):
-            if self._resp is None:
-                self._open_current(resume_offset=self._offset)
-                if self._resp is None:
-                    break
-            try:
-                chunk = self._resp.read(want - len(buf))
-                if chunk:
-                    buf.extend(chunk)
-                    self._offset += len(chunk)
-                    self.total_bytes_read += len(chunk)
-                    retries = 0
-                    continue
-                # Hit EOF on current response: verify whether full part arrived
-                if self._expected_part_len is not None and self._offset < self._expected_part_len:
-                    retries += 1
-                    if retries >= self._max_retries:
-                        raise EOFError(
-                            f"Truncated part {self._idx}: {self._offset}/{self._expected_part_len}"
-                        )
-                    time.sleep(min(20.0, 1.5 ** retries))
-                    self._open_current(resume_offset=self._offset)
-                    continue
-                if not self._advance_part():
-                    break
-            except Exception as exc:
-                retries += 1
-                if retries >= self._max_retries:
-                    raise RuntimeError(
-                        f"Stream read error on part {self._idx} at offset {self._offset}: {exc}"
-                    ) from exc
-                time.sleep(min(20.0, 1.5 ** retries))
-                self._open_current(resume_offset=self._offset)
-        return bytes(buf)
-
-    def close(self) -> None:
-        if self._resp is not None:
-            try:
-                self._resp.close()
-            except Exception:
-                pass
-            self._resp = None
-        super().close()
 
 
 @app.function(
@@ -487,11 +364,50 @@ def run_l4_extract_shard(
     num_frames: int = 48,
     backbones_json: str = '["pe_bigg","pe_l","sig400"]',
 ) -> dict[str, Any]:
-    vol.reload()
+    try:
+        vol.reload()
+    except Exception:
+        pass
     res = _extract_dense_embeddings_on_gpu(
         vol_root=Path(VOLUME_MOUNT_PATH),
         run_id=run_id,
         gpu_tag="L4",
+        shard_id=shard_id,
+        video_items=json.loads(video_items_json),
+        text_items=json.loads(text_items_json),
+        num_frames=int(num_frames),
+        backbones=json.loads(backbones_json),
+    )
+    vol.commit()
+    return res
+
+
+@app.function(
+    image=gpu_image,
+    gpu=["H100", "L40S"],
+    volumes={VOLUME_MOUNT_PATH: vol},
+    cpu=8.0,
+    memory=32768,
+    min_containers=0,
+    max_containers=_MAX_CONTAINERS,
+    timeout=7200,
+)
+def run_h100_extract_shard(
+    run_id: str,
+    shard_id: str,
+    video_items_json: str,
+    text_items_json: str,
+    num_frames: int = 48,
+    backbones_json: str = '["pe_bigg","pe_l","sig400"]',
+) -> dict[str, Any]:
+    try:
+        vol.reload()
+    except Exception:
+        pass
+    res = _extract_dense_embeddings_on_gpu(
+        vol_root=Path(VOLUME_MOUNT_PATH),
+        run_id=run_id,
+        gpu_tag="H100",
         shard_id=shard_id,
         video_items=json.loads(video_items_json),
         text_items=json.loads(text_items_json),
@@ -520,7 +436,10 @@ def run_l40s_extract_shard(
     num_frames: int = 48,
     backbones_json: str = '["pe_bigg","pe_l","sig400"]',
 ) -> dict[str, Any]:
-    vol.reload()
+    try:
+        vol.reload()
+    except Exception:
+        pass
     res = _extract_dense_embeddings_on_gpu(
         vol_root=Path(VOLUME_MOUNT_PATH),
         run_id=run_id,

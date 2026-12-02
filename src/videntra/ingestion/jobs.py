@@ -13,8 +13,8 @@ import uuid
 import pyarrow.parquet as pq
 
 from videntra.config.ingestion import IngestionConfig
-from videntra.ingestion.probe import probe_media, ProbeResult, ProbeError
-from videntra.ingestion.decode import decode_frames, DecodeError, DecodedFrame
+from videntra.ingestion.probe import probe_media
+from videntra.ingestion.decode import decode_frames, DecodedFrame
 from videntra.registry.access import MediaResolver
 from videntra.registry.store import sha256_file
 

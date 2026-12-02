@@ -1,0 +1,370 @@
+"""Tests for CrossModalVPGTransformer, losses, order projection, and JointVPGTransformerGrounder."""
+from __future__ import annotations
+
+from pathlib import Path
+import numpy as np
+import pytest
+import torch
+
+from videntra.localization.vpg_transformer import (
+    CrossModalVPGTransformer,
+    JointVPGTransformerGrounder,
+    compute_1d_giou_loss,
+    compute_order_margin_loss,
+    compute_worst_clause_chain_loss,
+    enforce_monotonic_start_order,
+    load_vpg_checkpoint,
+    save_vpg_checkpoint,
+)
+
+
+def _make_synthetic_inputs(
+    *,
+    k_events: int,
+    m_frames: int,
+    backbone_dims: dict[str, int],
+    seed: int = 123,
+) -> dict[str, object]:
+    rng = np.random.default_rng(seed)
+    dur = 120.0
+    pts = np.linspace(1.0, dur - 1.0, m_frames, dtype=np.float32)
+    frame_embs: dict[str, torch.Tensor] = {}
+    clause_embs: dict[str, torch.Tensor] = {}
+    for b, dim in backbone_dims.items():
+        fe = rng.standard_normal((m_frames, dim)).astype(np.float32)
+        fe /= np.maximum(1e-6, np.linalg.norm(fe, axis=-1, keepdims=True))
+        ce = rng.standard_normal((k_events, dim)).astype(np.float32)
+        ce /= np.maximum(1e-6, np.linalg.norm(ce, axis=-1, keepdims=True))
+        frame_embs[b] = torch.from_numpy(fe).unsqueeze(0)  # (1, M, D)
+        clause_embs[b] = torch.from_numpy(ce).unsqueeze(0)  # (1, K, D)
+    return {
+        "frame_embs": frame_embs,
+        "clause_embs": clause_embs,
+        "pts_sec": torch.from_numpy(pts).unsqueeze(0),
+        "duration_sec": torch.tensor([dur], dtype=torch.float32),
+        "word_shares": torch.full((1, k_events), 1.0 / float(k_events), dtype=torch.float32),
+        "rel_ids": torch.zeros((1, k_events), dtype=torch.long),
+    }
+
+
+@pytest.mark.parametrize("k_events", [2, 3, 5, 8])
+@pytest.mark.parametrize("m_frames", [32, 48, 128])
+def test_vpg_transformer_forward_backward_variable_k_and_m(k_events: int, m_frames: int) -> None:
+    dims = {"pe_bigg": 1280, "pe_l": 1024, "sig400": 1152}
+    model = CrossModalVPGTransformer(backbone_dims=dims, d_model=128, n_heads=4, n_dec_layers=2)
+    batch = _make_synthetic_inputs(k_events=k_events, m_frames=m_frames, backbone_dims=dims)
+    out = model(
+        frame_embs=batch["frame_embs"],
+        clause_embs=batch["clause_embs"],
+        pts_sec=batch["pts_sec"],
+        duration_sec=batch["duration_sec"],
+        word_shares=batch["word_shares"],
+        rel_ids=batch["rel_ids"],
+    )
+    pred_spans = out["pred_spans"]  # (1, K, 2) normalized [0, 1]
+    assert pred_spans.shape == (1, k_events, 2)
+    assert out["p_start"].shape == (1, k_events, m_frames)
+    assert out["p_end"].shape == (1, k_events, m_frames)
+    assert out["video_match_logit"].shape == (1,)
+    assert torch.all(pred_spans >= 0.0)
+    assert torch.all(pred_spans <= 1.0)
+    assert torch.all(pred_spans[:, :, 1] > pred_spans[:, :, 0])
+
+    loss = pred_spans.sum() + out["video_match_logit"].sum()
+    loss.backward()
+    grads = [p.grad for p in model.parameters() if p.requires_grad and p.grad is not None]
+    assert len(grads) > 0
+
+
+def test_vpg_transformer_supports_single_backbone_768d() -> None:
+    dims = {"siglip2_base": 768}
+    model = CrossModalVPGTransformer(backbone_dims=dims, d_model=128, n_heads=4, n_dec_layers=2)
+    batch = _make_synthetic_inputs(k_events=4, m_frames=64, backbone_dims=dims)
+    out = model(
+        frame_embs=batch["frame_embs"],
+        clause_embs=batch["clause_embs"],
+        pts_sec=batch["pts_sec"],
+        duration_sec=batch["duration_sec"],
+    )
+    assert out["pred_spans"].shape == (1, 4, 2)
+    assert out["inside_logits"].shape == (1, 4, 64)
+    assert torch.isfinite(out["video_match_logit"]).all()
+    tiou_2d, p05_2d, ta, tb = model.predict_2d_span_maps(out["grid"], out["tau"])
+    assert tiou_2d.shape == (1, 4, len(ta))
+    assert p05_2d.shape == (1, 4, len(tb))
+
+
+def test_1d_giou_and_worst_clause_chain_and_order_losses() -> None:
+    gt = torch.tensor([[[0.10, 0.30], [0.35, 0.65], [0.70, 0.90]]], dtype=torch.float32)
+    # Exact match -> GIoU loss == 0
+    l_exact, iou_exact = compute_1d_giou_loss(gt, gt)
+    assert pytest.approx(float(l_exact.item()), abs=1e-5) == 0.0
+    assert torch.allclose(iou_exact, torch.ones_like(iou_exact), atol=1e-5)
+
+    # Disjoint -> GIoU loss > 1.0
+    disjoint = torch.tensor([[[0.75, 0.95], [0.05, 0.15], [0.20, 0.30]]], dtype=torch.float32)
+    l_disj, _ = compute_1d_giou_loss(disjoint, gt)
+    assert float(l_disj.item()) > 1.0
+
+    # Worst-clause loss concentrates gradient on the weakest clause
+    pred_mixed = torch.tensor([[[0.10, 0.30], [0.35, 0.65], [0.00, 0.20]]], dtype=torch.float32, requires_grad=True)
+    l_chain = compute_worst_clause_chain_loss(pred_mixed, gt, tau=8.0)
+    l_chain.backward()
+    g_norms = pred_mixed.grad[0].abs().sum(dim=-1)
+    assert g_norms[2] > g_norms[0] * 3.0
+    assert g_norms[2] > g_norms[1] * 3.0
+
+    # Order margin loss: penalizes reversed non-overlapping pairs, ignores valid overlap pairs
+    gt_with_overlap = torch.tensor([[[0.10, 0.45], [0.30, 0.60], [0.65, 0.90]]], dtype=torch.float32)
+    pred_bad_order = torch.tensor([[[0.10, 0.45], [0.55, 0.85], [0.40, 0.60]]], dtype=torch.float32)
+    l_ord = compute_order_margin_loss(pred_bad_order, gt_with_overlap)
+    assert float(l_ord.item()) > 0.0
+    l_ord_ok = compute_order_margin_loss(gt_with_overlap, gt_with_overlap)
+    assert pytest.approx(float(l_ord_ok.item()), abs=1e-6) == 0.0
+
+
+def test_enforce_monotonic_start_order_preserves_valid_overlap() -> None:
+    # Pair (0, 1) overlaps validly: [10, 45] and [30, 60] (s0 < s1, e0 < e1) -> unchanged
+    spans_valid = np.array([[10.0, 45.0], [30.0, 60.0], [65.0, 90.0]], dtype=np.float64)
+    proj_valid = enforce_monotonic_start_order(spans_valid, duration_sec=100.0)
+    assert np.allclose(proj_valid, spans_valid, atol=1e-6)
+
+    # Reversed starts [50, 70] then [30, 60] -> projected to monotonic non-decreasing starts
+    spans_rev = np.array([[50.0, 70.0], [30.0, 60.0]], dtype=np.float64)
+    proj_rev = enforce_monotonic_start_order(spans_rev, duration_sec=100.0)
+    assert proj_rev[0, 0] <= proj_rev[1, 0] + 1e-6
+    assert np.all(proj_rev[:, 1] > proj_rev[:, 0])
+    assert np.all(proj_rev >= 0.0) and np.all(proj_rev <= 100.0)
+
+
+def test_checkpoint_roundtrip_and_joint_grounder_localize(tmp_path: Path) -> None:
+    dims = {"pe_bigg": 64, "pe_l": 48, "sig400": 32}
+    model = CrossModalVPGTransformer(backbone_dims=dims, d_model=64, n_heads=4, n_dec_layers=2)
+    model.eval()
+    ckpt_p = tmp_path / "vpg_transformer_s42.pt"
+    save_vpg_checkpoint(model, ckpt_p, extra_meta={"seed": 42})
+    loaded = load_vpg_checkpoint(ckpt_p, device="cpu")
+    loaded.eval()
+
+    batch = _make_synthetic_inputs(k_events=3, m_frames=48, backbone_dims=dims, seed=7)
+    with torch.no_grad():
+        o1 = model(
+            frame_embs=batch["frame_embs"],
+            clause_embs=batch["clause_embs"],
+            pts_sec=batch["pts_sec"],
+            duration_sec=batch["duration_sec"],
+        )
+        o2 = loaded(
+            frame_embs=batch["frame_embs"],
+            clause_embs=batch["clause_embs"],
+            pts_sec=batch["pts_sec"],
+            duration_sec=batch["duration_sec"],
+        )
+    assert torch.allclose(o1["pred_spans"], o2["pred_spans"], atol=1e-5)
+
+    grounder = JointVPGTransformerGrounder([loaded], device="cpu")
+    ts = np.linspace(0.5, 99.5, 48, dtype=np.float64)
+    res, vid_score = grounder.localize_with_score(
+        timestamps_sec=ts,
+        duration_sec=100.0,
+        frame_embeddings_by_backbone={b: batch["frame_embs"][b][0].numpy() for b in dims},
+        clause_embeddings_by_backbone={b: batch["clause_embs"][b][0].numpy() for b in dims},
+        clause_ids=["e0", "e1", "e2"],
+        clause_texts=["First event.", "Second event.", "Third event."],
+        relations_to_prev=["start", "before", "before"],
+        frame_ordinals=list(range(48)),
+    )
+    assert len(res.spans) == 3
+    assert [sp.clause_id for sp in res.spans] == ["e0", "e1", "e2"]
+    assert all(0.0 <= sp.start_sec < sp.end_sec <= 100.0 for sp in res.spans)
+    assert np.isfinite(vid_score)
+    assert np.isfinite(res.avg_score)
+
+
+def test_v2_bottleneck_peak_window_and_multi_dir_ensemble(tmp_path: Path) -> None:
+    dims = {"pe_bigg": 64, "pe_l": 48, "sig400": 32}
+    model = CrossModalVPGTransformer(
+        backbone_dims=dims,
+        d_model=64,
+        d_grid=64,
+        n_heads=4,
+        n_dec_layers=2,
+        adapter_bottleneck=16,
+        peak_window_radius=4,
+        min_span_dur=0.004,
+    )
+    batch = _make_synthetic_inputs(k_events=5, m_frames=48, backbone_dims=dims, seed=99)
+    out = model(
+        frame_embs=batch["frame_embs"],
+        clause_embs=batch["clause_embs"],
+        pts_sec=batch["pts_sec"],
+        duration_sec=batch["duration_sec"],
+    )
+    assert out["pred_spans"].shape == (1, 5, 2)
+    assert "p_start_global" in out and "p_end_global" in out
+    assert (out["p_start"] > 0).sum(dim=-1).max().item() <= 9  # radius=4 -> at most 2*4+1=9 frames
+
+    loss = out["pred_spans"].sum() + out["video_match_logit"].sum()
+    loss.backward()
+
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    save_vpg_checkpoint(model, dir_a / "vpg_transformer_s42.pt")
+    save_vpg_checkpoint(model, dir_b / "vpg_transformer_s102.pt")
+    ens = JointVPGTransformerGrounder.from_dirs([dir_a, dir_b], device="cpu")
+    assert len(ens.models) == 2
+
+    ts = np.linspace(0.5, 99.5, 48, dtype=np.float64)
+    res, vid_sc, align_sc = ens.localize_with_signals(
+        timestamps_sec=ts,
+        duration_sec=100.0,
+        frame_embeddings_by_backbone={b: batch["frame_embs"][b][0].numpy() for b in dims},
+        clause_embeddings_by_backbone={b: batch["clause_embs"][b][0].numpy() for b in dims},
+        clause_ids=[f"e{i}" for i in range(5)],
+        clause_texts=["A.", "B.", "C.", "D.", "E."],
+    )
+    assert len(res.spans) == 5
+    assert np.isfinite(vid_sc) and np.isfinite(align_sc)
+
+
+def test_temporal_wasserstein_distance_and_reward_properties() -> None:
+    from videntra.localization.vpg_transformer import (
+        compute_1d_wasserstein_distance,
+        compute_temporal_wasserstein_reward,
+    )
+
+    gt = torch.tensor([[[0.20, 0.50], [0.20, 0.60], [0.20, 0.40]]], dtype=torch.float32)
+    # Exact match, concentric wider span (a=-0.1, b=0.1 -> W1=0.05), near disjoint vs far disjoint
+    pred_exact = torch.tensor([[[0.20, 0.50], [0.10, 0.70], [0.55, 0.75]]], dtype=torch.float32, requires_grad=True)
+    w_exact = compute_1d_wasserstein_distance(pred_exact, gt)
+    assert torch.allclose(w_exact[0, 0], torch.tensor(0.0), atol=1e-6)
+    assert torch.allclose(w_exact[0, 1], torch.tensor(0.05), atol=1e-5)
+
+    pred_shift = torch.tensor([[[0.30, 0.60], [0.10, 0.50], [0.80, 1.00]]], dtype=torch.float32)
+    w_shift = compute_1d_wasserstein_distance(pred_shift, gt)
+    assert torch.allclose(w_shift[0, 0], torch.tensor(0.10), atol=1e-5)
+    assert torch.allclose(w_shift[0, 1], torch.tensor(0.10), atol=1e-5)
+
+    # Disjoint near miss (0.55..0.75) strictly outranks far miss (0.80..1.00) even though both have tIoU=0
+    r_near = compute_temporal_wasserstein_reward(pred_exact[:, 2:3], gt[:, 2:3])
+    r_far = compute_temporal_wasserstein_reward(pred_shift[:, 2:3], gt[:, 2:3])
+    assert float(r_near.item()) > float(r_far.item())
+    assert 0.0 < float(r_far.item()) < float(r_near.item()) < 1.0
+    r_near.sum().backward()
+    assert pred_exact.grad is not None and torch.isfinite(pred_exact.grad).all()
+
+
+def test_vpg_relation_prior_boundary_precision_and_ckpt_compat(tmp_path: Path) -> None:
+    dims = {"pe_bigg": 64, "pe_l": 48, "sig400": 32}
+    model = CrossModalVPGTransformer(
+        backbone_dims=dims,
+        d_model=64,
+        d_grid=64,
+        n_heads=4,
+        n_dec_layers=3,
+        use_relation_prior=True,
+    )
+    assert model.use_relation_prior is True and model.rel_prior_proj is not None
+
+    for k_ev in (2, 4, 6):
+        batch = _make_synthetic_inputs(k_events=k_ev, m_frames=40, backbone_dims=dims, seed=10 + k_ev)
+        out = model(
+            frame_embs=batch["frame_embs"],
+            clause_embs=batch["clause_embs"],
+            pts_sec=batch["pts_sec"],
+            duration_sec=batch["duration_sec"],
+        )
+        assert out["pred_spans"].shape == (1, k_ev, 2)
+        assert "boundary_precision" in out
+        bp = out["boundary_precision"]
+        assert bp.shape == (1,) and torch.isfinite(bp).all()
+        assert 0.0 <= float(bp.item()) <= 1.0
+
+    ckpt_p = save_vpg_checkpoint(model, tmp_path / "vpg_rel.pt")
+    loaded = load_vpg_checkpoint(ckpt_p, device="cpu")
+    assert loaded.use_relation_prior is True
+
+    # Simulate legacy checkpoint without `use_relation_prior` key
+    legacy = CrossModalVPGTransformer(backbone_dims=dims, d_model=64, d_grid=64, n_heads=4, n_dec_layers=2)
+    leg_p = save_vpg_checkpoint(legacy, tmp_path / "vpg_leg.pt")
+    raw = torch.load(leg_p, map_location="cpu", weights_only=False)
+    raw.pop("use_relation_prior", None)
+    torch.save(raw, leg_p)
+    reloaded_leg = load_vpg_checkpoint(leg_p, device="cpu")
+    assert reloaded_leg.use_relation_prior is False
+
+
+def test_joint_vpg_grounder_localize_batch_with_signals_parity() -> None:
+    dims = {"pe_bigg": 32, "pe_l": 24, "sig400": 16}
+    rng = np.random.default_rng(77)
+    m1 = CrossModalVPGTransformer(
+        backbone_dims=dims,
+        d_model=32,
+        d_grid=32,
+        n_heads=4,
+        n_dec_layers=3,
+        use_relation_prior=True,
+    )
+    m2 = CrossModalVPGTransformer(
+        backbone_dims=dims,
+        d_model=32,
+        d_grid=32,
+        n_heads=4,
+        n_dec_layers=3,
+        use_relation_prior=True,
+    )
+    grounder = JointVPGTransformerGrounder([m1, m2], device="cpu", apply_order_projection=True)
+
+    k_ev = 4
+    clause_embs = {b: rng.standard_normal((k_ev, d)).astype(np.float32) for b, d in dims.items()}
+    clause_ids = [f"c{i}" for i in range(k_ev)]
+    clause_texts = ["man enters", "man sits down", "man drinks water", "man leaves"]
+    rels = ["start", "before", "simultaneous", "before"]
+
+    # Mixed frame lengths (M=24 for 4 items, M=16 for 1 item) to verify group-by-M batching & order preservation
+    lengths = [24, 16, 24, 24, 24]
+    items: list[dict[str, object]] = []
+    seq_outputs = []
+    for idx, m_v in enumerate(lengths):
+        dur = 80.0 + idx * 7.5
+        ts = np.linspace(0.5, dur - 0.5, m_v, dtype=np.float64)
+        ords = list(range(0, m_v * 2, 2))
+        f_embs = {b: rng.standard_normal((m_v, d)).astype(np.float32) for b, d in dims.items()}
+        items.append({
+            "timestamps_sec": ts,
+            "duration_sec": dur,
+            "frame_embeddings_by_backbone": f_embs,
+            "frame_ordinals": ords,
+        })
+        seq_outputs.append(
+            grounder.localize_with_signals(
+                ts,
+                dur,
+                f_embs,
+                clause_embs,
+                clause_ids=clause_ids,
+                clause_texts=clause_texts,
+                relations_to_prev=rels,
+                frame_ordinals=ords,
+            )
+        )
+
+    batch_outputs = grounder.localize_batch_with_signals(
+        items,
+        clause_embs,
+        clause_ids=clause_ids,
+        clause_texts=clause_texts,
+        relations_to_prev=rels,
+    )
+    assert len(batch_outputs) == len(items)
+    for (res_b, vm_b, sa_b), (res_s, vm_s, sa_s) in zip(batch_outputs, seq_outputs):
+        assert abs(vm_b - vm_s) < 1e-4
+        assert abs(sa_b - sa_s) < 1e-4
+        assert len(res_b.spans) == len(res_s.spans) == k_ev
+        for sp_b, sp_s in zip(res_b.spans, res_s.spans):
+            assert abs(sp_b.start_sec - sp_s.start_sec) < 1e-3
+            assert abs(sp_b.end_sec - sp_s.end_sec) < 1e-3
+            assert sp_b.start_frame_index == sp_s.start_frame_index
+            assert sp_b.end_frame_index == sp_s.end_frame_index
+
+

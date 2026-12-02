@@ -115,3 +115,59 @@ def test_health_neighbors_similar_and_exports() -> None:
     lines = [l.strip() for l in vbs.text.strip().splitlines()]
     assert lines[0] == "video_id,start_ms,end_ms,frame_index,score"
     assert lines[1].startswith("'=cmd|'bad',1000,4000,25,0.912")
+
+
+def test_competition_upgrade_health_search_trake_and_cli_flags() -> None:
+    from videntra.cli import build_parser
+
+    client = _make_p6_client()
+    h = client.get("/health").json()
+    for field in ("vpg_loaded", "multibackbone_ready", "dense128_ready", "lean_vpg_cascade", "vlm_enabled"):
+        assert field in h
+
+    # /v1/search exposes video_duration_seconds & accepts lean_vpg override + returns timing breakdown
+    sr = client.post(
+        "/v1/search",
+        json={"query": "street scene", "mode": "accurate", "lean_vpg": False, "top_k": 5},
+    )
+    assert sr.status_code == 200
+    payload = sr.json()
+    top_vid = payload["results"][0]["video_id"]
+    assert payload["video_durations"][top_vid] > 0.0
+    assert "diagnostics" in payload
+
+    # AIC TRAKE export outputs sorted event anchor frames and guards spreadsheet formula injection
+    trake_rows = [
+        {
+            "video_id": "=L01_V001",
+            "representative_original_frame_index": 25,
+            "event_spans": [
+                {"clause_id": "e0", "anchor_index": 120, "start_sec": 4.0, "end_sec": 8.0},
+                {"clause_id": "e1", "anchor_index": 265, "start_sec": 10.0, "end_sec": 15.0},
+            ],
+        },
+        {
+            "video_id": "L02_V009",
+            "representative_original_frame_index": 88,
+            "event_spans": [],
+        },
+    ]
+    trake = client.post("/v1/exports", json={"results": trake_rows, "format": "aic_trake"})
+    assert trake.status_code == 200
+    assert "videntra_aic_trake.csv" in trake.headers.get("content-disposition", "")
+    t_lines = [l.strip() for l in trake.text.strip().splitlines()]
+    assert t_lines[0] == "'=L01_V001,120,265"
+    assert t_lines[1] == "L02_V009,88"
+
+    # CLI serve exposes Stage 2 flags
+    parser = build_parser()
+    parsed = parser.parse_args([
+        "serve",
+        "--backend", "unified",
+        "--grounder-dir", "work/g",
+        "--multibackbone-features-dir", "work/f48",
+        "--multibackbone-dense128-dir", "work/f128",
+        "--lean-vpg-cascade",
+    ])
+    assert str(parsed.grounder_dir) == "work/g" or parsed.grounder_dir.name == "g"
+    assert parsed.lean_vpg_cascade is True
