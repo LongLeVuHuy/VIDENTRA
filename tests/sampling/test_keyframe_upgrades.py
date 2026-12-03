@@ -273,15 +273,39 @@ def test_offline_processor_pts_preservation_cli_compare_and_api_ts(tmp_path: Pat
     raw_dir = tmp_path / "raw"
     media_dir = raw_dir / "synthetic_ds" / "media"
     media_dir.mkdir(parents=True)
+    import shutil
     import subprocess
     mp4_path = media_dir / "vid_nz.mp4"
-    # Re-mux or copy fixture as mp4 with non-zero initial PTS offset
-    subprocess.run(
-        ["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=5:duration=1", "-output_ts_offset", "5", str(mp4_path)],
-        capture_output=True,
-        check=True,
-    )
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is not None:
+        # Re-mux or copy fixture as mp4 with non-zero initial PTS offset
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=5:duration=1", "-output_ts_offset", "5", str(mp4_path)],
+            capture_output=True,
+            check=True,
+        )
+    else:
+        import av
+        from fractions import Fraction
+        tb = Fraction(1, 1000)
+        with av.open(str(mp4_path), mode="w") as container:
+            v_stream = container.add_stream("mpeg4", rate=5)
+            v_stream.width = 64
+            v_stream.height = 48
+            v_stream.pix_fmt = "yuv420p"
+            v_stream.time_base = tb
+            for idx in range(5):
+                arr = np.full((48, 64, 3), 24, dtype=np.uint8)
+                arr[8:24, 8 + idx * 6 : 32 + idx * 6] = [235, 235, 235]
+                vf = av.VideoFrame.from_ndarray(arr, format="rgb24").reformat(format="yuv420p")
+                vf.pts = 5000 + idx * 200
+                vf.time_base = tb
+                for pkt in v_stream.encode(vf):
+                    container.mux(pkt)
+            for pkt in v_stream.encode():
+                container.mux(pkt)
     dec_mp4 = list(decode_frames(mp4_path, include_pixels=False))
+    assert dec_mp4[0].pts is not None and dec_mp4[0].pts > 0
     db_p = tmp_path / "meta.db"
     pipe = OfflineProcessingPipeline(
         db_path=db_p,

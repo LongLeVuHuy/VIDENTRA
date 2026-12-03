@@ -26,9 +26,9 @@ def test_freeze_requires_source_group(tmp_path):
 
 
 def test_canonical_avc_pair_and_multitarget_connected_components():
-    from scripts.train_ltr_ranker_cv import (
+    from scripts.train_ltr_ranker_cv import group_kfold_indices
+    from videntra.evaluation.provenance import (
         assign_connected_source_groups,
-        group_kfold_indices,
         resolve_canonical_source_group,
     )
 

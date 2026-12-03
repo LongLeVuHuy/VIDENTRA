@@ -231,6 +231,8 @@ def test_bug6_search_request_rerank_with_relations_forwarded():
     app = FastAPI()
     app.include_router(router)
     mock_pipeline = MagicMock()
+    mock_pipeline.query_decomposer = None
+    mock_pipeline.video_durations = {}
     mock_pipeline.search_with_metadata.return_value = {
         "moments": [],
         "relation_assessments": [],
@@ -251,6 +253,9 @@ def test_bug6_search_request_rerank_with_relations_forwarded():
         },
     )
     assert resp.status_code == 200
+    body = resp.json()
+    assert isinstance(body["parser_status"], str)
+    assert isinstance(body["query_graph"], dict)
     call_kwargs = mock_pipeline.search_with_metadata.call_args.kwargs
     assert call_kwargs["rerank_with_relations"] is True
 

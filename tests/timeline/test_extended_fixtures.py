@@ -27,17 +27,31 @@ def test_extended_fixtures_build(extended_fixtures):
     assert "repeated_pts" in names
 
 
-def test_audio_preroll_negative_origin(extended_fixtures):
+def test_audio_preroll_negative_origin(extended_fixtures, tmp_path):
+    from videntra.timeline.maps import AudioMap
+
     dest, _ = extended_fixtures
     path = dest / "audio_preroll.mkv"
     probe_res = probe_media(path)
     assert probe_res.has_audio is True
 
-    shared_origin = Fraction(0, 1)
+    v_frames = list(decode_frames(path, probe_res, include_pixels=False))
+    assert v_frames and v_frames[0].pts is not None
+    v_tb = Fraction(probe_res.video_stream.time_base_num, probe_res.video_stream.time_base_den)
+    shared_origin = Fraction(v_frames[0].pts) * v_tb
+
     amap = build_audio_map(path, probe_res, shared_origin)
-    # Preroll is -0.2s = -200,000 us
+    # Preroll is -0.2s = -200,000 us relative to video shared_origin
     assert amap.audio_delay_us == -200_000
     assert amap.entries[0].start_us == -200_000
+
+    # Verify JSONL round-trip preserves negative audio_delay_us and shared_origin
+    jsonl_path = tmp_path / "audio_preroll_map.jsonl"
+    amap.to_jsonl(jsonl_path)
+    loaded = AudioMap.from_jsonl(jsonl_path)
+    assert loaded.audio_delay_us == -200_000
+    assert loaded.entries[0].start_us == -200_000
+    assert loaded.shared_origin == shared_origin
 
 
 def test_no_audio_fixture(extended_fixtures):

@@ -111,7 +111,7 @@ Từ phân tích trên, chọn **2 giả thuyết trực giao**, kiểm thử ch
 
 Chỉ mở `Valid-Confirm 400q` **duy nhất 1 lần** cho ứng viên thắng vượt cổng `Tune` có `0` ca vỡ mới là **`vpg_sota_v3_span2d` (`span2d_mode="gated", gain_thresh=0.20, blend=1.0`)** ([`valid_confirm_check.json`](../work/experiments/vpg_chain_upgrade_20261203/valid_confirm_check.json)):
 
-| Phương pháp (`Valid-Confirm 400q`, `1.078` videos) | `VH@1` | E2E `FC@1` | `GV FC@1` | `K=3` | `K=4` | `K≥5` | `K≥4` | `PE` | `net` (`+cứu/-hỏng`) | CI 95% | Lat GPU `med / p99` | VRAM alloc/res |
+| Phương pháp (`Valid-Confirm`: `400` câu, `400` video xếp hạng Stage 1 / `1.078` item trong feature store) | `VH@1` | E2E `FC@1` | `GV FC@1` | `K=3` | `K=4` | `K≥5` | `K≥4` | `PE` | `net` (`+cứu/-hỏng`) | CI 95% | Lat GPU `med / p99` | VRAM alloc/res |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`vpg_sota_v3` Champion cũ (`1D-off`, `48f`)** | `370/400` (`92,50%`) | `123/400` (`30,75%`) | `136/400` (`34,00%`) | 90/200 | 25/91 | 5/103 | 30/194 | `57,34%` | — | — | `94,89 / 126,64 ms` | — |
 | **`vpg_sota_v3_span2d` (`gated, g=0.20, b=1.0`)** | **`371/400`** (`92,75%`) | **`124/400`** (`31,00%`) | **`137/400`** (`34,25%`) | **90/200** | **26/91** | **5/103** | **31/194** | **`57,70%`** | **`+1` (`+1/-0`)** | `[0,00%, +0,75%]` | `96,31 / 133,71 ms` (`+5,09 ms` CPU) | `286,67 / 382,0 MiB` |
