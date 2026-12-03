@@ -1,5 +1,19 @@
 # Tiến độ triển khai VIDENTRA
 
+## 03/12/2026 — Hoàn tất sửa regression Event Routing / SSE và 3 thử nghiệm Grounding trên Tune
+
+- **4 bản vá regression (`src/videntra/` + `tests/` + `scripts/`):**
+  1. Thống nhất 1 danh sách event từ `QueryPlan` tới `JointVPGTransformerGrounder`, giữ canonical `clause_id` `e0..e{K-1}`, map `Predicate.id` qua `pid_to_idx` cho `temporal_edges`, bổ sung diagnostics trung thực (`event_chain_source`, `parser_status`, `embedding_source`, `active_mb_backbones`, `fallback_reason`) và bỏ `decompose()` dư thừa trong `scripts/eval_live_query_gap.py`.
+  2. Bảo toàn ngữ nghĩa liên từ EN/VI (`simultaneous`, `before`, `after`, `unknown`) trong `src/videntra/query/rules.py` (`_FORWARD_SPLIT_RE` capturing group, `split_event_clauses_with_relations`) và `src/videntra/query/llm.py`; thêm `RELATION_TO_ID["unknown"] = -1`, `encode_relation_id()` (one-hot masked bằng 0, tương thích checkpoint) và relation-aware `_pava_isotonic` / `enforce_monotonic_start_order()` trong `src/videntra/localization/vpg_transformer.py`.
+  3. Hủy thực qua HTTP SSE disconnect trước khi vào lượt inference trong `src/videntra/api/search.py` (`_sse_gen` async poll 20ms với `request.is_disconnected()`, `QueueTicket.started`, `SearchInferenceQueue.cancelled_while_waiting_count`), kiểm chứng bằng loopback Uvicorn TCP disconnect thực và race test.
+  4. Tạo receipt duy nhất không ghi đè cùng provenance metadata (`src/videntra/evaluation/receipts.py`: `default_unique_receipt_path`, `assert_receipt_path_available`, `write_json_exclusive`, `collect_provenance`) và chạy lại `scripts/benchmark_sse_concurrency.py` (`sse_queued.json`: `c=1/2/4`, hủy TCP khi đang chờ, burst `12 -> 9 ok + 3 HTTP 429`).
+- **Đo lại Live Query Gap trên `Tune 200q` (`live_gap.json`):** `A (Canonical + 3-BB store)` `FC@1 = 28.00% (56/200)`, `B (Canonical + SigLIP2 online)` `FC@1 = 27.50% (55/200)`, `C (Live Parser + SigLIP2 online)` `FC@1 = 26.00% (52/200)`, `EN 18q = 0/18`, `VI 18q = 1/18`.
+- **3 thử nghiệm trên Tune (khóa Champion `vpg_sota_v3_span2d`):**
+  1. **Directed Relation Chain Scorer (`src/videntra/localization/relation_chain_scorer.py`):** Tốt nhất `lambda_rel=0.05` đạt `FC@1 = 25.00% (50/200)`, `net = -2 (+5/-7, CI95 [-4.5, 2.5] pp)` trên Tune `200q` (`EN 18q: 0->1`, `VI 18q: 1->1`).
+  2. **Kiểm toán 18 bộ Original/EN/VI & Rephrased Consistency:** Sau sửa 3 câu VI lệch nghĩa trước chạy, `sameVid = 17/18 (EN)` và `14/18 (VI)`, `tIoU = 0.603 (EN) / 0.581 (VI)` ở `off` (cùng 13 và 11 ca nhất quán nhưng cùng sai video/mốc thời gian); `relAcc = 44.16% (EN) / 42.86% (VI)`.
+  3. **3-Branch Boundary Refinement trên `Tune 400q` (`tune_dense128`):** `Champion Off = 34.00% (136/400)`, `Clause-Frame = 33.75% (135/400, net=-1)`, `Anchor-Frame = 34.00% (136/400, net=0)`.
+- **Promotion Gate:** Không mở `Valid-Confirm`, giữ niêm phong `Test` và `fresh_test`; giữ nguyên Champion `vpg_sota_v3_span2d`. Báo cáo chi tiết tại [benchmark/event_routing_grounding_20261203.md](../benchmark/event_routing_grounding_20261203.md).
+
 ## 03/12/2026 — Kế hoạch Antigravity sau review đường truy vấn và SSE
 
 - [Kế hoạch thực thi](plans/antigravity_event_routing_and_grounding.md) bao gồm bốn regression, phép đo lại A/B/C ở đầu vào grounder và ba thử nghiệm trên Tune theo thứ tự chấm quan hệ, kiểm tra nhất quán EN/VI, tinh chỉnh bằng frame neo. Receipt và quyết định về Champion sẽ được ghi ở lượt triển khai.

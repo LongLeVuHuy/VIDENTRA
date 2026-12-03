@@ -178,6 +178,20 @@ Chạy lại trên cùng 200 truy vấn Tune cho kết quả v3 đúng 55 chuỗ
 
 *(Ghi chú Zero Leakage: Mở `Valid-Confirm 400q` đúng 1 lần cho ứng viên thắng `H2` (`Frozen-Grid 2D-IoU-Gated g=0.20`, `+3/-0` trên `Tune 400q` -> `+1/-0` trên `Valid-Confirm 400q`), nâng Champion 3-Backbone `48f` lên **`124/400` (`31,00%`)** với `0` ca vỡ mới; `Test` & `fresh_test` giữ niêm phong tuyệt đối. Xem [Báo cáo ablation 03/12/2026](benchmark/vpg_chain_upgrade_ablation_20261203.md), [Receipt chẩn đoán 02/12/2026](benchmark/vpg_overlength_debias_ablation_20261202.md) và [Đối chứng sạch DMR-JRG](benchmark/dmr_jrg_vs_videntra_comparison_20261202.md).)*
 
+#### Sửa regression Event Routing, SSE Concurrency & Thử nghiệm Tune (`03/12/2026`)
+
+| Phương pháp | Tập | Video Hit@1 | Full-Chain@1 | Grounded Video@1 | Per-Event IoU>=0.5 | K>=4 | VRAM |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Canonical Clauses + 3-Backbone Store (sau sửa routing)** | `Tune` (`200q`) | 86.00% | 28.00% (`56/200`) | 32.50% | 55.70% | 16.81% | 3988.8 MiB |
+| **Canonical Clauses + SigLIP2 Online (sau sửa routing)** | `Tune` (`200q`) | 86.50% | 27.50% (`55/200`) | 33.50% | 53.85% | 15.93% | 3958.7 MiB |
+| **Live QueryParser + SigLIP2 Online (sau sửa routing)** | `Tune` (`200q`) | 87.00% | 26.00% (`52/200`) | 31.50% | 52.36% | 17.70% | 3958.7 MiB |
+| **Live Parser + Directed Relation Chain Scorer (`lambda_rel=0.05`)** | `Tune` (`200q`) | — | 25.00% (`50/200`, `-2`) | — | 51.09% | 15.93% (`18/113`) | 3595.6 MiB |
+| **Champion Grounder 128-frame (tắt tinh chỉnh đơn sự kiện)** | `Tune` (`400q`) | 90.00% | **34.00%** (`136/400`) | **37.75%** | — | 17.22% | 286.9 MiB |
+| **Champion Grounder 128-frame + Clause-Frame Boundary Refine** | `Tune` (`400q`) | 90.00% | 33.75% (`135/400`, `-1`) | 37.50% | — | 17.22% | 286.9 MiB |
+| **Champion Grounder 128-frame + Anchor-Frame Boundary Refine** | `Tune` (`400q`) | 90.00% | 34.00% (`136/400`, `net=0`) | 37.75% | — | 17.22% | 286.9 MiB |
+
+- **Kết luận Promotion Gate:** Không có biến thể mới nào vượt Champion `vpg_sota_v3_span2d` (`net > 0` không đạt), nên giữ nguyên Champion, **không** mở `Valid-Confirm` và tiếp tục niêm phong `Test` / `fresh_test`. Xem chi tiết cả 4 bản vá regression, benchmark SSE hàng đợi (`c=1/2/4`, hủy TCP thực và chặn quá tải `429`), kiểm toán 18 bộ EN/VI và số liệu đầy đủ tại [Báo cáo 03/12/2026](benchmark/event_routing_grounding_20261203.md).
+
 ### 5.3. ActivityNet Captions & VideoComp — Sealed Test (`Zero Leakage`, `seed = 20261124`)
 
 Chi tiết lưu tại [benchmark/activitynet_videocomp_benchmark_results.md](benchmark/activitynet_videocomp_benchmark_results.md) và [`.json`](benchmark/activitynet_videocomp_benchmark_results.json):

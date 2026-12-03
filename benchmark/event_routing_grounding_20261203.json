@@ -1,0 +1,48 @@
+{
+  "date": "2026-12-03",
+  "hardware": "NVIDIA GeForce RTX 3060 Laptop GPU (6144 MiB VRAM)",
+  "champion_decision": {
+    "champion_model": "vpg_sota_v3_span2d",
+    "valid_confirm_opened": false,
+    "test_and_fresh_test_sealed": true,
+    "reason": "Neither Experiment 1 (net=-2 on Tune 200q path C) nor Experiment 3 (best anchor_frame net=0, clause_frame net=-1 on Tune 400q) exceeded net > 0."
+  },
+  "raw_receipts_dir": "work/experiments/antigravity_review_14bd7479276f42c89fd3ae0726df9eca",
+  "sse_queued": {
+    "n_per_tier": 8,
+    "c1_e2e_p50_p95_ms": [2294.44, 3663.96],
+    "c2_e2e_p50_p95_ms": [2805.86, 4905.12],
+    "c4_e2e_p50_p95_ms": [6433.75, 10077.62],
+    "peak_vram_alloc_mib": 4968.4,
+    "real_tcp_cancel_pending_before_after": [1, 0],
+    "cancelled_before_inference_delta": 1,
+    "burst_12_ok_429_err": [9, 3, 0]
+  },
+  "phase2_live_gap_200q": {
+    "A_canonical_3bb_store": {"vh1": 172, "fc1": 56, "fc1_pct": 28.0, "k4p_fc1": 19, "pe05_pct": 55.7, "store_count": 200, "p50_ms": 608.17, "p95_ms": 922.1, "vram_mib": 3988.84},
+    "B_canonical_sig400_online": {"vh1": 173, "fc1": 55, "fc1_pct": 27.5, "k4p_fc1": 18, "pe05_pct": 53.85, "mean_jaccard_vs_A": 1.0, "p50_ms": 506.17, "p95_ms": 807.75, "vram_mib": 3958.71},
+    "C_live_parser_sig400_online": {"vh1": 174, "fc1": 52, "fc1_pct": 26.0, "k4p_fc1": 20, "pe05_pct": 52.36, "exact_k": 199, "same_k_text_mismatch": 92, "same_k_low_jaccard_lt07": 27, "p50_ms": 712.86, "p95_ms": 5043.19, "vram_mib": 3958.71},
+    "EN_18": {"vh1": 16, "fc1": 0, "exact_k": 7, "pe05_pct": 21.05},
+    "VI_18": {"vh1": 13, "fc1": 1, "exact_k": 9, "pe05_pct": 22.11}
+  },
+  "experiment1_relation_chain": {
+    "off_fc1": 52,
+    "best_on_lambda_005_fc1": 50,
+    "net": -2,
+    "ci95_pp": [-4.5, 2.5],
+    "k4p_off_on": [20, 18],
+    "en_18_fc1_off_on": [0, 1],
+    "vi_18_fc1_off_on": [1, 1]
+  },
+  "experiment2_rephrased_consistency": {
+    "EN_off": {"same_vid": 17, "tiou": 0.603, "rel_acc_pct": 44.16, "both_fc_hit": 0, "jointly_wrong": 13},
+    "EN_on": {"same_vid": 17, "tiou": 0.6183, "rel_acc_pct": 44.16, "both_fc_hit": 1, "jointly_wrong": 12},
+    "VI_off": {"same_vid": 14, "tiou": 0.5807, "rel_acc_pct": 42.86, "both_fc_hit": 1, "jointly_wrong": 11},
+    "VI_on": {"same_vid": 14, "tiou": 0.5514, "rel_acc_pct": 42.86, "both_fc_hit": 1, "jointly_wrong": 10}
+  },
+  "experiment3_anchor_refine_400q": {
+    "champion_off": {"e2e_fc1": 136, "gv_fc1": 151, "k4p_fc1": 36, "short_lt10s_hit": 156, "short_lt10s_total": 473},
+    "best_clause_frame": {"e2e_fc1": 135, "net": -1, "gv_fc1": 150, "k4p_fc1": 36, "short_lt10s_hit": 160, "applied": 61},
+    "best_anchor_frame": {"e2e_fc1": 136, "net": 0, "gv_fc1": 151, "k4p_fc1": 36, "short_lt10s_hit": 160, "applied": 61}
+  }
+}
