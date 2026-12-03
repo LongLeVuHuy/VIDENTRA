@@ -155,7 +155,7 @@ Chạy lại trên cùng 200 truy vấn Tune cho kết quả v3 đúng 55 chuỗ
 
 ### 5.2. Đối Chứng 3-Backbone Độc Lập (`Tune 400q` & `Valid-Confirm 400q`, `Test` & `fresh_test` Niêm Phong)
 
-Đánh giá với câu truy vấn tách chuẩn từ manifest trên tập candidate **`1.066` videos (`Tune`)** / **`1.078` videos (`Valid-Confirm`)**, `48` / `128` frames `PTS × 3 backbones`:
+Đánh giá với `400` câu truy vấn tách chuẩn từ manifest trên **`400` video ActivityNet xếp hạng Stage 1** (trong kho feature store `1.066` items ở `Tune` / `1.078` items ở `Valid-Confirm`, cả hai đều có `400/400` video gallery đủ đặc trưng `full::<id>`), `48` / `128` frames `PTS × 3 backbones`:
 
 | Phương pháp | Phân vùng | Video Hit@1 | Full-Chain Hit@1 (`tIoU ≥ 0.5`) | Given-Video Hit@1 | `K=3` Hit@1 | `K≥4` Hit@1 | Per-Event `tIoU ≥ 0.5` | Peak VRAM |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -273,7 +273,7 @@ pip install --no-build-isolation --no-deps -e .
 .\.venv\Scripts\python.exe -B -m videntra dataset verify
 .\.venv\Scripts\python.exe -B -m pytest -q
 
-# Mặc định tự nạp nền (co-resident) Query Chunking LLM (Qwen2.5-1.5B NF4) + VLM Reranker (Qwen2.5-VL-3B NF4) + vpg_sota_v3_span2d (48f/128f) + Sig400 CUDA, kèm màn hình chờ & SSE streaming (~3.3–3.4s E2E):
+# Mặc định tự nạp nền (co-resident) Query Chunking LLM (Qwen2.5-1.5B NF4) + VLM Reranker (Qwen2.5-VL-3B NF4) + vpg_sota_v3_span2d (48f/128f) + Sig400 CUDA, kèm màn hình chờ, SSE streaming và hàng đợi hữu hạn dùng chung (1 lượt GPU/lần, trả 429 khi đầy):
 .\.venv\Scripts\python.exe -B -m videntra serve --backend unified --host 127.0.0.1 --port 8000
 
 # Tùy chọn khởi động nhanh không nạp sẵn VLM/LLM nền (chế độ tối giản CPU rules):

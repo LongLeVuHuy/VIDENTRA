@@ -651,6 +651,7 @@ class UnifiedMultimodalSearchPipeline:
         span2d_blend: float = 1.0,
         vlm_refine_weakest: bool = False,
         online_mb_text_encoder: Any | None = None,
+        disable_mb_text_store_lookup: bool = False,
         grounder_vpg_abrr_weight: float = 0.0,
         text_encoder_device: str | None = None,
     ):
@@ -935,6 +936,7 @@ class UnifiedMultimodalSearchPipeline:
         self.span2d_blend = float(span2d_blend)
         self.vlm_refine_weakest = bool(vlm_refine_weakest)
         self.online_mb_text_encoder = online_mb_text_encoder
+        self.disable_mb_text_store_lookup = bool(disable_mb_text_store_lookup)
         self.grounder_vpg_abrr_weight = float(grounder_vpg_abrr_weight)
         self.multibackbone_features_dir: Path | None = (
             Path(multibackbone_features_dir) if multibackbone_features_dir is not None else None
@@ -1595,7 +1597,10 @@ class UnifiedMultimodalSearchPipeline:
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Serialize access to the shared SQLite connection and return request-local metadata."""
+        t_wait0 = time.perf_counter()
         with self._search_lock:
+            t_lock_acq = time.perf_counter()
+            lock_wait_ms = round((t_lock_acq - t_wait0) * 1000.0, 2)
             self.last_timings = {}
             self.last_diagnostics = {}
             moments = self.search(**kwargs)
@@ -1636,6 +1641,8 @@ class UnifiedMultimodalSearchPipeline:
             timings = dict(self.last_timings)
             if verify_relations:
                 timings["t_relation_ms"] = (time.perf_counter() - verify_start) * 1000.0
+            timings["lock_wait_ms"] = lock_wait_ms
+            timings["inference_ms"] = round((time.perf_counter() - t_lock_acq) * 1000.0, 2)
             cand_moments = self.last_diagnostics.get("all_candidate_moments", ())
             top_k = int(kwargs.get("top_k", 10))
             ranked_videos = self._build_ranked_videos(moments, cand_moments, top_k=top_k)
@@ -2104,12 +2111,13 @@ class UnifiedMultimodalSearchPipeline:
         sub_clauses: Sequence[str],
     ) -> tuple[dict[str, np.ndarray] | None, tuple[str, ...], bool]:
         """Resolve cached 3-BB clause vectors or fall back to online open-vocabulary encoding."""
-        t_idxs, missing_clauses = self._resolve_mb_clause_indices(mb, sub_clauses)
-        if not missing_clauses and len(t_idxs) >= 2:
-            tvecs = mb.get("tvecs") or {}
-            cl_embs = {b: tvecs[b][t_idxs] for b in ("pe_bigg", "pe_l", "sig400") if b in tvecs}
-            if cl_embs:
-                return cl_embs, tuple(cl_embs.keys()), False
+        if not self.disable_mb_text_store_lookup:
+            t_idxs, missing_clauses = self._resolve_mb_clause_indices(mb, sub_clauses)
+            if not missing_clauses and len(t_idxs) >= 2:
+                tvecs = mb.get("tvecs") or {}
+                cl_embs = {b: tvecs[b][t_idxs] for b in ("pe_bigg", "pe_l", "sig400") if b in tvecs}
+                if cl_embs:
+                    return cl_embs, tuple(cl_embs.keys()), False
         if self.online_mb_text_encoder is not None and len(sub_clauses) >= 2:
             try:
                 enc_map = self.online_mb_text_encoder.encode_clauses(sub_clauses)

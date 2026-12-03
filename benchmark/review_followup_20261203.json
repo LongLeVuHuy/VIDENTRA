@@ -1,0 +1,37 @@
+{
+  "date": "2026-12-03",
+  "hardware": "NVIDIA GeForce RTX 3060 Laptop GPU (6144 MiB VRAM)",
+  "gallery_counts": {
+    "tune": {"store_video_items": 1066, "activitynet_gallery_ids": 400, "gallery_with_full_feat": 400},
+    "valid_confirm": {"store_video_items": 1078, "activitynet_gallery_ids": 400, "gallery_with_full_feat": 400}
+  },
+  "tests": {
+    "baseline": {"passed": 708, "failed": 4},
+    "final_full_suite": {"passed": 719, "failed": 0, "warnings": 3, "duration_sec": 89.68}
+  },
+  "live_query_gap_tune200": {
+    "receipt": "work/experiments/live_query_gap_20261203/live_query_gap_after_fix.json",
+    "sig400_parity_cuda_cos_min": 0.999999,
+    "A_3bb_store": {"vh1": "172/200", "fc1": "55/200", "gv_pct": 32.0, "pe_pct": 55.58, "p50_ms": 607.98, "p95_ms": 1004.37},
+    "B_sig400_online": {"vh1": "177/200", "fc1": "55/200", "gv_pct": 31.5, "pe_pct": 52.59, "p50_ms": 555.55, "p95_ms": 907.67},
+    "C_live_parser_sig400": {"vh1": "174/200", "fc1": "52/200", "gv_pct": 31.5, "pe_pct": 52.7, "exact_k": "199/200", "p50_ms": 766.65, "p95_ms": 5119.47},
+    "EN_paraphrase_18": {"vh1": "16/18", "fc1": "0/18", "pe_pct": 24.21, "exact_k": "7/18", "p50_ms": 3795.22, "p95_ms": 4777.4},
+    "VI_paraphrase_18": {"vh1": "12/18", "fc1": "1/18", "pe_pct": 15.79, "exact_k": "8/18", "p50_ms": 4332.55, "p95_ms": 5014.21}
+  },
+  "single_event_boundary_refine_tune400": {
+    "receipt": "work/experiments/boundary_refine_20261203/tune_ablation.json",
+    "baseline": {"vh1": "360/400", "e2e_fc1": "136/400", "gv_fc1": "151/400", "k4p_fc1": "36/209", "short_lt10s": "156/473", "vram_mib": 286.92},
+    "best_net_fc1": -1,
+    "best_gate_candidate": false,
+    "valid_confirm_opened": false,
+    "decision": "Keep Champion vpg_sota_v3_span2d (gated g=0.20, b=1.0)"
+  },
+  "sse_concurrency": {
+    "baseline_receipt": "work/experiments/sse_concurrency_20261203/baseline_sse_concurrency.json",
+    "queued_receipt": "work/experiments/sse_concurrency_20261203/queued_sse_concurrency.json",
+    "queued_vram_mib": 4968.4,
+    "queued_fallback_c1_c2_c4": [0, 0, 0],
+    "baseline_fallback_c1_c2_c4": [0, 7, 9],
+    "burst_12": {"succeeded": 9, "rejected_429": 3, "other_errors": 0}
+  }
+}

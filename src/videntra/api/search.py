@@ -1,4 +1,6 @@
 """Search API routes and request/response models."""
+from collections import deque
+from dataclasses import dataclass, field
 import json
 import queue
 import threading
@@ -59,6 +61,119 @@ class SearchResponse(BaseModel):
 router = APIRouter(prefix="/v1", tags=["search"])
 
 
+class QueueFullError(RuntimeError):
+    """Raised when the bounded search inference queue has reached max_pending."""
+
+
+@dataclass(eq=False)
+class QueueTicket:
+    """Single queued inference ticket shared across `/v1/search` and `/v1/search/stream`."""
+
+    enqueued_at: float
+    granted: bool = False
+    released: bool = False
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    ready: threading.Event = field(default_factory=threading.Event)
+
+
+class SearchInferenceQueue:
+    """Thread-safe bounded FIFO queue serializing GPU inference across search endpoints."""
+
+    def __init__(self, *, max_concurrency: int = 1, max_pending: int = 8) -> None:
+        self.max_concurrency = max(1, int(max_concurrency))
+        self.max_pending = max(0, int(max_pending))
+        self._cond = threading.Condition()
+        self._active = 0
+        self._waiters: deque[QueueTicket] = deque()
+
+    @property
+    def active_count(self) -> int:
+        with self._cond:
+            return int(self._active)
+
+    @property
+    def pending_count(self) -> int:
+        with self._cond:
+            return sum(1 for w in self._waiters if not w.cancelled.is_set())
+
+    def _promote_next_locked(self) -> None:
+        while self._active < self.max_concurrency and self._waiters:
+            nxt = self._waiters.popleft()
+            if nxt.cancelled.is_set():
+                continue
+            self._active += 1
+            nxt.granted = True
+            nxt.ready.set()
+
+    def acquire_ticket(self) -> QueueTicket:
+        """Reserve an active slot immediately or enqueue a bounded waiter; raises QueueFullError if full."""
+        with self._cond:
+            now = time.perf_counter()
+            if self._active < self.max_concurrency:
+                self._active += 1
+                ticket = QueueTicket(enqueued_at=now, granted=True)
+                ticket.ready.set()
+                return ticket
+            live_pending = sum(1 for w in self._waiters if not w.cancelled.is_set())
+            if live_pending >= self.max_pending:
+                raise QueueFullError("Search inference queue is full")
+            ticket = QueueTicket(enqueued_at=now, granted=False)
+            self._waiters.append(ticket)
+            return ticket
+
+    def wait_for_turn(self, ticket: QueueTicket) -> tuple[bool, float]:
+        """Block until ticket is granted an inference slot or cancelled. Returns `(acquired, wait_ms)`."""
+        with self._cond:
+            while not ticket.granted and not ticket.cancelled.is_set():
+                self._cond.wait(timeout=0.05)
+            wait_ms = round((time.perf_counter() - ticket.enqueued_at) * 1000.0, 2)
+            if ticket.cancelled.is_set():
+                try:
+                    self._waiters.remove(ticket)
+                except ValueError:
+                    pass
+                if ticket.granted and not ticket.released:
+                    ticket.released = True
+                    self._active = max(0, self._active - 1)
+                    self._promote_next_locked()
+                    self._cond.notify_all()
+                return False, wait_ms
+            return True, wait_ms
+
+    def cancel(self, ticket: QueueTicket) -> None:
+        """Mark ticket cancelled; removes queued waiter immediately so slot is never wasted."""
+        with self._cond:
+            ticket.cancelled.set()
+            try:
+                self._waiters.remove(ticket)
+            except ValueError:
+                pass
+            ticket.ready.set()
+            self._cond.notify_all()
+
+    def release(self, ticket: QueueTicket) -> None:
+        """Idempotently release an active inference slot and promote the next live waiter."""
+        with self._cond:
+            if ticket.released or not ticket.granted:
+                return
+            ticket.released = True
+            self._active = max(0, self._active - 1)
+            self._promote_next_locked()
+            self._cond.notify_all()
+
+
+_QUEUE_INIT_LOCK = threading.Lock()
+
+
+def _get_search_queue(request: Request) -> SearchInferenceQueue:
+    with _QUEUE_INIT_LOCK:
+        sq = getattr(request.app.state, "search_queue", None)
+        if sq is None:
+            sq = SearchInferenceQueue(max_concurrency=1, max_pending=8)
+            request.app.state.search_queue = sq
+        return sq
+
+
 @router.get("/query/parse")
 def parse_query_endpoint(query: str) -> dict[str, Any]:
     """Parse a natural language query into validated QueryGraph JSON."""
@@ -102,6 +217,9 @@ def _format_pipeline_search_payload(
     warnings: list[str],
     search_result: dict[str, Any],
     t0: float,
+    queue_wait_ms: float | None = None,
+    ttfr_ms: float | None = None,
+    first_event_type: str | None = None,
 ) -> dict[str, Any]:
     from videntra.retrieval.unified_pipeline import unified_result_dict
 
@@ -133,6 +251,24 @@ def _format_pipeline_search_payload(
     for result, assessment in zip(results, rel_assessments):
         result["relation_assessment"] = assessment
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+    sr_timings = dict(search_result.get("timings") or {})
+    lock_wait_ms = float(sr_timings.get("lock_wait_ms", 0.0))
+    total_queue_wait_ms = round(float(queue_wait_ms or 0.0) + lock_wait_ms, 2)
+    inference_ms = round(float(sr_timings.get("inference_ms", sr_timings.get("t_total_ms", elapsed_ms))), 2)
+    timings_out: dict[str, Any] = {
+        **sr_timings,
+        "elapsed_ms": elapsed_ms,
+        "queue_wait_ms": total_queue_wait_ms,
+        "lock_wait_ms": round(lock_wait_ms, 2),
+        "inference_ms": inference_ms,
+        "measured": True,
+    }
+    if ttfr_ms is not None:
+        timings_out["ttfr_ms"] = round(float(ttfr_ms), 2)
+    elif first_event_type == "final":
+        timings_out["ttfr_ms"] = elapsed_ms
+    if first_event_type is not None:
+        timings_out["first_event_type"] = str(first_event_type)
     return {
         "request_id": req_id,
         "snapshot_id": snapshot_id,
@@ -142,7 +278,7 @@ def _format_pipeline_search_payload(
         "query_graph": query_graph_dict,
         "results": results,
         "warnings": warnings,
-        "timings": {"elapsed_ms": elapsed_ms, "measured": True, **(search_result.get("timings") or {})},
+        "timings": timings_out,
         "diagnostics": diag_summary,
         "video_durations": video_durations_out,
         "truncated": False,
@@ -171,15 +307,35 @@ def execute_search_stream(req: SearchRequest, request: Request) -> StreamingResp
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
+    search_queue = _get_search_queue(request)
+    try:
+        ticket = search_queue.acquire_ticket()
+    except QueueFullError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail="Hàng đợi suy luận tìm kiếm đang đầy. Vui lòng thử lại sau giây lát.",
+            headers={"Retry-After": "1"},
+        ) from exc
+
     event_queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
+    stream_state: dict[str, Any] = {"first_event_type": None, "ttfr_ms": None}
 
     def _run_worker() -> None:
+        acquired = False
+        queue_wait_ms = 0.0
         try:
+            acquired, queue_wait_ms = search_queue.wait_for_turn(ticket)
+            if not acquired:
+                return
             query_graph_dict, parser_status, warnings = _prepare_pipeline_query_context(req, pipeline)
 
             def _on_stage(stage_name: str, payload: dict[str, Any]) -> None:
                 if stage_name != "stage1_vpg":
                     return
+                ttfr_now = round((time.perf_counter() - t0) * 1000.0, 2)
+                if stream_state["first_event_type"] is None:
+                    stream_state["first_event_type"] = "partial"
+                    stream_state["ttfr_ms"] = ttfr_now
                 partial_doc = _format_pipeline_search_payload(
                     req_id=req_id,
                     snapshot_id=snapshot_id,
@@ -189,6 +345,9 @@ def execute_search_stream(req: SearchRequest, request: Request) -> StreamingResp
                     warnings=warnings,
                     search_result=payload,
                     t0=t0,
+                    queue_wait_ms=queue_wait_ms,
+                    ttfr_ms=stream_state["ttfr_ms"],
+                    first_event_type=stream_state["first_event_type"],
                 )
                 partial_doc["truncated"] = len(payload.get("moments") or []) >= req.top_k
                 event_queue.put(("partial", partial_doc))
@@ -205,6 +364,8 @@ def execute_search_stream(req: SearchRequest, request: Request) -> StreamingResp
                 lean_vpg=req.lean_vpg,
                 stage_callback=_on_stage,
             )
+            if stream_state["first_event_type"] is None:
+                stream_state["first_event_type"] = "final"
             final_doc = _format_pipeline_search_payload(
                 req_id=req_id,
                 snapshot_id=snapshot_id,
@@ -214,23 +375,33 @@ def execute_search_stream(req: SearchRequest, request: Request) -> StreamingResp
                 warnings=warnings,
                 search_result=search_result,
                 t0=t0,
+                queue_wait_ms=queue_wait_ms,
+                ttfr_ms=stream_state["ttfr_ms"],
+                first_event_type=stream_state["first_event_type"],
             )
             final_doc["truncated"] = len(search_result.get("moments") or []) >= req.top_k
             event_queue.put(("final", final_doc))
         except Exception as exc:
             event_queue.put(("error", {"detail": str(exc)}))
         finally:
+            if acquired:
+                search_queue.release(ticket)
+            else:
+                search_queue.cancel(ticket)
             event_queue.put(None)
 
     threading.Thread(target=_run_worker, name="videntra-sse-search", daemon=True).start()
 
     def _sse_gen():
-        while True:
-            item = event_queue.get()
-            if item is None:
-                break
-            ev_name, payload = item
-            yield f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        try:
+            while True:
+                item = event_queue.get()
+                if item is None:
+                    break
+                ev_name, payload = item
+                yield f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        finally:
+            search_queue.cancel(ticket)
 
     return StreamingResponse(
         _sse_gen(),
@@ -273,30 +444,53 @@ def execute_search(req: SearchRequest, request: Request) -> SearchResponse:
     video_durations_out: dict[str, float] = {}
 
     if pipeline is not None:
-        query_graph_dict, parser_status, warnings = _prepare_pipeline_query_context(req, pipeline)
-        search_result = pipeline.search_with_metadata(
-            snapshot_id=snapshot_id,
-            verify_relations=req.verify_relations and req.mode == "accurate",
-            rerank_with_relations=req.rerank_with_relations,
-            query=req.query,
-            top_k=req.top_k,
-            mode=req.mode,
-            ranking_mode=req.ranking_mode,
-            filters=req.filters,
-            lean_vpg=req.lean_vpg,
-        )
-        payload = _format_pipeline_search_payload(
-            req_id=req_id,
-            snapshot_id=snapshot_id,
-            pipeline=pipeline,
-            query_graph_dict=query_graph_dict,
-            parser_status=parser_status,
-            warnings=warnings,
-            search_result=search_result,
-            t0=t0,
-        )
-        payload["truncated"] = len(search_result.get("moments") or []) >= req.top_k
-        return SearchResponse(**payload)
+        search_queue = _get_search_queue(request)
+        try:
+            ticket = search_queue.acquire_ticket()
+        except QueueFullError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail="Hàng đợi suy luận tìm kiếm đang đầy. Vui lòng thử lại sau giây lát.",
+                headers={"Retry-After": "1"},
+            ) from exc
+
+        acquired = False
+        try:
+            acquired, queue_wait_ms = search_queue.wait_for_turn(ticket)
+            if not acquired:
+                raise HTTPException(status_code=499, detail="Request cancelled while waiting in queue")
+            query_graph_dict, parser_status, warnings = _prepare_pipeline_query_context(req, pipeline)
+            search_result = pipeline.search_with_metadata(
+                snapshot_id=snapshot_id,
+                verify_relations=req.verify_relations and req.mode == "accurate",
+                rerank_with_relations=req.rerank_with_relations,
+                query=req.query,
+                top_k=req.top_k,
+                mode=req.mode,
+                ranking_mode=req.ranking_mode,
+                filters=req.filters,
+                lean_vpg=req.lean_vpg,
+            )
+            payload = _format_pipeline_search_payload(
+                req_id=req_id,
+                snapshot_id=snapshot_id,
+                pipeline=pipeline,
+                query_graph_dict=query_graph_dict,
+                parser_status=parser_status,
+                warnings=warnings,
+                search_result=search_result,
+                t0=t0,
+                queue_wait_ms=queue_wait_ms,
+                first_event_type="final",
+            )
+            payload["timings"]["ttfr_ms"] = payload["timings"]["elapsed_ms"]
+            payload["truncated"] = len(search_result.get("moments") or []) >= req.top_k
+            return SearchResponse(**payload)
+        finally:
+            if acquired:
+                search_queue.release(ticket)
+            else:
+                search_queue.cancel(ticket)
 
     elif req.mode == "accurate":
         # Legacy fallback mode with engine and text_store
