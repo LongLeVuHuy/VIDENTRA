@@ -428,3 +428,84 @@ def test_startup_state_loading_gate_and_health_telemetry(tmp_path):
     assert "healthLlmPill" in ui_html
     assert "pollStartupHealth" in ui_html
 
+
+def test_search_stream_sse_progressive_events_and_loading_gate():
+    import json
+    from fastapi.testclient import TestClient
+    from videntra.api.app import StartupState, create_app
+    from videntra.retrieval.unified_pipeline import RankedMoment
+
+    class FakeStreamPipeline:
+        video_durations = {"vid_1": 30.0}
+        query_decomposer = None
+
+        def search_with_metadata(self, *, snapshot_id: str, stage_callback=None, **_kwargs):
+            partial_m = RankedMoment(
+                moment_id="vid_1_0.0_10.0",
+                video_id="vid_1",
+                moment_start_seconds=0.0,
+                moment_end_seconds=10.0,
+                start_original_frame_index=0,
+                end_original_frame_index=50,
+                representative_original_frame_index=25,
+                representative_timestamp_seconds=5.0,
+                ranking_score=0.75,
+                match_status="visual+lean_vpg",
+            )
+            if stage_callback is not None:
+                stage_callback(
+                    "stage1_vpg",
+                    {
+                        "moments": [partial_m],
+                        "timings": {"t_total_ms": 180.0, "t_vlm_ms": 0.0},
+                        "diagnostics": {"stage2_retrieval_path": "lean_vpg_cascade_48f", "vlm_pending": True},
+                    },
+                )
+            final_m = RankedMoment(
+                moment_id="vid_1_1.0_9.0",
+                video_id="vid_1",
+                moment_start_seconds=1.0,
+                moment_end_seconds=9.0,
+                start_original_frame_index=5,
+                end_original_frame_index=45,
+                representative_original_frame_index=25,
+                representative_timestamp_seconds=5.0,
+                ranking_score=0.92,
+                match_status="vlm_reranked",
+            )
+            return {
+                "snapshot_id": snapshot_id,
+                "moments": [final_m],
+                "timings": {"t_total_ms": 950.0, "t_vlm_ms": 770.0},
+                "diagnostics": {"stage2_retrieval_path": "lean_vpg_cascade_48f", "lean_vpg_cascade_used": True},
+                "relation_assessments": [None],
+            }
+
+    st_loading = StartupState(initial_status="loading")
+    app_loading = create_app(pipeline=FakeStreamPipeline(), startup_state=st_loading)
+    assert TestClient(app_loading).post("/v1/search/stream", json={"query": "chef cooks", "top_k": 5}).status_code == 503
+
+    app_ready = create_app(pipeline=FakeStreamPipeline(), startup_state=StartupState(initial_status="ready"))
+    client = TestClient(app_ready)
+    resp = client.post("/v1/search/stream", json={"query": "chef cooks", "top_k": 5})
+    assert resp.status_code == 200
+    assert "text/event-stream" in resp.headers["content-type"]
+
+    events: list[tuple[str, dict]] = []
+    cur_ev = ""
+    for line in resp.text.splitlines():
+        if line.startswith("event:"):
+            cur_ev = line.split(":", 1)[1].strip()
+        elif line.startswith("data:"):
+            events.append((cur_ev, json.loads(line.split(":", 1)[1].strip())))
+
+    assert [name for name, _ in events] == ["partial", "final"]
+    assert events[0][1]["results"][0]["moment_start_seconds"] == 0.0
+    assert events[1][1]["results"][0]["moment_start_seconds"] == 1.0
+    assert events[1][1]["results"][0]["match_status"] == "vlm_reranked"
+
+    ui_html = client.get("/").text
+    assert "/v1/search/stream" in ui_html
+    assert 'id="searchBtn" type="button"' in ui_html
+
+

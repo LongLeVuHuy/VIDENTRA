@@ -410,3 +410,86 @@ def test_vlm_refine_weakest_event_boundaries_monotonic(tmp_path: Path) -> None:
     assert updated[0]["start_sec"] <= updated[1]["start_sec"] <= updated[2]["start_sec"]
     assert updated[1]["start_sec"] != spans[1]["start_sec"] or updated[1]["end_sec"] != spans[1]["end_sec"]
 
+
+def test_vlm_reranker_pixel_caps_and_parallel_storyboards(tmp_path: Path, monkeypatch) -> None:
+    import sys
+    import types
+    from PIL import Image
+    from videntra.ranking.vlm_reranker import Qwen25VLReranker
+
+    kf_by_vid = {}
+    vids = ["vid_a", "vid_b", "vid_c"]
+    for vid in vids:
+        entries = []
+        for idx in range(4):
+            p = tmp_path / f"{vid}_{idx}.jpg"
+            Image.new("RGB", (64, 48), color=(30 * idx, 60, 120)).save(p, format="JPEG")
+            entries.append({"pts_time": float(idx * 3 + 1), "source_frame_index": idx * 5, "keyframe_path": str(p)})
+        kf_by_vid[vid] = entries
+
+    reranker = Qwen25VLReranker(
+        enabled=True,
+        device="cpu",
+        min_pixels=128 * 28 * 28,
+        max_pixels=256 * 28 * 28,
+        attn_implementation="sdpa",
+        storyboard_workers=4,
+    )
+    assert reranker.min_pixels == 128 * 28 * 28
+    assert reranker.max_pixels == 256 * 28 * 28
+    assert reranker.attn_implementation == "sdpa"
+    assert reranker.storyboard_workers == 4
+
+    proc_calls: list[dict] = []
+
+    class FakeTok:
+        padding_side = "right"
+
+        def encode(self, word, add_special_tokens=False):
+            return [10] if word.lower() == "yes" else [20]
+
+    class FakeProc:
+        tokenizer = FakeTok()
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):
+            return "prompt"
+
+    class FakeAutoProc:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            proc_calls.append(kwargs)
+            return FakeProc()
+
+    class FakeModel:
+        def to(self, _dev):
+            return self
+
+        def eval(self):
+            return self
+
+    class FakeVLCls:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            return FakeModel()
+
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.AutoProcessor = FakeAutoProc
+    fake_tf.Qwen2_5_VLForConditionalGeneration = FakeVLCls
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    assert reranker.preload() is True
+    assert proc_calls and proc_calls[0]["min_pixels"] == 128 * 28 * 28
+    assert proc_calls[0]["max_pixels"] == 256 * 28 * 28
+
+    scored_order: list[int] = []
+    reranker._score_images = lambda imgs, _prompts: [float(i + 1) for i, _ in enumerate(imgs)]  # type: ignore[method-assign]
+    scores = reranker.score_query_candidates(
+        "test query",
+        vids,
+        {v: tmp_path / f"{v}.mp4" for v in vids},
+        keyframes_by_id=kf_by_vid,
+    )
+    assert list(scores.keys()) == vids
+    assert all(isinstance(v, float) for v in scores.values())
+
+

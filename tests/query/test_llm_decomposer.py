@@ -1353,4 +1353,67 @@ def test_local_small_llm_backend_quant_nf4_and_preload_contract():
     assert disabled_backend.is_loaded is False
 
 
+def test_fast_sentence_bypass_and_llama_cpp_gpu_grammar(tmp_path, monkeypatch):
+    import sys
+    import types
+    from videntra.query.llm import AdaptiveQueryDecomposer, LocalSmallLLMBackend
+
+    llm_calls: list[str] = []
+
+    def fake_gen(prompt: str) -> str:
+        llm_calls.append(prompt)
+        return '{"lang":"en","events":[{"id":"e1","vis":"woman walks in"},{"id":"e2","vis":"sits down"}],"spatial":[],"temporal":[{"first":"e1","op":"before","second":"e2"}]}'
+
+    backend = LocalSmallLLMBackend(enabled=True, generate_fn=fake_gen)
+    decomp = AdaptiveQueryDecomposer(
+        llm_backend=backend,
+        enable_disk_cache=False,
+        fast_sentence_bypass=True,
+    )
+
+    plan_fast = decomp.decompose("A chef chops vegetables. Then he fries them in a pan.")
+    assert plan_fast.routing_mode == "fast_sentence_split"
+    assert plan_fast.query_graph.parser.status == "validated"
+    assert len(plan_fast.visual_clauses) == 2
+    assert len(llm_calls) == 0
+
+    decomp.decompose("a woman walks in picks up a guitar then sits down")
+    assert len(llm_calls) == 1
+
+    decomp.decompose("Một người đàn ông bước vào phòng. Sau đó anh ta ngồi xuống.")
+    assert len(llm_calls) == 2
+
+    decomp.decompose('A man holds a sign saying "EXIT". Then he leaves.')
+    assert len(llm_calls) == 3
+
+    gguf = tmp_path / "tiny.gguf"
+    gguf.write_bytes(b"GGUF")
+    init_calls: list[dict] = []
+    chat_calls: list[dict] = []
+
+    class FakeLlama:
+        def __init__(self, **kwargs):
+            init_calls.append(kwargs)
+
+        def create_chat_completion(self, **kwargs):
+            chat_calls.append(kwargs)
+            return {"choices": [{"message": {"content": '{"events":["step 1"]}'}}]}
+
+    fake_mod = types.ModuleType("llama_cpp")
+    fake_mod.Llama = FakeLlama
+    monkeypatch.setitem(sys.modules, "llama_cpp", fake_mod)
+
+    gguf_backend = LocalSmallLLMBackend(
+        model_path=gguf,
+        backend="llama_cpp",
+        enabled=True,
+        n_gpu_layers=-1,
+    )
+    out = gguf_backend.generate("hello")
+    assert out == '{"events":["step 1"]}'
+    assert init_calls and init_calls[0]["n_gpu_layers"] == -1
+    assert chat_calls and chat_calls[0].get("response_format") == {"type": "json_object"}
+
+
+
 

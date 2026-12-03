@@ -419,6 +419,7 @@ def _resolve_unified_serve_runtime(args, resolved_device: str) -> dict[str, obje
         enable_vlm = bool(preload_all and cuda_ok and has_local_vlm)
 
     text_enc_device = "cpu" if (cuda_ok and enable_llm and enable_vlm and total_vram_gb <= 8.5) else resolved_device
+    sig400_device = resolved_device if (cuda_ok and total_vram_gb >= 5.5) else "cpu"
     return {
         "preload_all": preload_all,
         "llm_quant": llm_quant,
@@ -428,6 +429,7 @@ def _resolve_unified_serve_runtime(args, resolved_device: str) -> dict[str, obje
         "enable_vlm": enable_vlm,
         "rules_only": not enable_llm,
         "text_enc_device": text_enc_device,
+        "sig400_device": sig400_device,
     }
 
 
@@ -462,8 +464,9 @@ def _build_unified_serve_pipeline(args, resolved_device: str, rt: dict[str, obje
     vlm_refine_flag = bool(getattr(args, "vlm_refine_weakest", False))
 
     text_enc_device = str(rt["text_enc_device"])
+    sig400_device = str(rt.get("sig400_device", text_enc_device))
     online_mb_enc = (
-        OnlineMultiBackboneTextEncoder(device=text_enc_device)
+        OnlineMultiBackboneTextEncoder(device=sig400_device)
         if (lean_flag and resolve_local_sig400_dir() is not None)
         else None
     )
@@ -472,12 +475,16 @@ def _build_unified_serve_pipeline(args, resolved_device: str, rt: dict[str, obje
         llm_backend = LocalSmallLLMBackend(
             enabled=True,
             quant=str(rt["llm_quant"]),
-            deadline_ms=5000 if bool(rt["cuda_ok"]) else 8000,
+            deadline_ms=4500 if bool(rt["cuda_ok"]) else 8000,
+            max_new_tokens=96,
+            prompt_version="event-chunk-aligned-v2",
         )
         query_decomposer = AdaptiveQueryDecomposer(
             llm_backend=llm_backend,
             rules_only=False,
             enable_disk_cache=False,
+            prompt_version="event-chunk-aligned-v2",
+            fast_sentence_bypass=True,
         )
         decomp_kwargs: dict[str, object] = {"query_decomposer": query_decomposer}
     else:
@@ -488,7 +495,12 @@ def _build_unified_serve_pipeline(args, resolved_device: str, rt: dict[str, obje
         enabled=enable_vlm,
         quant="nf4_4bit",
         device=resolved_device,
-        fusion_config=VLMFusionConfig(margin_gate=0.32),
+        fusion_config=VLMFusionConfig(margin_gate=0.32, top_k_rerank=3),
+        tile_size=(160, 120),
+        min_pixels=128 * 28 * 28,
+        max_pixels=256 * 28 * 28,
+        attn_implementation="sdpa",
+        storyboard_workers=4,
     )
 
     pipeline = UnifiedMultimodalSearchPipeline(
@@ -559,7 +571,7 @@ def handle_serve(args):
         if bool(rt["preload_all"]):
             stages = [
                 {"id": "index", "label": "Corpus Index & VPG Stores"},
-                {"id": "encoders_vpg", "label": f"SigLIP2 ({rt['text_enc_device']}) + Grounder"},
+                {"id": "encoders_vpg", "label": f"SigLIP2 ({rt['text_enc_device']}) + Sig400 ({rt['sig400_device']}) + VPG 48f/128f"},
                 {"id": "llm_chunker", "label": "Query Chunking LLM (Qwen2.5-1.5B NF4)"},
                 {"id": "vlm_reranker", "label": "VLM Reranker (Qwen2.5-VL-3B NF4)"},
                 {"id": "warmup", "label": "Pipeline Warmup & Self-Check"},
@@ -573,16 +585,22 @@ def handle_serve(args):
                 fastapi_app.state.pipeline = pipe
                 st.finish_stage("index", "ready", f"{len(pipe.video_durations)} videos")
 
-                st.start_stage("encoders_vpg", "Nạp SigLIP2 text encoder & 3-BB VPG stores...")
+                st.start_stage("encoders_vpg", "Nạp SigLIP2/Sig400 + VPG 48f/128f stores...")
                 try:
                     pipe.encode_texts(["warmup query"])
                     if lean_flag:
                         pipe._ensure_grounder_v2()
                         pipe._ensure_multibackbone_store()
+                        if pipe.multibackbone_dense128_dir is not None:
+                            pipe._ensure_multibackbone_dense128_store()
                     if online_mb_enc is not None:
                         online_mb_enc._ensure_sig400_loaded()
                         online_mb_enc.encode_clauses(["warmup clause"])
-                    st.finish_stage("encoders_vpg", "ready", f"Text@{rt['text_enc_device']}, VPG@{resolved_device}")
+                    st.finish_stage(
+                        "encoders_vpg",
+                        "ready",
+                        f"SigLIP2@{rt['text_enc_device']}, Sig400@{rt['sig400_device']}, VPG 48f/128f@{resolved_device}",
+                    )
                 except Exception as exc:
                     degraded = True
                     st.finish_stage("encoders_vpg", "degraded", str(exc)[:120])
@@ -593,7 +611,7 @@ def handle_serve(args):
                         ok_llm = pipe.query_decomposer.preload()
                         if ok_llm:
                             pipe.query_decomposer.decompose(
-                                "a person walks into a room then sits down",
+                                "a person walks into a room picks up a cup then sits down",
                                 mode="force_llm",
                             )
                             q_tag = getattr(pipe.query_decomposer.llm_backend, "_loaded_quant", None) or rt["llm_quant"]
@@ -612,7 +630,7 @@ def handle_serve(args):
                     try:
                         ok_vlm = bool(pipe.vlm_reranker is not None and pipe.vlm_reranker.preload())
                         if ok_vlm:
-                            st.finish_stage("vlm_reranker", "ready", "NF4 (gate=0.32)")
+                            st.finish_stage("vlm_reranker", "ready", "NF4 (top3, gate=0.32)")
                         else:
                             degraded = True
                             st.finish_stage("vlm_reranker", "degraded", "VLM unavailable")
@@ -634,6 +652,8 @@ def handle_serve(args):
                 if lean_flag:
                     pipeline._ensure_grounder_v2()
                     pipeline._ensure_multibackbone_store()
+                    if pipeline.multibackbone_dense128_dir is not None:
+                        pipeline._ensure_multibackbone_dense128_store()
                 if online_mb_enc is not None:
                     online_mb_enc._ensure_sig400_loaded()
             except Exception:

@@ -1,5 +1,18 @@
 # Tiến độ triển khai VIDENTRA
 
+## 03/12/2026 (c) — Tối Ưu Độ Trễ Toàn Pipeline Dưới `3.5s` E2E + SSE Progressive Streaming (`/v1/search/stream`)
+
+- **Tối ưu 6 tầng khâu suy luận & truyền tải (`llm.py`, `vlm_reranker.py`, `unified_pipeline.py`, `cli.py`, `search.py`, `ui_html.py`):**
+  - [`src/videntra/query/llm.py`](../src/videntra/query/llm.py): thêm `fast_sentence_bypass` trên `AdaptiveQueryDecomposer` (tách nhanh câu tiếng Anh đã phân tách dấu chấm trong `< 5 ms`, vẫn giữ LLM cho câu run-on không dấu chấm, tiếng Việt và câu có OCR/ASR/phủ định), bật `attn_implementation="sdpa"`, hỗ trợ `n_gpu_layers` + `response_format={"type":"json_object"}` cho GGUF `llama_cpp`; phục vụ chuyển sang `event-chunk-aligned-v2` (`max_new_tokens=96`, `deadline_ms=4500`).
+  - [`src/videntra/ranking/vlm_reranker.py`](../src/videntra/ranking/vlm_reranker.py): thêm giới hạn `min_pixels=128*28^2`, `max_pixels=256*28^2`, `attn_implementation="sdpa"`, `tile_size=(160, 120)`, `top_k_rerank=3` và dựng storyboard song song đa luồng (`storyboard_workers=4`, bảo vệ bằng `_storyboard_lock`).
+  - [`src/videntra/cli.py`](../src/videntra/cli.py): bổ sung preload `pipe._ensure_multibackbone_dense128_store()` lúc startup (loại bỏ `~4.2s` đọc ổ cứng ở query đầu) và đưa `OnlineMultiBackboneTextEncoder` (`SigLIP2-SO400M` text tower) lên CUDA.
+  - [`src/videntra/retrieval/unified_pipeline.py`](../src/videntra/retrieval/unified_pipeline.py), [`src/videntra/api/search.py`](../src/videntra/api/search.py), [`src/videntra/api/ui_html.py`](../src/videntra/api/ui_html.py): thêm `stage_callback`, endpoint SSE `POST /v1/search/stream` (`event: partial` + `event: final` với `503` loading gate), sửa nút `#searchBtn` (`type="button"` + event listener) và render kết quả lũy tiến `TTFR` trên Web UI.
+- **Kiểm chứng thực tế sau tối ưu (RTX 3060 6GB + `/browser` QA):**
+  - `pytest -q tests/api/ tests/query/test_llm_decomposer.py tests/localization/test_vpg_transformer.py tests/ranking/test_vlm_p0_p1_upgrades.py`: **`130 passed` (`0` failed)**.
+  - Boot preload đầy đủ `index + dense128 + Sig400 CUDA + Qwen2.5-1.5B NF4 + Qwen2.5-VL-3B NF4` trong **`57,185.6 ms`** (`VRAM: 4827/6144 MiB`, `4,826.8 MiB alloc / 4,902.0 MiB res`, `0` lỗi JS, `0` tràn ngang).
+  - **Query 1** (bấm trực tiếp `#searchBtn`, `"A chef chops fresh vegetables on a wooden board. Then he fries them in a hot pan."`): `QueryGraph` **`VALIDATED`** (2 sự kiện), **`TTFR = 1,925 ms`**, **`Total E2E = 3,395.6 ms`** (`Parse: 4.6ms`, `Encode: 260.5ms`, `Shortlist: 810.8ms`, `VPG/Ground: 721.0ms`, `VLM: 1,470.4ms`).
+  - **Query 2** (câu run-on không dấu chấm qua live `Qwen2.5-1.5B` NF4, `"a woman walks into a kitchen picks up a pan and starts cooking"`): LLM tách chuẩn 3 sự kiện **`VALIDATED`**, **`TTFR = 2,040 ms`**, **`Total E2E = 3,281.1 ms`** (`VLM: 1,241.3ms`, pipeline `1,770.9ms`), giảm **`4.24×`** so với `13,916.01 ms`.
+
 ## 03/12/2026 (b) — Co-Resident Preload Query Chunking LLM + VLM 4-bit NF4 & Startup Loading Screen (`videntra serve`)
 
 - **Đo kiểm chứng đồng cư trú RTX 3060 6GB (`6,144 MiB` VRAM + `32 GB` RAM):**

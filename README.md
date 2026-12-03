@@ -91,15 +91,15 @@ flowchart TB
 
 ## 3. Phân Tải RTX 3060 6GB Local-First & Ngân Sách VRAM
 
-Hệ thống chạy mặc định **Local-First** trên **CPU + `NVIDIA GeForce RTX 3060 Laptop GPU` (`6.144 MB` VRAM) + `32 GB` RAM**. Ở chế độ **Co-Resident Serving (`videntra serve --backend unified`, mặc định `--preload-all`)**, cả **Query Chunking LLM (`4-bit NF4`)** và **VLM Reranker (`4-bit NF4`)** cùng `CrossModalVPGTransformer` nạp song song vào GPU khi khởi động với màn hình chờ `#startupOverlay`, trong khi `SigLIP2` text towers chuyển sang CPU (`32 GB` RAM, LRU cache) để giữ tổng VRAM an toàn; các pipeline benchmark/offline vẫn giữ nguyên cơ chế tuần tự `1 model/pha` + `unload()`:
+Hệ thống chạy mặc định **Local-First** trên **CPU + `NVIDIA GeForce RTX 3060 Laptop GPU` (`6.144 MB` VRAM) + `32 GB` RAM**. Ở chế độ **Co-Resident Serving (`videntra serve --backend unified`, mặc định `--preload-all`)**, hệ thống khởi tạo tức thì cổng HTTP cùng màn hình chờ `#startupOverlay` và nạp song song **`SigLIP2-SO400M` text (`float16` CUDA)** + **`CrossModalVPGTransformer` (`48f` & `128f` stores)** + **Query Chunking LLM (`4-bit NF4`)** + **VLM Reranker (`4-bit NF4`)** vào GPU (`4,827 / 6,144 MiB` VRAM), giữ tháp `SigLIP2-base` trên CPU (`32 GB` RAM) và phát kết quả lũy tiến qua SSE (`/v1/search/stream`) dưới `3.5s` E2E; các pipeline benchmark/offline vẫn giữ nguyên cơ chế tuần tự `1 model/pha` + `unload()`:
 
 | Thành phần | Định dạng / Cấu hình | Peak VRAM đo thực tế | Vai trò & Quy tắc Local RTX 3060 6GB |
 | :--- | :--- | :---: | :--- |
-| **Faiss + 3-BB Shortlist + PAVA** | NumPy Float32 / CPU | `0 MB` GPU | Nhân ma trận Frame-Clause cosine & xếp hạng `< 5 ms` |
-| **`OnlineMultiBackboneTextEncoder`** (`SigLIP2-SO400M`) | Text tower `float16` CUDA *(offline)* / `float32` CPU *(co-resident serve)* | `~850 MiB` *(CUDA)* / **`0 MiB`** *(CPU RAM cache)* | Mã hóa live mọi truy vấn *open-vocabulary* (`58 ms` CUDA / `580 ms` CPU lần đầu, cache RAM) |
-| **`CrossModalVPGTransformer` (`3 seeds`)** | Tensor `bfloat16/float32` CUDA | **`181.5–336.5 MiB`** | Định vị toàn chuỗi `K × M` + Coarse-to-Fine `48f->128f` (`81–323 ms`) |
-| **Query Decomposer LLM** (`Qwen2.5-1.5B-Instruct`) | `bitsandbytes` **4-bit NF4** *(serve)* / `float16` *(Phase A solo)* | **`1,145.9 MiB`** *(cộng dồn NF4)* / `3,796.6 MB` *(FP16)* | Tự nạp sẵn cùng VLM ở `videntra serve`; có `deadline_ms` bảo vệ và fallback rules `< 1 ms` |
-| **Stage-2 VLM Reranker** (`Qwen2.5-VL-3B-Instruct`) | `bitsandbytes` **4-bit NF4** (`bs=1`, `gate=0.32`) | **`3,456 MiB`** *(cộng dồn cả LLM NF4 + VPG + VLM NF4 trên `6,144 MiB`)* | Nạp sẵn qua `--preload-all` (`52.7s` boot trên RTX 3060); kích hoạt theo margin gate `0.32` + storyboard 2×4 |
+| **Faiss + 3-BB Shortlist + PAVA** | NumPy Float32 / CPU | `0 MB` GPU | Nhân ma trận Frame-Clause cosine & xếp hạng `< 50 ms` |
+| **`OnlineMultiBackboneTextEncoder`** (`SigLIP2-SO400M`) | Text tower `float16` CUDA | `~850 MiB` *(độc lập)* | Mã hóa live mọi truy vấn *open-vocabulary* (`~58–223 ms` CUDA, cache RAM) |
+| **`CrossModalVPGTransformer` (`3 seeds`)** | Tensor `bfloat16/float32` CUDA | **`181.5–336.5 MiB`** | Định vị toàn chuỗi `K × M` + Coarse-to-Fine `48f->128f` (`~239–721 ms` E2E sau preload `dense128`) |
+| **Query Decomposer LLM** (`Qwen2.5-1.5B-Instruct`) | `bitsandbytes` **4-bit NF4** (`event-chunk-aligned-v2`, `sdpa`) | **`1,145.9 MiB`** *(cộng dồn NF4)* / `3,796.6 MB` *(FP16)* | Tự nạp sẵn cùng VLM ở `videntra serve`; bật `fast_sentence_bypass` (`< 5 ms`) cho câu có dấu chấm, LLM NF4 tách câu dài liền mạch |
+| **Stage-2 VLM Reranker** (`Qwen2.5-VL-3B-Instruct`) | `bitsandbytes` **4-bit NF4** (`top_k=3`, `gate=0.32`, `max_pixels=256*28^2`, `sdpa`) | **`4,827 MiB`** *(tổng cộng dồn đầy đủ cả LLM + VLM + Sig400 + VPG trên `6,144 MiB`)* | Nạp sẵn qua `--preload-all` (`57.2s` boot); dựng storyboard đa luồng CPU + suy luận `~1.24–1.47s`, phát SSE tức thì trước khi rerank |
 
 ---
 
@@ -273,7 +273,7 @@ pip install --no-build-isolation --no-deps -e .
 .\.venv\Scripts\python.exe -B -m videntra dataset verify
 .\.venv\Scripts\python.exe -B -m pytest -q
 
-# Mặc định tự nạp nền (co-resident) Query Chunking LLM (Qwen2.5-1.5B NF4) + VLM Reranker (Qwen2.5-VL-3B NF4, gate=0.32) + vpg_sota_v3_span2d + SigLIP2 text trên CPU, kèm màn hình chờ #startupOverlay:
+# Mặc định tự nạp nền (co-resident) Query Chunking LLM (Qwen2.5-1.5B NF4) + VLM Reranker (Qwen2.5-VL-3B NF4) + vpg_sota_v3_span2d (48f/128f) + Sig400 CUDA, kèm màn hình chờ & SSE streaming (~3.3–3.4s E2E):
 .\.venv\Scripts\python.exe -B -m videntra serve --backend unified --host 127.0.0.1 --port 8000
 
 # Tùy chọn khởi động nhanh không nạp sẵn VLM/LLM nền (chế độ tối giản CPU rules):

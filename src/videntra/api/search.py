@@ -1,9 +1,13 @@
 """Search API routes and request/response models."""
+import json
+import queue
+import threading
 import time
 from typing import Any, Literal
 import uuid
 
 from fastapi import APIRouter, Request, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from videntra.query.rules import RuleBasedQueryParser
@@ -65,14 +69,179 @@ def parse_query_endpoint(query: str) -> dict[str, Any]:
     return graph.to_dict()
 
 
-@router.post("/search", response_model=SearchResponse)
-def execute_search(req: SearchRequest, request: Request) -> SearchResponse:
+def _check_startup_ready(request: Request) -> None:
     st = getattr(request.app.state, "startup_state", None)
     if st is not None and getattr(st, "status", "ready") == "loading":
         raise HTTPException(
             status_code=503,
             detail=f"Hệ thống đang nạp mô hình ({getattr(st, 'current_stage', None) or 'initializing'}). Vui lòng chờ hoàn tất.",
         )
+
+
+def _prepare_pipeline_query_context(req: SearchRequest, pipeline: Any) -> tuple[dict[str, Any], str, list[str]]:
+    warnings = ["Snapshot provenance and frame timestamp mappings are not verified by this endpoint."]
+    decomposer = getattr(pipeline, "query_decomposer", None)
+    if decomposer is not None and hasattr(decomposer, "decompose") and req.mode == "accurate":
+        query_graph = decomposer.decompose(req.query, mode=req.mode).query_graph
+    else:
+        query_graph = RuleBasedQueryParser().parse(req.query)
+    if req.mode == "accurate" and not req.verify_relations:
+        warnings.append("Relation verifier was not requested.")
+    if req.mode != "accurate" and req.verify_relations:
+        warnings.append("Relation verifier requires accurate mode and was not run.")
+    return query_graph.to_dict(), query_graph.parser.status, warnings
+
+
+def _format_pipeline_search_payload(
+    *,
+    req_id: str,
+    snapshot_id: str,
+    pipeline: Any,
+    query_graph_dict: dict[str, Any] | None,
+    parser_status: str,
+    warnings: list[str],
+    search_result: dict[str, Any],
+    t0: float,
+) -> dict[str, Any]:
+    from videntra.retrieval.unified_pipeline import unified_result_dict
+
+    moments = search_result.get("moments") or []
+    diag_raw = search_result.get("diagnostics") or {}
+    lexical_status = diag_raw.get("lexical_status", "not_run")
+    vp_diag = diag_raw.get("videoprism_stats") or {}
+    branch_statuses = {
+        "visual": "complete",
+        "ocr": lexical_status,
+        "asr": lexical_status,
+        "videoprism": str(vp_diag.get("retrieval_status", "not_run")),
+    }
+    diag_summary = {
+        "stage2_retrieval_path": diag_raw.get("stage2_retrieval_path"),
+        "lean_vpg_cascade_used": bool(diag_raw.get("lean_vpg_cascade_used", False)),
+        "adaptive_density_mode": diag_raw.get("adaptive_density_mode"),
+        "vlm_rerank_stats": diag_raw.get("vlm_rerank_stats"),
+        "vlm_pending": bool(diag_raw.get("vlm_pending", False)),
+        "candidate_count": len(diag_raw.get("union_candidate_ids") or ()),
+    }
+    video_durations_out: dict[str, float] = {}
+    vid_durs = getattr(pipeline, "video_durations", {}) or {}
+    for m in moments:
+        if m.video_id in vid_durs and float(vid_durs[m.video_id]) > 0.0:
+            video_durations_out[m.video_id] = round(float(vid_durs[m.video_id]), 3)
+    results = [unified_result_dict(m, snapshot_id) for m in moments]
+    rel_assessments = search_result.get("relation_assessments") or []
+    for result, assessment in zip(results, rel_assessments):
+        result["relation_assessment"] = assessment
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+    return {
+        "request_id": req_id,
+        "snapshot_id": snapshot_id,
+        "status": "complete" if results else "no_supported_match",
+        "parser_status": parser_status,
+        "branch_statuses": branch_statuses,
+        "query_graph": query_graph_dict,
+        "results": results,
+        "warnings": warnings,
+        "timings": {"elapsed_ms": elapsed_ms, "measured": True, **(search_result.get("timings") or {})},
+        "diagnostics": diag_summary,
+        "video_durations": video_durations_out,
+        "truncated": False,
+        "synthetic": None,
+    }
+
+
+@router.post("/search/stream")
+def execute_search_stream(req: SearchRequest, request: Request) -> StreamingResponse:
+    """Stream progressive Stage-1+VPG (`partial`) then final reranked (`final`) search results via SSE."""
+    _check_startup_ready(request)
+    t0 = time.perf_counter()
+    req_id = str(uuid.uuid4())
+    pipeline = getattr(request.app.state, "pipeline", None)
+    snapshot_id = getattr(request.app.state, "snapshot_id", "corpus_current")
+
+    if pipeline is None:
+        final_doc = execute_search(req, request).model_dump()
+
+        def _legacy_gen():
+            yield f"event: final\ndata: {json.dumps(final_doc, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            _legacy_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    event_queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
+
+    def _run_worker() -> None:
+        try:
+            query_graph_dict, parser_status, warnings = _prepare_pipeline_query_context(req, pipeline)
+
+            def _on_stage(stage_name: str, payload: dict[str, Any]) -> None:
+                if stage_name != "stage1_vpg":
+                    return
+                partial_doc = _format_pipeline_search_payload(
+                    req_id=req_id,
+                    snapshot_id=snapshot_id,
+                    pipeline=pipeline,
+                    query_graph_dict=query_graph_dict,
+                    parser_status=parser_status,
+                    warnings=warnings,
+                    search_result=payload,
+                    t0=t0,
+                )
+                partial_doc["truncated"] = len(payload.get("moments") or []) >= req.top_k
+                event_queue.put(("partial", partial_doc))
+
+            search_result = pipeline.search_with_metadata(
+                snapshot_id=snapshot_id,
+                verify_relations=req.verify_relations and req.mode == "accurate",
+                rerank_with_relations=req.rerank_with_relations,
+                query=req.query,
+                top_k=req.top_k,
+                mode=req.mode,
+                ranking_mode=req.ranking_mode,
+                filters=req.filters,
+                lean_vpg=req.lean_vpg,
+                stage_callback=_on_stage,
+            )
+            final_doc = _format_pipeline_search_payload(
+                req_id=req_id,
+                snapshot_id=snapshot_id,
+                pipeline=pipeline,
+                query_graph_dict=query_graph_dict,
+                parser_status=parser_status,
+                warnings=warnings,
+                search_result=search_result,
+                t0=t0,
+            )
+            final_doc["truncated"] = len(search_result.get("moments") or []) >= req.top_k
+            event_queue.put(("final", final_doc))
+        except Exception as exc:
+            event_queue.put(("error", {"detail": str(exc)}))
+        finally:
+            event_queue.put(None)
+
+    threading.Thread(target=_run_worker, name="videntra-sse-search", daemon=True).start()
+
+    def _sse_gen():
+        while True:
+            item = event_queue.get()
+            if item is None:
+                break
+            ev_name, payload = item
+            yield f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        _sse_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/search", response_model=SearchResponse)
+def execute_search(req: SearchRequest, request: Request) -> SearchResponse:
+    _check_startup_ready(request)
     t0 = time.perf_counter()
     req_id = str(uuid.uuid4())
     pipeline = getattr(request.app.state, "pipeline", None)
@@ -104,17 +273,7 @@ def execute_search(req: SearchRequest, request: Request) -> SearchResponse:
     video_durations_out: dict[str, float] = {}
 
     if pipeline is not None:
-        warnings.append("Snapshot provenance and frame timestamp mappings are not verified by this endpoint.")
-        # Single Source of Truth pipeline execution (use LLM decomposer when active, hitting cache inside pipeline)
-        decomposer = getattr(pipeline, "query_decomposer", None)
-        if decomposer is not None and hasattr(decomposer, "decompose") and req.mode == "accurate":
-            query_graph = decomposer.decompose(req.query, mode=req.mode).query_graph
-        else:
-            parser = RuleBasedQueryParser()
-            query_graph = parser.parse(req.query)
-        query_graph_dict = query_graph.to_dict()
-        parser_status = query_graph.parser.status
-
+        query_graph_dict, parser_status, warnings = _prepare_pipeline_query_context(req, pipeline)
         search_result = pipeline.search_with_metadata(
             snapshot_id=snapshot_id,
             verify_relations=req.verify_relations and req.mode == "accurate",
@@ -126,33 +285,18 @@ def execute_search(req: SearchRequest, request: Request) -> SearchResponse:
             filters=req.filters,
             lean_vpg=req.lean_vpg,
         )
-        moments = search_result["moments"]
-        diag_raw = search_result.get("diagnostics") or {}
-        branch_statuses["visual"] = "complete"
-        lexical_status = diag_raw.get("lexical_status", "not_run")
-        branch_statuses["ocr"] = lexical_status
-        branch_statuses["asr"] = lexical_status
-        vp_diag = diag_raw.get("videoprism_stats") or {}
-        branch_statuses["videoprism"] = str(vp_diag.get("retrieval_status", "not_run"))
-        diag_summary = {
-            "stage2_retrieval_path": diag_raw.get("stage2_retrieval_path"),
-            "lean_vpg_cascade_used": bool(diag_raw.get("lean_vpg_cascade_used", False)),
-            "adaptive_density_mode": diag_raw.get("adaptive_density_mode"),
-            "vlm_rerank_stats": diag_raw.get("vlm_rerank_stats"),
-            "candidate_count": len(diag_raw.get("union_candidate_ids") or ()),
-        }
-        if req.mode == "accurate" and not req.verify_relations:
-            warnings.append("Relation verifier was not requested.")
-        if req.mode != "accurate" and req.verify_relations:
-            warnings.append("Relation verifier requires accurate mode and was not run.")
-        from videntra.retrieval.unified_pipeline import unified_result_dict
-        vid_durs = getattr(pipeline, "video_durations", {}) or {}
-        for m in moments:
-            if m.video_id in vid_durs and float(vid_durs[m.video_id]) > 0.0:
-                video_durations_out[m.video_id] = round(float(vid_durs[m.video_id]), 3)
-        results = [unified_result_dict(m, snapshot_id) for m in moments]
-        for result, assessment in zip(results, search_result["relation_assessments"]):
-            result["relation_assessment"] = assessment
+        payload = _format_pipeline_search_payload(
+            req_id=req_id,
+            snapshot_id=snapshot_id,
+            pipeline=pipeline,
+            query_graph_dict=query_graph_dict,
+            parser_status=parser_status,
+            warnings=warnings,
+            search_result=search_result,
+            t0=t0,
+        )
+        payload["truncated"] = len(search_result.get("moments") or []) >= req.top_k
+        return SearchResponse(**payload)
 
     elif req.mode == "accurate":
         # Legacy fallback mode with engine and text_store

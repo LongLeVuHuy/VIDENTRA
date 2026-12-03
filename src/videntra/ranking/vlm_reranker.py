@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import gzip
 import hashlib
@@ -10,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Any, Mapping, Sequence
 import unicodedata
 
@@ -577,6 +579,10 @@ class Qwen25VLReranker:
         query_template: str | None = None,
         tile_size: tuple[int, int] = (224, 168),
         shrunk_tile_size: tuple[int, int] = (160, 120),
+        min_pixels: int | None = None,
+        max_pixels: int | None = None,
+        attn_implementation: str | None = None,
+        storyboard_workers: int = 4,
     ) -> None:
         env_model = os.environ.get("VIDENTRA_VLM_MODEL_ID", "").strip()
         self.model_id = str(model_id or env_model or VLM_3B_MODEL_ID)
@@ -592,6 +598,10 @@ class Qwen25VLReranker:
         self.annotate_timestamps = bool(annotate_timestamps)
         self.tile_size = (int(tile_size[0]), int(tile_size[1]))
         self.shrunk_tile_size = (int(shrunk_tile_size[0]), int(shrunk_tile_size[1]))
+        self.min_pixels: int | None = int(min_pixels) if min_pixels is not None else None
+        self.max_pixels: int | None = int(max_pixels) if max_pixels is not None else None
+        self.attn_implementation: str | None = str(attn_implementation).strip() if attn_implementation else None
+        self.storyboard_workers = max(1, int(storyboard_workers))
         self.persist_pair_cache = bool(persist_pair_cache)
 
         env_quant = os.environ.get("VIDENTRA_VLM_QUANT", "").strip().lower()
@@ -631,6 +641,7 @@ class Qwen25VLReranker:
         self._loaded_device: str | None = None
         self.last_score_stats: dict[str, Any] = {}
         self._storyboard_cache: dict[tuple[Any, ...], tuple[bytes, dict[str, Any]]] = {}
+        self._storyboard_lock = threading.Lock()
 
     @staticmethod
     def _has_cuda() -> bool:
@@ -815,7 +826,17 @@ class Qwen25VLReranker:
             load_src = self.model_id
             rev_kw = {"revision": self.model_revision} if self.model_revision else {}
 
-        self._processor = AutoProcessor.from_pretrained(load_src, use_fast=False, **rev_kw)
+        proc_kw = dict(rev_kw)
+        if self.min_pixels is not None:
+            proc_kw["min_pixels"] = int(self.min_pixels)
+        if self.max_pixels is not None:
+            proc_kw["max_pixels"] = int(self.max_pixels)
+        self._processor = AutoProcessor.from_pretrained(load_src, use_fast=False, **proc_kw)
+        attn_kw = (
+            {"attn_implementation": self.attn_implementation}
+            if (use_cuda and self.attn_implementation)
+            else {}
+        )
         if use_cuda and self.quant == "nf4_4bit":
             from transformers import BitsAndBytesConfig  # type: ignore
 
@@ -825,20 +846,38 @@ class Qwen25VLReranker:
                 bnb_4bit_compute_dtype=torch.float16,
                 bnb_4bit_use_double_quant=True,
             )
-            mdl = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                load_src,
-                quantization_config=bnb_cfg,
-                device_map=dev,
-                **rev_kw,
-            )
+            try:
+                mdl = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                    load_src,
+                    quantization_config=bnb_cfg,
+                    device_map=dev,
+                    **attn_kw,
+                    **rev_kw,
+                )
+            except TypeError:
+                mdl = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                    load_src,
+                    quantization_config=bnb_cfg,
+                    device_map=dev,
+                    **rev_kw,
+                )
         else:
             dtype = torch.float16 if use_cuda else torch.float32
-            mdl = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                load_src,
-                torch_dtype=dtype,
-                low_cpu_mem_usage=False,
-                **rev_kw,
-            ).to(dev)
+            try:
+                mdl = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                    load_src,
+                    torch_dtype=dtype,
+                    low_cpu_mem_usage=False,
+                    **attn_kw,
+                    **rev_kw,
+                ).to(dev)
+            except TypeError:
+                mdl = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                    load_src,
+                    torch_dtype=dtype,
+                    low_cpu_mem_usage=False,
+                    **rev_kw,
+                ).to(dev)
 
         mdl = ensure_vlm_lm_head_tied(mdl).eval()
         tok = self._processor.tokenizer
@@ -926,7 +965,8 @@ class Qwen25VLReranker:
             bool(self.annotate_timestamps),
             len(keyframe_entries) if keyframe_entries is not None else (len(frame_ledger) if frame_ledger is not None else None),
         )
-        cached = self._storyboard_cache.get(cache_key)
+        with self._storyboard_lock:
+            cached = self._storyboard_cache.get(cache_key)
         if cached is not None:
             jb, meta = cached
             return Image.open(io.BytesIO(jb)).convert("RGB"), dict(meta)
@@ -943,7 +983,8 @@ class Qwen25VLReranker:
                     focus_weights=focus_weights,
                     annotate_timestamps=self.annotate_timestamps,
                 )
-                self._storyboard_cache[cache_key] = (jb, dict(meta))
+                with self._storyboard_lock:
+                    self._storyboard_cache[cache_key] = (jb, dict(meta))
                 return Image.open(io.BytesIO(jb)).convert("RGB"), meta
             except Exception:
                 pass
@@ -959,7 +1000,8 @@ class Qwen25VLReranker:
             focus_weights=focus_weights,
             annotate_timestamps=self.annotate_timestamps,
         )
-        self._storyboard_cache[cache_key] = (jb, dict(meta))
+        with self._storyboard_lock:
+            self._storyboard_cache[cache_key] = (jb, dict(meta))
         return Image.open(io.BytesIO(jb)).convert("RGB"), meta
 
     def _score_images(self, sub_imgs: list[Any], sub_prompts: list[str]) -> list[float]:
@@ -1054,12 +1096,11 @@ class Qwen25VLReranker:
         if not missing_vids or not self.enabled or not self._ensure_loaded():
             return scores_out
 
-        prepared: list[tuple[str, Path, Any, str]] = []
-        for vid in missing_vids:
+        def _build_one(vid: str) -> tuple[str, Path, Any, str] | None:
             vpath = video_paths_by_id.get(vid)
             kf_entries = keyframes_by_id.get(vid) if keyframes_by_id else None
             if (vpath is None or not Path(vpath).is_file()) and not kf_entries:
-                continue
+                return None
             resolved_vpath = Path(vpath) if vpath is not None else Path(vid)
             img, sb_meta = self._build_candidate_storyboard(
                 resolved_vpath,
@@ -1070,7 +1111,20 @@ class Qwen25VLReranker:
                 focus_weights=focus_weights_by_id.get(vid) if focus_weights_by_id else None,
                 keyframe_entries=kf_entries,
             )
-            sb_sha = str(sb_meta["storyboard_sha256"])
+            return vid, resolved_vpath, img, str(sb_meta["storyboard_sha256"])
+
+        if len(missing_vids) > 1 and self.storyboard_workers > 1:
+            n_workers = min(self.storyboard_workers, len(missing_vids))
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                built_items = list(pool.map(_build_one, missing_vids))
+        else:
+            built_items = [_build_one(vid) for vid in missing_vids]
+
+        prepared: list[tuple[str, Path, Any, str]] = []
+        for item in built_items:
+            if item is None:
+                continue
+            vid, resolved_vpath, img, sb_sha = item
             cfg_key = self._pair_config_key(qsha, vid)
             if sb_sha in self._pair_config_entries.get(cfg_key, {}):
                 scores_out[vid] = float(self._pair_config_entries[cfg_key][sb_sha])

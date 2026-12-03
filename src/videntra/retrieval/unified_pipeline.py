@@ -2503,6 +2503,7 @@ class UnifiedMultimodalSearchPipeline:
         t_start: float,
         t_parse_end: float,
         t_encode_end: float,
+        stage_callback: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> list[RankedMoment] | None:
         """Lean 3-stage cascade: 3-BB shortlist -> Adaptive 48f/128f VPG -> Weakest-Event VLM."""
         if len(sub_clauses) < 2 or not self.enable_grounder_v2 or self.multibackbone_features_dir is None:
@@ -2738,6 +2739,40 @@ class UnifiedMultimodalSearchPipeline:
         final_results.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
         cand_moments.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
         t_s2_end = time.perf_counter()
+
+        if stage_callback is not None:
+            t_parse_p = (t_parse_end - t_start) * 1000.0
+            t_encode_p = (t_encode_end - t_parse_end) * 1000.0
+            t_s1_p = (t_s1_end - t_s1_start) * 1000.0
+            t_s2_p = (t_s2_end - t_s1_end) * 1000.0
+            interim_timings = {
+                "t_parse_ms": t_parse_p,
+                "t_encode_ms": t_encode_p,
+                "t_faiss_ms": t_s1_p,
+                "t_fts5_ms": 0.0,
+                "t_fusion_ms": 0.0,
+                "t_boundary_ms": t_s2_p,
+                "t_vpg_ms": t_s2_p,
+                "t_vlm_ms": 0.0,
+                "t_non_neural_ms": t_s1_p + t_s2_p,
+                "t_total_ms": (t_s2_end - t_start) * 1000.0,
+            }
+            interim_diag = {
+                "stage2_retrieval_path": "lean_vpg_cascade_dense128" if (use_dense128 and mb128 is not None) else "lean_vpg_cascade_48f",
+                "lean_vpg_cascade_used": True,
+                "vlm_pending": bool(self.vlm_reranker is not None and self.vlm_reranker.enabled),
+            }
+            try:
+                stage_callback(
+                    "stage1_vpg",
+                    {
+                        "moments": list(final_results[:top_k]),
+                        "timings": interim_timings,
+                        "diagnostics": interim_diag,
+                    },
+                )
+            except Exception:
+                pass
 
         final_results, cand_moments, vlm_rerank_stats = self._apply_vlm_reranker(
             query,
@@ -4496,6 +4531,7 @@ class UnifiedMultimodalSearchPipeline:
         filters: dict[str, Any] | None = None,
         ablation_config: str = "A5",
         lean_vpg: bool | None = None,
+        stage_callback: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> list[RankedMoment]:
         """Execute full 7-stage multimodal search pipeline."""
         if not query.strip() or self.augmented_embeddings is None or len(self.augmented_embeddings) == 0:
@@ -4526,7 +4562,7 @@ class UnifiedMultimodalSearchPipeline:
         event_chain_raw: list[EventClause] = []
         use_llm_clauses = (
             routing_plan is not None
-            and routing_plan.routing_mode == "llm_compact"
+            and routing_plan.routing_mode in ("llm_compact", "fast_sentence_split")
             and bool(routing_plan.visual_clauses)
         )
         if use_llm_clauses:
@@ -4736,6 +4772,7 @@ class UnifiedMultimodalSearchPipeline:
                 t_start=t_start,
                 t_parse_end=t_parse_end,
                 t_encode_end=t_encode_end,
+                stage_callback=stage_callback,
             )
             if lean_out is not None:
                 return lean_out

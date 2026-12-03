@@ -544,6 +544,8 @@ class LocalSmallLLMBackend:
         max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
         prompt_version: str = "compact-v1",
         quant: str = "auto",
+        n_gpu_layers: int | None = None,
+        attn_implementation: str | None = "sdpa",
     ):
         env_path = os.environ.get("VIDENTRA_LLM_MODEL_PATH")
         resolved_path = model_path if model_path is not None else env_path
@@ -555,6 +557,14 @@ class LocalSmallLLMBackend:
         if q_raw not in ("auto", "nf4_4bit", "fp16"):
             q_raw = "auto"
         self.quant: str = q_raw
+        self.n_gpu_layers: int = (
+            int(n_gpu_layers)
+            if n_gpu_layers is not None
+            else (-1 if self._has_cuda() else 0)
+        )
+        self.attn_implementation: str | None = (
+            str(attn_implementation).strip() if attn_implementation else None
+        )
         self._loaded_quant: str | None = None
         self._model_revision_is_default = model_revision is None
         if model_revision is not None:
@@ -649,13 +659,16 @@ class LocalSmallLLMBackend:
             try:
                 from llama_cpp import Llama  # type: ignore
 
-                self._llama_model = Llama(
-                    model_path=str(discovered),
-                    n_ctx=self.n_ctx,
-                    n_threads=self.n_threads,
-                    verbose=False,
-                )
+                llama_kw: dict[str, Any] = {
+                    "model_path": str(discovered),
+                    "n_ctx": self.n_ctx,
+                    "n_threads": self.n_threads,
+                    "n_gpu_layers": self.n_gpu_layers,
+                    "verbose": False,
+                }
+                self._llama_model = Llama(**llama_kw)
                 self._loaded_backend = "llama_cpp"
+                self._loaded_quant = "gguf_gpu" if self.n_gpu_layers != 0 else "gguf_cpu"
                 self._available = True
                 return True
             except Exception:
@@ -680,6 +693,11 @@ class LocalSmallLLMBackend:
                         except Exception:
                             use_nf4 = False
 
+                attn_kw = (
+                    {"attn_implementation": self.attn_implementation}
+                    if (device == "cuda" and self.attn_implementation)
+                    else {}
+                )
                 model = None
                 if use_nf4:
                     try:
@@ -691,23 +709,40 @@ class LocalSmallLLMBackend:
                             bnb_4bit_compute_dtype=torch.float16,
                             bnb_4bit_use_double_quant=True,
                         )
-                        model = AutoModelForCausalLM.from_pretrained(
-                            str(discovered),
-                            local_files_only=True,
-                            quantization_config=bnb_cfg,
-                            device_map="cuda:0",
-                        )
+                        try:
+                            model = AutoModelForCausalLM.from_pretrained(
+                                str(discovered),
+                                local_files_only=True,
+                                quantization_config=bnb_cfg,
+                                device_map="cuda:0",
+                                **attn_kw,
+                            )
+                        except TypeError:
+                            model = AutoModelForCausalLM.from_pretrained(
+                                str(discovered),
+                                local_files_only=True,
+                                quantization_config=bnb_cfg,
+                                device_map="cuda:0",
+                            )
                         self._loaded_quant = "nf4_4bit"
                     except Exception:
                         model = None
 
                 if model is None:
                     dtype = torch.float16 if device == "cuda" else torch.float32
-                    model = AutoModelForCausalLM.from_pretrained(
-                        str(discovered),
-                        local_files_only=True,
-                        torch_dtype=dtype,
-                    ).to(device)
+                    try:
+                        model = AutoModelForCausalLM.from_pretrained(
+                            str(discovered),
+                            local_files_only=True,
+                            torch_dtype=dtype,
+                            **attn_kw,
+                        ).to(device)
+                    except TypeError:
+                        model = AutoModelForCausalLM.from_pretrained(
+                            str(discovered),
+                            local_files_only=True,
+                            torch_dtype=dtype,
+                        ).to(device)
                     if device == "cpu":
                         model = self._quantize_cpu_model(model, torch)
                         self._loaded_quant = "int8_cpu"
@@ -781,14 +816,20 @@ class LocalSmallLLMBackend:
         )
 
         if self._loaded_backend == "llama_cpp" and self._llama_model is not None:
-            res = self._llama_model.create_chat_completion(
-                messages=[
+            chat_kw: dict[str, Any] = {
+                "messages": [
                     {"role": "system", "content": resolved_system_prompt},
                     {"role": "user", "content": prompt},
                 ],
-                temperature=0.0,
-                max_tokens=self.max_new_tokens,
-            )
+                "temperature": 0.0,
+                "max_tokens": self.max_new_tokens,
+                "response_format": {"type": "json_object"},
+            }
+            try:
+                res = self._llama_model.create_chat_completion(**chat_kw)
+            except TypeError:
+                chat_kw.pop("response_format", None)
+                res = self._llama_model.create_chat_completion(**chat_kw)
             return res["choices"][0]["message"]["content"]
 
         if self._loaded_backend == "transformers" and self._hf_model is not None and self._hf_tokenizer is not None:
@@ -1671,6 +1712,7 @@ class AdaptiveQueryDecomposer:
         query_plan_revision: str | None = None,
         rules_only: bool = False,
         target_datasets: Sequence[str] | set[str] | None = None,
+        fast_sentence_bypass: bool = False,
     ):
         if (query_plan_cache is None) != (query_plan_revision is None):
             raise ValueError("query_plan_cache and query_plan_revision must be provided together")
@@ -1686,6 +1728,8 @@ class AdaptiveQueryDecomposer:
             resolved_prompt_version = str(prompt_version)
         if not resolved_prompt_version.strip():
             raise ValueError("query_plan_prompt_version must be non-empty")
+
+        self.fast_sentence_bypass: bool = bool(fast_sentence_bypass)
 
         self.complexity_gate = complexity_gate or QueryComplexityGate()
         self.validator = validator or SemanticDecomposerValidator()
@@ -2309,6 +2353,71 @@ class AdaptiveQueryDecomposer:
 
         return [p for p in plans_out if p is not None]
 
+    _FAST_BYPASS_GUARD_RE = re.compile(
+        r"\b(?:not|no|never|without|left of|right of|above|below|behind|in front of)\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _can_fast_bypass_punctuated_sentences(cls, norm_query: str) -> list[str] | None:
+        """Return clean multi-sentence clauses if English query can bypass LLM chunking safely."""
+        if not norm_query or has_vietnamese_diacritics(norm_query):
+            return None
+        if _QUOTED_RE.search(norm_query) or _EXPLICIT_MODAL_CUE_RE.search(norm_query):
+            return None
+        if cls._FAST_BYPASS_GUARD_RE.search(norm_query):
+            return None
+        sents = split_query_sentences(norm_query)
+        if len(sents) < 2:
+            return None
+        return sents
+
+    def _build_fast_sentence_plan(
+        self,
+        sents: Sequence[str],
+        *,
+        norm_query: str,
+        tier: str,
+        t0: float,
+    ) -> ModalityRoutingPlan:
+        """Construct validated multi-event QueryGraph + ModalityRoutingPlan directly from sentences."""
+        data = {
+            "lang": "en",
+            "events": [
+                {"id": f"e{idx}", "vis": ch, "ocr": [], "asr": [], "objs": [], "pol": "pos"}
+                for idx, ch in enumerate(sents, start=1)
+            ],
+            "spatial": [],
+            "temporal": [
+                {"first": f"e{idx}", "op": "before", "second": f"e{idx + 1}"}
+                for idx in range(1, len(sents))
+            ],
+        }
+        graph, plan = self.validator.validate_and_expand(
+            data,
+            original_query=norm_query,
+            query_length_tier=tier,
+            routing_mode="fast_sentence_split",
+            model_revision="rule_split_v1",
+            prompt_version=self.prompt_version,
+        )
+        return ModalityRoutingPlan(
+            original_query=plan.original_query,
+            query_length_tier=plan.query_length_tier,
+            visual_clauses=plan.visual_clauses,
+            ocr_phrases=plan.ocr_phrases,
+            asr_phrases=plan.asr_phrases,
+            object_requirements=plan.object_requirements,
+            has_explicit_ocr_intent=plan.has_explicit_ocr_intent,
+            has_explicit_asr_intent=plan.has_explicit_asr_intent,
+            has_spatial_constraints=plan.has_spatial_constraints,
+            has_temporal_constraints=plan.has_temporal_constraints,
+            query_graph=graph,
+            routing_mode="fast_sentence_split",
+            cache_hit=False,
+            decomposer_latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
     def decompose(self, query: str, mode: str | None = None, dataset: str | None = None) -> ModalityRoutingPlan:
         """Decompose query into validated QueryGraph v1 + ModalityRoutingPlan with <1ms fallback."""
         t0 = time.perf_counter()
@@ -2356,6 +2465,23 @@ class AdaptiveQueryDecomposer:
                 save_short_to_cache=(self.frozen_cache_path is None),
                 cache_key=cache_key,
             )
+
+        # Punctuated clean English multi-sentence bypass (< 2 ms, skips heavy LLM call)
+        if self.fast_sentence_bypass and mode != "force_llm":
+            fast_sents = self._can_fast_bypass_punctuated_sentences(norm_query)
+            if fast_sents is not None:
+                try:
+                    fast_plan = self._build_fast_sentence_plan(
+                        fast_sents,
+                        norm_query=norm_query,
+                        tier=decision.tier,
+                        t0=t0,
+                    )
+                    self._stats["rule_tier_count"] += 1
+                    self._ram_cache[cache_key] = fast_plan
+                    return fast_plan
+                except Exception:
+                    pass
 
         self._stats["cache_misses"] += 1
 

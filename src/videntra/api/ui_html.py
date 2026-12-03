@@ -596,7 +596,7 @@ UI_HTML = r"""<!DOCTYPE html>
           <input type="text" id="queryInput" class="query-input" placeholder="Nhập mô tả đa sự kiện (VD: A woman enters the room, picks up a guitar, and sits down)..." autofocus>
           <span class="query-slash-hint">/</span>
         </div>
-        <button id="searchBtn" class="btn" onclick="performSearch()">
+        <button id="searchBtn" type="button" class="btn">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
           Tìm kiếm
         </button>
@@ -1230,6 +1230,33 @@ UI_HTML = r"""<!DOCTYPE html>
       bar.style.display = "flex";
     }
 
+    function applySearchPayload(query, data, isPartial = false, ttfrMs = null) {
+      const durMap = data.video_durations || {};
+      currentResults = (data.results || []).map((r) => (
+        r.video_duration_seconds == null && durMap[r.video_id] != null
+          ? { ...r, video_duration_seconds: durMap[r.video_id] }
+          : r
+      ));
+      renderDegradedBanner(data);
+      const statusText = isPartial
+        ? `${currentResults.length} kết quả cho "${query}" • ⚡ Kết quả tức thì (${Math.round(ttfrMs || 0)} ms) — Đang tinh chỉnh bằng VLM...`
+        : `${currentResults.length} kết quả cho "${query}" • Status: ${data.status}`;
+      document.getElementById("resultsMeta").textContent = statusText;
+      const elapsedVal = data.timings && data.timings.elapsed_ms != null ? Number(data.timings.elapsed_ms) : null;
+      if (isPartial) {
+        document.getElementById("timingsMeta").textContent = elapsedVal != null ? `TTFR ${elapsedVal.toFixed(0)} ms...` : "Streaming...";
+      } else if (elapsedVal != null) {
+        document.getElementById("timingsMeta").textContent = (ttfrMs != null && ttfrMs < elapsedVal)
+          ? `TTFR ${ttfrMs.toFixed(0)} ms • Total ${elapsedVal.toFixed(1)} ms`
+          : `${elapsedVal.toFixed(2)} ms`;
+      } else {
+        document.getElementById("timingsMeta").textContent = "";
+      }
+      renderLatencyBreakdown(data.timings, data.diagnostics);
+      renderQueryGraph(data.query_graph);
+      renderGrid(currentResults);
+    }
+
     async function performSearch() {
       const query = document.getElementById("queryInput").value.trim();
       if (!query) return;
@@ -1246,41 +1273,80 @@ UI_HTML = r"""<!DOCTYPE html>
       if (dataset) filters.dataset = dataset;
       if (backend && backend !== "auto") filters.backend = backend;
 
+      const reqBody = JSON.stringify({
+        query,
+        top_k: topK,
+        mode,
+        ranking_mode: rankMode,
+        filters,
+        verify_relations: verifyRelations,
+        lean_vpg: leanVpg,
+      });
+
       showErrorBanner("");
       setLoading(true);
       document.getElementById("resultsMeta").textContent = "Đang tìm kiếm...";
 
+      let ttfrMs = null;
+      const tClient0 = performance.now();
       try {
-        const resp = await fetch("/v1/search", {
+        let resp = await fetch("/v1/search/stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            query,
-            top_k: topK,
-            mode,
-            ranking_mode: rankMode,
-            filters,
-            verify_relations: verifyRelations,
-            lean_vpg: leanVpg,
-          }),
+          body: reqBody,
         });
+        if (resp.status === 404 || resp.status === 405) {
+          resp = await fetch("/v1/search", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: reqBody,
+          });
+        }
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const data = await resp.json();
-        const durMap = data.video_durations || {};
-        currentResults = (data.results || []).map((r) => (
-          r.video_duration_seconds == null && durMap[r.video_id] != null
-            ? { ...r, video_duration_seconds: durMap[r.video_id] }
-            : r
-        ));
 
-        renderDegradedBanner(data);
-        document.getElementById("resultsMeta").textContent = `${currentResults.length} kết quả cho "${query}" • Status: ${data.status}`;
-        document.getElementById("timingsMeta").textContent = data.timings && data.timings.elapsed_ms != null
-          ? `${data.timings.elapsed_ms} ms` : "";
-
-        renderLatencyBreakdown(data.timings, data.diagnostics);
-        renderQueryGraph(data.query_graph);
-        renderGrid(currentResults);
+        const ctype = (resp.headers.get("content-type") || "").toLowerCase();
+        if (ctype.includes("text/event-stream") && resp.body) {
+          const reader = resp.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+          while (true) {
+            const { value, done } = await reader.read();
+            if (value) buffer += decoder.decode(value, { stream: !done });
+            let sepIdx = buffer.indexOf("\n\n");
+            while (sepIdx !== -1) {
+              const block = buffer.slice(0, sepIdx);
+              buffer = buffer.slice(sepIdx + 2);
+              let evName = "message";
+              const dataLines = [];
+              for (const rawLine of block.split(/\r?\n/)) {
+                if (rawLine.startsWith("event:")) evName = rawLine.slice(6).trim();
+                else if (rawLine.startsWith("data:")) dataLines.push(rawLine.slice(5).trim());
+              }
+              if (dataLines.length > 0) {
+                const payload = JSON.parse(dataLines.join("\n"));
+                if (evName === "error") {
+                  throw new Error(payload.detail || "Streaming error");
+                }
+                if (evName === "partial") {
+                  if (ttfrMs === null) {
+                    ttfrMs = (payload.timings && payload.timings.elapsed_ms != null)
+                      ? Number(payload.timings.elapsed_ms)
+                      : (performance.now() - tClient0);
+                  }
+                  applySearchPayload(query, payload, true, ttfrMs);
+                } else if (evName === "final") {
+                  applySearchPayload(query, payload, false, ttfrMs);
+                }
+              }
+              sepIdx = buffer.indexOf("\n\n");
+            }
+            if (done) break;
+          }
+        } else {
+          const data = await resp.json();
+          applySearchPayload(query, data, false, null);
+        }
+        refreshHealthTelemetry();
       } catch (err) {
         showErrorBanner(`Lỗi tìm kiếm: ${err.message}`);
         document.getElementById("resultsMeta").textContent = "Tìm kiếm thất bại.";
@@ -1864,6 +1930,13 @@ UI_HTML = r"""<!DOCTYPE html>
     document.addEventListener("DOMContentLoaded", () => {
       pollStartupHealth();
       setGridDensity(3);
+      const searchBtnEl = document.getElementById("searchBtn");
+      if (searchBtnEl) {
+        searchBtnEl.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          performSearch();
+        });
+      }
       document.querySelectorAll("#gridDensityControls .seg-btn").forEach((btn) => {
         btn.addEventListener("click", (ev) => {
           ev.preventDefault();
