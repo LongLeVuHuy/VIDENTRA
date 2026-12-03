@@ -1457,4 +1457,103 @@ def test_fallback_multievent_splits_en_runon_and_vi_queries():
     assert len(plan_single.visual_clauses) == 1
 
 
+@pytest.mark.parametrize("use_timeout", [True, False])
+def test_conjunction_semantics_and_direction_preserved_en_vi(tmp_path: Path, use_timeout: bool):
+    """EN/VI simultaneous, reverse-after, unknown, negation, and OCR must survive fallback & LLM parse."""
+    from videntra.query.rules import decompose_query_event_chain
 
+    class _TimeoutLLM(LocalSmallLLMBackend):
+        def __init__(self):
+            super().__init__(enabled=True)
+
+        def generate(self, prompt: str, deadline_ms=None, system_prompt=None):
+            raise TimeoutError("simulated timeout")
+
+    if use_timeout:
+        decomp = AdaptiveQueryDecomposer(
+            llm_backend=_TimeoutLLM(),
+            rules_only=False,
+            cache_path=tmp_path / "cache.jsonl",
+            enable_disk_cache=False,
+            prompt_version="compact-v1",
+        )
+    else:
+        decomp = AdaptiveQueryDecomposer(
+            llm_backend=LocalSmallLLMBackend(enabled=False),
+            rules_only=True,
+            cache_path=tmp_path / "cache.jsonl",
+            enable_disk_cache=False,
+        )
+
+    # 1. "A trong khi B, rồi C" & EN "A while B, then C": A simultaneous B, C before-after B
+    for q in (
+        "Người đàn ông cắt bánh mì trong khi người phụ nữ rót cà phê, rồi hai người ngồi xuống bàn",
+        "A man slices bread while a woman pours coffee, then both sit down at the table",
+    ):
+        plan = decomp.decompose(q, mode="accurate")
+        assert len(plan.visual_clauses) == 3
+        t_preds = [p for p in plan.query_graph.predicates if p.kind == "temporal"]
+        ops = [p.operator for p in t_preds]
+        assert "simultaneous" in ops
+        assert "before" in ops
+        assert ops[0] == "simultaneous"
+
+    # 2. "A sau khi B" vs "sau khi B, A" (EN & VI) -> both encode identical chronological direction: B before A
+    for q_post, q_lead in (
+        ("Anh ấy mở cửa sau khi tắt đèn trong phòng", "Sau khi tắt đèn trong phòng, anh ấy mở cửa"),
+        ("He opens the door after turning off the room light", "After turning off the room light, he opens the door"),
+    ):
+        p_post = decomp.decompose(q_post, mode="accurate")
+        p_lead = decomp.decompose(q_lead, mode="accurate")
+        assert len(p_post.visual_clauses) == 2
+        assert len(p_lead.visual_clauses) == 2
+        assert "tắt đèn" in p_post.visual_clauses[0].lower() or "turning off" in p_post.visual_clauses[0].lower()
+        assert "tắt đèn" in p_lead.visual_clauses[0].lower() or "turning off" in p_lead.visual_clauses[0].lower()
+        assert all(p.operator == "before" for p in p_post.query_graph.predicates if p.kind == "temporal")
+        assert all(p.operator == "before" for p in p_lead.query_graph.predicates if p.kind == "temporal")
+
+    # Direct rule chain must match for both forms as well
+    c_lead = decompose_query_event_chain("Sau khi tắt đèn trong phòng, anh ấy mở cửa")
+    assert len(c_lead) == 2
+    assert "tắt đèn" in c_lead[0].text.lower()
+    assert c_lead[1].relation_to_prev == "before"
+
+    # 3. Negation, OCR, and unknown relation preservation in fallback
+    q_neg_ocr = 'Người đàn ông không đội mũ đứng cạnh biển "EXIT", một chiếc xe đi ngang qua'
+    p_neg = decomp.decompose(q_neg_ocr, mode="accurate")
+    assert p_neg.ocr_phrases == ("EXIT",)
+    assert any(p.polarity == "negative" for p in p_neg.query_graph.predicates if p.kind == "action")
+    t_ops = [p.operator for p in p_neg.query_graph.predicates if p.kind == "temporal"]
+    if t_ops:
+        assert "unknown" in t_ops
+
+
+def test_validated_llm_compact_preserves_simultaneous_unknown_and_nonadjacent_edges(tmp_path: Path):
+    """Validated Compact Wire parse must keep simultaneous/unknown operators and non-adjacent edges."""
+    query = "A man cooks dinner while a dog sleeps on the rug and a clock hangs above before guests arrive"
+    wire = {
+        "lang": "en",
+        "events": [
+            {"id": "e1", "vis": "man cooks dinner", "ocr": [], "asr": [], "objs": [], "pol": "pos"},
+            {"id": "e2", "vis": "dog sleeps on rug", "ocr": [], "asr": [], "objs": [], "pol": "pos"},
+            {"id": "e3", "vis": "guests arrive", "ocr": [], "asr": [], "objs": [], "pol": "pos"},
+        ],
+        "spatial": [],
+        "temporal": [
+            {"first": "e1", "op": "simultaneous", "second": "e2", "span": "while"},
+            {"first": "e1", "op": "before", "second": "e3", "span": "before"},
+            {"first": "e2", "op": "unknown", "second": "e3"},
+        ],
+    }
+    backend = LocalSmallLLMBackend(generate_fn=lambda _q: json.dumps(wire))
+    decomp = AdaptiveQueryDecomposer(
+        llm_backend=backend,
+        cache_path=tmp_path / "cache.jsonl",
+        enable_disk_cache=False,
+    )
+    plan = decomp.decompose(query, mode="accurate")
+    t_preds = [p for p in plan.query_graph.predicates if p.kind == "temporal"]
+    assert [p.operator for p in t_preds] == ["simultaneous", "before", "unknown"]
+    assert t_preds[0].roles == {"event_a": "e1_vis", "event_b": "e2_vis"}
+    assert t_preds[1].roles == {"event_a": "e1_vis", "event_b": "e3_vis"}
+    assert t_preds[2].roles == {"event_a": "e2_vis", "event_b": "e3_vis"}

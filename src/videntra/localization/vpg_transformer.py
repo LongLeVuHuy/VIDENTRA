@@ -32,7 +32,16 @@ RELATION_TO_ID: dict[str, int] = {
     "before": 1,
     "after": 2,
     "simultaneous": 3,
+    "unknown": -1,
 }
+
+
+def encode_relation_id(rel: str | None) -> int:
+    """Encode relation label to ID (`-1` for unknown/unrecognized, never defaulting to `before`)."""
+    key = str(rel or "").strip().lower()
+    if key in RELATION_TO_ID:
+        return int(RELATION_TO_ID[key])
+    return -1
 
 
 def _sinusoidal_pe_1d(pos: torch.Tensor, dim: int) -> torch.Tensor:
@@ -581,7 +590,10 @@ class CrossModalVPGTransformer(nn.Module):
             if k_ev > 1:
                 r_oh[:, 2:, 1] = 1.0
         else:
-            r_oh_c = F.one_hot(torch.clamp(rel_ids.to(device=device), 0, 3), num_classes=4).to(dtype=dtype)
+            rel_t = rel_ids.to(device=device)
+            valid_mask = (rel_t >= 0) & (rel_t < 4)
+            safe_ids = torch.where(valid_mask, rel_t, torch.zeros_like(rel_t))
+            r_oh_c = F.one_hot(safe_ids, num_classes=4).to(dtype=dtype) * valid_mask.unsqueeze(-1).to(dtype=dtype)
             r_oh = torch.cat([torch.zeros((b_sz, 1, 4), device=device, dtype=dtype), r_oh_c], dim=1)
 
         clause_meta = torch.cat(
@@ -977,13 +989,34 @@ def compute_attention_alignment_loss(
     return 0.5 * l_in + 0.5 * (l_bs + l_be)
 
 
+def _pava_isotonic(values: Sequence[float]) -> np.ndarray:
+    """Apply non-decreasing Pool-Adjacent-Violators isotonic regression to `values`."""
+    blocks: list[list[float]] = []
+    for val in values:
+        blocks.append([float(val), 1.0])
+        while len(blocks) >= 2 and (blocks[-2][0] / blocks[-2][1]) > (blocks[-1][0] / blocks[-1][1]):
+            b_last = blocks.pop()
+            blocks[-1][0] += b_last[0]
+            blocks[-1][1] += b_last[1]
+
+    out = np.empty(len(values), dtype=np.float64)
+    idx = 0
+    for s_sum, cnt in blocks:
+        mean_val = s_sum / cnt
+        c_int = int(round(cnt))
+        out[idx : idx + c_int] = mean_val
+        idx += c_int
+    return out
+
+
 def enforce_monotonic_start_order(
     spans_sec: np.ndarray,
     duration_sec: float,
     *,
     min_dur_sec: float = 0.5,
+    relations_to_prev: Sequence[str] | None = None,
 ) -> np.ndarray:
-    """Minimally project start timestamps via PAVA isotonic regression while preserving valid overlaps."""
+    """Minimally project start timestamps via relation-aware PAVA while preserving simultaneous/after/unknown."""
     arr = np.asarray(spans_sec, dtype=np.float64).copy()
     k_ev = arr.shape[0]
     dur = max(float(min_dur_sec) + 0.1, float(duration_sec))
@@ -992,28 +1025,43 @@ def enforce_monotonic_start_order(
 
     arr[:, 0] = np.clip(arr[:, 0], 0.0, dur - min_dur_sec)
     arr[:, 1] = np.clip(np.maximum(arr[:, 0] + min_dur_sec, arr[:, 1]), min_dur_sec, dur)
-    if k_ev == 1 or np.all(np.diff(arr[:, 0]) >= -1e-6):
+    if k_ev == 1:
         return arr
 
     durs = np.maximum(min_dur_sec, arr[:, 1] - arr[:, 0])
-    blocks: list[list[float]] = []
-    for s_val in arr[:, 0]:
-        blocks.append([float(s_val), 1.0])
-        while len(blocks) >= 2 and (blocks[-2][0] / blocks[-2][1]) > (blocks[-1][0] / blocks[-1][1]):
-            b_last = blocks.pop()
-            blocks[-1][0] += b_last[0]
-            blocks[-1][1] += b_last[1]
+    if relations_to_prev is None:
+        if np.all(np.diff(arr[:, 0]) >= -1e-6):
+            return arr
+        iso_starts = np.clip(_pava_isotonic(arr[:, 0]), 0.0, dur - min_dur_sec)
+        arr[:, 0] = iso_starts
+        arr[:, 1] = np.clip(np.maximum(arr[:, 0] + min_dur_sec, arr[:, 0] + durs), min_dur_sec, dur)
+        return arr
 
-    iso_starts = np.empty(k_ev, dtype=np.float64)
-    idx = 0
-    for s_sum, cnt in blocks:
-        val = s_sum / cnt
-        c_int = int(round(cnt))
-        iso_starts[idx : idx + c_int] = val
-        idx += c_int
+    eff_rels = [
+        "start" if i == 0 else str(relations_to_prev[i] if i < len(relations_to_prev) else "unknown").strip().lower()
+        for i in range(k_ev)
+    ]
+    starts = arr[:, 0].copy()
+    i = 1
+    while i < k_ev:
+        rel_i = eff_rels[i]
+        if rel_i not in ("before", "after"):
+            i += 1
+            continue
+        seg_start = i - 1
+        while i < k_ev and eff_rels[i] == rel_i:
+            i += 1
+        seg_end = i  # exclusive, slice is [seg_start : seg_end]
+        seg_vals = starts[seg_start:seg_end]
+        if rel_i == "before":
+            if np.any(np.diff(seg_vals) < -1e-6):
+                starts[seg_start:seg_end] = _pava_isotonic(seg_vals)
+        else:
+            # Reverse-narrated 'after': earlier index starts at or after later index (s_j >= s_{j+1})
+            if np.any(np.diff(seg_vals) > 1e-6):
+                starts[seg_start:seg_end] = -_pava_isotonic(-seg_vals)
 
-    iso_starts = np.clip(iso_starts, 0.0, dur - min_dur_sec)
-    arr[:, 0] = iso_starts
+    arr[:, 0] = np.clip(starts, 0.0, dur - min_dur_sec)
     arr[:, 1] = np.clip(np.maximum(arr[:, 0] + min_dur_sec, arr[:, 0] + durs), min_dur_sec, dur)
     return arr
 
@@ -1031,7 +1079,12 @@ def resolve_adjacent_span_overlaps(
     min_dur_sec: float = 0.5,
 ) -> np.ndarray:
     """Trim spurious adjacent span bleed using inside-span co-activation gating."""
-    arr = enforce_monotonic_start_order(spans_sec, duration_sec, min_dur_sec=min_dur_sec)
+    arr = enforce_monotonic_start_order(
+        spans_sec,
+        duration_sec,
+        min_dur_sec=min_dur_sec,
+        relations_to_prev=relations_to_prev,
+    )
     k_ev = int(arr.shape[0])
     dur = max(float(min_dur_sec) + 0.1, float(duration_sec))
     ts = np.asarray(timestamps_sec, dtype=np.float64)
@@ -1066,7 +1119,12 @@ def resolve_adjacent_span_overlaps(
         arr[k, 1] = max(float(arr[k, 0]) + float(min_dur_sec), min(dur, new_ek))
         arr[k + 1, 0] = min(float(arr[k + 1, 1]) - float(min_dur_sec), max(0.0, new_sk1))
 
-    return enforce_monotonic_start_order(arr, dur, min_dur_sec=min_dur_sec)
+    return enforce_monotonic_start_order(
+        arr,
+        dur,
+        min_dur_sec=min_dur_sec,
+        relations_to_prev=relations_to_prev,
+    )
 
 
 def compute_seed_consensus_scores(seed_spans_list: Sequence[np.ndarray]) -> np.ndarray:
@@ -1124,7 +1182,12 @@ def fuse_multiscale_event_chains(
         raw_spans[k, 0] = (1.0 - w_f) * sc + w_f * sf
         raw_spans[k, 1] = (1.0 - w_f) * ec + w_f * ef
 
-    proj = enforce_monotonic_start_order(raw_spans, dur, min_dur_sec=min_dur_sec)
+    proj = enforce_monotonic_start_order(
+        raw_spans,
+        dur,
+        min_dur_sec=min_dur_sec,
+        relations_to_prev=[sp.relation_to_prev for sp in fine.spans],
+    )
     new_spans: list[EventSpanPrediction] = []
     for k, sp_f in enumerate(fine.spans):
         st_s, et_s = round(float(proj[k, 0]), 4), round(float(proj[k, 1]), 4)
@@ -1173,6 +1236,7 @@ def refine_spans_with_2d_iou_map(
     use_pairwise_dp: bool = False,
     max_ov_ratio: float = 0.50,
     min_dur_sec: float = 0.5,
+    relations_to_prev: Sequence[str] | None = None,
 ) -> np.ndarray:
     """Refine continuous `(K, 2)` span predictions using IoU-aware 2D upper-triangular quality maps."""
     reg = np.asarray(reg_spans_sec, dtype=np.float64)
@@ -1181,14 +1245,18 @@ def refine_spans_with_2d_iou_map(
     ts = np.asarray(timestamps_sec, dtype=np.float64)
     m_v = int(ts.size)
     if k_ev == 0 or m_v == 0:
-        return enforce_monotonic_start_order(reg, dur, min_dur_sec=min_dur_sec)
+        return enforce_monotonic_start_order(
+            reg, dur, min_dur_sec=min_dur_sec, relations_to_prev=relations_to_prev
+        )
 
     t2d = np.asarray(tiou_2d_probs, dtype=np.float64)
     p05 = np.asarray(p05_2d_probs, dtype=np.float64)
     ta_i = np.asarray(ta, dtype=np.int64)
     tb_i = np.asarray(tb, dtype=np.int64)
     if t2d.shape != (k_ev, ta_i.size) or p05.shape != (k_ev, ta_i.size) or ta_i.size == 0:
-        return enforce_monotonic_start_order(reg, dur, min_dur_sec=min_dur_sec)
+        return enforce_monotonic_start_order(
+            reg, dur, min_dur_sec=min_dur_sec, relations_to_prev=relations_to_prev
+        )
 
     pw = float(np.clip(p05_weight, 0.0, 1.0))
     q = (1.0 - pw) * t2d + pw * p05
@@ -1217,7 +1285,9 @@ def refine_spans_with_2d_iou_map(
                 de = max(ds + float(min_dur_sec), float(re[b_k]))
                 out[k, 0] = (1.0 - alpha) * float(reg[k, 0]) + alpha * ds
                 out[k, 1] = (1.0 - alpha) * float(reg[k, 1]) + alpha * de
-        return enforce_monotonic_start_order(out, dur, min_dur_sec=min_dur_sec)
+        return enforce_monotonic_start_order(
+            out, dur, min_dur_sec=min_dur_sec, relations_to_prev=relations_to_prev
+        )
 
     for k in range(k_ev):
         rs, re_val = float(reg[k, 0]), float(reg[k, 1])
@@ -1230,48 +1300,45 @@ def refine_spans_with_2d_iou_map(
             out[k, 0] = (1.0 - alpha) * rs + alpha * float(cell_starts[best_idx])
             out[k, 1] = (1.0 - alpha) * re_val + alpha * float(cell_ends[best_idx])
 
-    return enforce_monotonic_start_order(out, dur, min_dur_sec=min_dur_sec)
+    return enforce_monotonic_start_order(
+        out, dur, min_dur_sec=min_dur_sec, relations_to_prev=relations_to_prev
+    )
 
 
-def refine_single_disagreement_event_with_dense_pts(
+def _prepare_single_disagreement_window(
     base_spans_sec: np.ndarray | Sequence[Sequence[float]],
     seed_consensus: np.ndarray | Sequence[float],
     dense_timestamps_sec: np.ndarray | Sequence[float],
-    dense_frame_scores: np.ndarray | None,
+    dense_clause_scores: np.ndarray | None,
     duration_sec: float,
     *,
-    enabled: bool = False,
-    consensus_thresh: float = 0.60,
-    window_margin_sec: float = 4.0,
-    min_window_points: int = 4,
-    score_quantile: float = 0.65,
-    blend_alpha: float = 0.50,
-    min_dur_sec: float = 0.5,
-) -> tuple[np.ndarray, dict[str, Any]]:
-    """Refine at most one low-consensus event span using dense PTS similarity inside its window.
-
-    All other events (`j != k*`) and strict monotonic order are preserved untouched.
-    If disabled, high-consensus across all events, or lacking dense PTS coverage in the
-    predicted window, returns an unmodified copy of `base_spans_sec`.
-    """
+    enabled: bool,
+    consensus_thresh: float,
+    window_margin_sec: float,
+    min_window_points: int,
+    min_dur_sec: float,
+) -> tuple[np.ndarray, dict[str, Any] | None]:
+    """Validate inputs and extract target index, local window indices, and clause scores."""
     base = np.asarray(base_spans_sec, dtype=np.float64).copy()
     k_ev = int(base.shape[0]) if base.ndim == 2 else 0
     if not enabled or k_ev == 0:
-        return base, {"applied": False, "reason": "disabled", "window_pts_count": 0}
+        return base, {"_fail": {"applied": False, "reason": "disabled", "window_pts_count": 0}}
 
     cons = np.asarray(seed_consensus, dtype=np.float64).reshape(-1)
     if cons.size != k_ev:
-        return base, {"applied": False, "reason": "consensus_shape_mismatch", "window_pts_count": 0}
+        return base, {"_fail": {"applied": False, "reason": "consensus_shape_mismatch", "window_pts_count": 0}}
 
     k_star = int(np.argmin(cons))
     min_cons = float(cons[k_star])
     if min_cons >= float(consensus_thresh):
         return base, {
-            "applied": False,
-            "reason": "high_consensus",
-            "target_event_index": k_star,
-            "min_consensus": min_cons,
-            "window_pts_count": 0,
+            "_fail": {
+                "applied": False,
+                "reason": "high_consensus",
+                "target_event_index": k_star,
+                "min_consensus": min_cons,
+                "window_pts_count": 0,
+            }
         }
 
     dur = max(float(min_dur_sec) + 0.1, float(duration_sec))
@@ -1279,41 +1346,86 @@ def refine_single_disagreement_event_with_dense_pts(
     s_k, e_k = float(base[k_star, 0]), float(base[k_star, 1])
     win_lo = max(0.0, s_k - max(0.0, float(window_margin_sec)))
     win_hi = min(dur, e_k + max(0.0, float(window_margin_sec)))
-    win_mask = (ts >= win_lo) & (ts <= win_hi)
-    win_indices = np.where(win_mask)[0]
+    win_indices = np.where((ts >= win_lo) & (ts <= win_hi))[0]
     win_count = int(win_indices.size)
 
-    if win_count < int(min_window_points) or dense_frame_scores is None:
+    if win_count < int(min_window_points) or dense_clause_scores is None:
         return base, {
-            "applied": False,
-            "reason": "insufficient_dense_coverage",
-            "target_event_index": k_star,
-            "min_consensus": min_cons,
-            "window_pts_count": win_count,
+            "_fail": {
+                "applied": False,
+                "reason": "insufficient_dense_coverage",
+                "target_event_index": k_star,
+                "min_consensus": min_cons,
+                "window_pts_count": win_count,
+            }
         }
 
-    scores_arr = np.asarray(dense_frame_scores, dtype=np.float64)
+    scores_arr = np.asarray(dense_clause_scores, dtype=np.float64)
     if scores_arr.ndim == 2 and scores_arr.shape[0] == k_ev:
         ev_scores = scores_arr[k_star]
     elif scores_arr.ndim == 1:
         ev_scores = scores_arr
     else:
         return base, {
-            "applied": False,
-            "reason": "invalid_dense_scores_shape",
-            "target_event_index": k_star,
-            "window_pts_count": win_count,
+            "_fail": {
+                "applied": False,
+                "reason": "invalid_dense_scores_shape",
+                "target_event_index": k_star,
+                "window_pts_count": win_count,
+            }
         }
 
     if ev_scores.size != ts.size:
         return base, {
-            "applied": False,
-            "reason": "dense_scores_ts_mismatch",
-            "target_event_index": k_star,
-            "window_pts_count": win_count,
+            "_fail": {
+                "applied": False,
+                "reason": "dense_scores_ts_mismatch",
+                "target_event_index": k_star,
+                "window_pts_count": win_count,
+            }
         }
 
-    win_scores = ev_scores[win_indices]
+    win_clause = ev_scores[win_indices]
+    if not np.all(np.isfinite(win_clause)) or float(np.ptp(win_clause)) < 1e-8:
+        return base, {
+            "_fail": {
+                "applied": False,
+                "reason": "flat_or_invalid_scores",
+                "target_event_index": k_star,
+                "window_pts_count": win_count,
+            }
+        }
+
+    return base, {
+        "k_star": k_star,
+        "k_ev": k_ev,
+        "min_cons": min_cons,
+        "dur": dur,
+        "ts": ts,
+        "win_indices": win_indices,
+        "win_clause": win_clause,
+    }
+
+
+def _expand_peak_and_blend_single_event(
+    base: np.ndarray,
+    *,
+    k_star: int,
+    k_ev: int,
+    min_cons: float,
+    dur: float,
+    ts: np.ndarray,
+    win_indices: np.ndarray,
+    win_scores: np.ndarray,
+    score_quantile: float,
+    blend_alpha: float,
+    min_dur_sec: float,
+    peak_local_override: int | None = None,
+    relations_to_prev: Sequence[str] | None = None,
+    extra_meta: Mapping[str, Any] | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Expand peak-prominence region inside `win_scores`, blend with `base[k_star]`, and enforce order bounds."""
+    win_count = int(win_indices.size)
     if not np.all(np.isfinite(win_scores)) or float(np.ptp(win_scores)) < 1e-8:
         return base, {
             "applied": False,
@@ -1322,7 +1434,7 @@ def refine_single_disagreement_event_with_dense_pts(
             "window_pts_count": win_count,
         }
 
-    peak_local = int(np.argmax(win_scores))
+    peak_local = int(peak_local_override) if peak_local_override is not None else int(np.argmax(win_scores))
     lo_ref = float(np.quantile(win_scores, 0.25))
     hi_ref = float(win_scores[peak_local])
     thresh = lo_ref + float(np.clip(score_quantile, 0.0, 1.0)) * (hi_ref - lo_ref)
@@ -1334,19 +1446,29 @@ def refine_single_disagreement_event_with_dense_pts(
         right_local += 1
 
     le_list, re_list = _voronoi_frame_edges(ts.tolist(), v_dur_sec=dur)
-    left_global = int(win_indices[left_local])
-    right_global = int(win_indices[right_local])
-    peak_s = float(le_list[left_global])
-    peak_e = max(peak_s + float(min_dur_sec), float(re_list[right_global]))
+    peak_s = float(le_list[int(win_indices[left_local])])
+    peak_e = max(peak_s + float(min_dur_sec), float(re_list[int(win_indices[right_local])]))
 
+    s_k, e_k = float(base[k_star, 0]), float(base[k_star, 1])
     alpha = float(np.clip(blend_alpha, 0.0, 1.0))
     cand_s = (1.0 - alpha) * s_k + alpha * peak_s
     cand_e = (1.0 - alpha) * e_k + alpha * peak_e
 
-    lo_s = float(base[k_star - 1, 0]) if k_star > 0 else 0.0
-    hi_s = float(base[k_star + 1, 0]) if (k_star + 1) < k_ev else (dur - float(min_dur_sec))
-    lo_e = float(base[k_star - 1, 1]) if k_star > 0 else float(min_dur_sec)
-    hi_e = float(base[k_star + 1, 1]) if (k_star + 1) < k_ev else dur
+    rel_prev = (
+        str(relations_to_prev[k_star]).strip().lower()
+        if (relations_to_prev is not None and k_star > 0 and k_star < len(relations_to_prev))
+        else ("before" if k_star > 0 else "start")
+    )
+    rel_next = (
+        str(relations_to_prev[k_star + 1]).strip().lower()
+        if (relations_to_prev is not None and (k_star + 1) < len(relations_to_prev))
+        else ("before" if (k_star + 1) < k_ev else "end")
+    )
+
+    lo_s = float(base[k_star - 1, 0]) if (k_star > 0 and rel_prev == "before") else 0.0
+    hi_s = float(base[k_star + 1, 0]) if ((k_star + 1) < k_ev and rel_next == "before") else (dur - float(min_dur_sec))
+    lo_e = float(base[k_star - 1, 1]) if (k_star > 0 and rel_prev == "before") else float(min_dur_sec)
+    hi_e = float(base[k_star + 1, 1]) if ((k_star + 1) < k_ev and rel_next == "before") else dur
 
     if lo_s > hi_s or lo_e > hi_e:
         return base, {
@@ -1377,7 +1499,7 @@ def refine_single_disagreement_event_with_dense_pts(
     out = base.copy()
     out[k_star, 0] = round(new_s, 4)
     out[k_star, 1] = round(new_e, 4)
-    return out, {
+    meta: dict[str, Any] = {
         "applied": True,
         "reason": "refined_single_disagreement_event",
         "target_event_index": k_star,
@@ -1386,6 +1508,151 @@ def refine_single_disagreement_event_with_dense_pts(
         "old_span": [round(s_k, 4), round(e_k, 4)],
         "new_span": [float(out[k_star, 0]), float(out[k_star, 1])],
     }
+    if extra_meta:
+        meta.update(extra_meta)
+    return out, meta
+
+
+def compute_anchor_frame_self_similarity(
+    frame_embeddings_by_backbone: Mapping[str, np.ndarray],
+    anchor_frame_idx: int,
+) -> np.ndarray:
+    """Compute averaged L2-normalized cosine similarity between every frame and `anchor_frame_idx`."""
+    sim_acc: np.ndarray | None = None
+    n_bbs = 0
+    for arr in frame_embeddings_by_backbone.values():
+        f_arr = np.asarray(arr, dtype=np.float32)
+        if f_arr.ndim != 2 or f_arr.shape[0] == 0:
+            continue
+        idx_a = max(0, min(f_arr.shape[0] - 1, int(anchor_frame_idx)))
+        norms = np.maximum(np.linalg.norm(f_arr, axis=-1, keepdims=True), 1e-12)
+        f_norm = f_arr / norms
+        anc_vec = f_norm[idx_a]
+        s_b = (f_norm @ anc_vec).astype(np.float64)
+        sim_acc = s_b if sim_acc is None else (sim_acc + s_b)
+        n_bbs += 1
+    if sim_acc is None or n_bbs == 0:
+        return np.zeros((0,), dtype=np.float64)
+    return sim_acc / float(n_bbs)
+
+
+def refine_single_disagreement_event_with_dense_pts(
+    base_spans_sec: np.ndarray | Sequence[Sequence[float]],
+    seed_consensus: np.ndarray | Sequence[float],
+    dense_timestamps_sec: np.ndarray | Sequence[float],
+    dense_frame_scores: np.ndarray | None,
+    duration_sec: float,
+    *,
+    enabled: bool = False,
+    consensus_thresh: float = 0.60,
+    window_margin_sec: float = 4.0,
+    min_window_points: int = 4,
+    score_quantile: float = 0.65,
+    blend_alpha: float = 0.50,
+    min_dur_sec: float = 0.5,
+    relations_to_prev: Sequence[str] | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Refine at most one low-consensus event span using dense PTS clause similarity inside its window."""
+    base, prep = _prepare_single_disagreement_window(
+        base_spans_sec,
+        seed_consensus,
+        dense_timestamps_sec,
+        dense_frame_scores,
+        duration_sec,
+        enabled=enabled,
+        consensus_thresh=consensus_thresh,
+        window_margin_sec=window_margin_sec,
+        min_window_points=min_window_points,
+        min_dur_sec=min_dur_sec,
+    )
+    if "_fail" in prep:
+        return base, dict(prep["_fail"])
+    return _expand_peak_and_blend_single_event(
+        base,
+        k_star=int(prep["k_star"]),
+        k_ev=int(prep["k_ev"]),
+        min_cons=float(prep["min_cons"]),
+        dur=float(prep["dur"]),
+        ts=prep["ts"],
+        win_indices=prep["win_indices"],
+        win_scores=prep["win_clause"],
+        score_quantile=score_quantile,
+        blend_alpha=blend_alpha,
+        min_dur_sec=min_dur_sec,
+        relations_to_prev=relations_to_prev,
+        extra_meta={"anchor_mode": "clause_frame_cosine"},
+    )
+
+
+def refine_single_disagreement_event_anchor_frame(
+    base_spans_sec: np.ndarray | Sequence[Sequence[float]],
+    seed_consensus: np.ndarray | Sequence[float],
+    dense_timestamps_sec: np.ndarray | Sequence[float],
+    dense_clause_scores: np.ndarray | None,
+    dense_frame_embeddings_by_backbone: Mapping[str, np.ndarray] | None,
+    duration_sec: float,
+    *,
+    enabled: bool = False,
+    consensus_thresh: float = 0.60,
+    window_margin_sec: float = 4.0,
+    min_window_points: int = 4,
+    score_quantile: float = 0.65,
+    blend_alpha: float = 0.50,
+    min_dur_sec: float = 0.5,
+    relations_to_prev: Sequence[str] | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Refine disagreement event using GRAIL-V anchor-frame self-similarity chosen solely by clause cosine."""
+    base, prep = _prepare_single_disagreement_window(
+        base_spans_sec,
+        seed_consensus,
+        dense_timestamps_sec,
+        dense_clause_scores,
+        duration_sec,
+        enabled=enabled,
+        consensus_thresh=consensus_thresh,
+        window_margin_sec=window_margin_sec,
+        min_window_points=min_window_points,
+        min_dur_sec=min_dur_sec,
+    )
+    if "_fail" in prep:
+        return base, dict(prep["_fail"])
+    if not dense_frame_embeddings_by_backbone:
+        return base, {
+            "applied": False,
+            "reason": "insufficient_dense_coverage",
+            "target_event_index": int(prep["k_star"]),
+            "min_consensus": float(prep["min_cons"]),
+            "window_pts_count": int(prep["win_indices"].size),
+        }
+
+    win_indices = prep["win_indices"]
+    anchor_local = int(np.argmax(prep["win_clause"]))
+    anchor_global = int(win_indices[anchor_local])
+    self_sims = compute_anchor_frame_self_similarity(dense_frame_embeddings_by_backbone, anchor_global)
+    if self_sims.size != prep["ts"].size:
+        return base, {
+            "applied": False,
+            "reason": "dense_scores_ts_mismatch",
+            "target_event_index": int(prep["k_star"]),
+            "window_pts_count": int(win_indices.size),
+        }
+
+    return _expand_peak_and_blend_single_event(
+        base,
+        k_star=int(prep["k_star"]),
+        k_ev=int(prep["k_ev"]),
+        min_cons=float(prep["min_cons"]),
+        dur=float(prep["dur"]),
+        ts=prep["ts"],
+        win_indices=win_indices,
+        win_scores=self_sims[win_indices],
+        score_quantile=score_quantile,
+        blend_alpha=blend_alpha,
+        min_dur_sec=min_dur_sec,
+        peak_local_override=anchor_local,
+        relations_to_prev=relations_to_prev,
+        extra_meta={"anchor_mode": "anchor_frame_cosine", "anchor_frame_index": anchor_global},
+    )
 
 
 def save_vpg_checkpoint(
@@ -1622,6 +1889,7 @@ class JointVPGTransformerGrounder:
                 gain_thresh=self.span2d_gain_thresh,
                 blend_alpha=self.span2d_blend,
                 use_pairwise_dp=(self.span2d_mode == "dp"),
+                relations_to_prev=eff_rels,
             )
         if self.overlap_trim_alpha > 0.0 and inside_probs is not None:
             spans_sec = resolve_adjacent_span_overlaps(
@@ -1634,7 +1902,7 @@ class JointVPGTransformerGrounder:
                 coactive_thresh=self.overlap_coactive_thresh,
             )
         elif self.apply_order_projection:
-            spans_sec = enforce_monotonic_start_order(spans_sec, dur)
+            spans_sec = enforce_monotonic_start_order(spans_sec, dur, relations_to_prev=eff_rels)
 
         pred_objs: list[EventSpanPrediction] = []
         for k in range(k_ev):
@@ -1735,7 +2003,7 @@ class JointVPGTransformerGrounder:
 
         word_counts = np.array([max(1.0, float(len(t.split()))) for t in eff_txts], dtype=np.float32)
         word_shares_1 = torch.from_numpy(word_counts / max(1.0, float(word_counts.sum()))).unsqueeze(0).to(self.device)
-        rel_ids_1 = torch.tensor([[RELATION_TO_ID.get(r, 1) for r in eff_rels]], dtype=torch.long, device=self.device)
+        rel_ids_1 = torch.tensor([[encode_relation_id(r) for r in eff_rels]], dtype=torch.long, device=self.device)
         c_tens_1 = {
             b: torch.from_numpy(np.asarray(clause_embeddings_by_backbone[b], dtype=np.float32)).unsqueeze(0).to(self.device)
             for b in self.backbone_names
@@ -1903,7 +2171,7 @@ class JointVPGTransformerGrounder:
 
         word_counts = np.array([max(1.0, float(len(t.split()))) for t in eff_txts], dtype=np.float32)
         word_shares = torch.from_numpy(word_counts / max(1.0, float(word_counts.sum()))).unsqueeze(0).to(self.device)
-        rel_ids = torch.tensor([[RELATION_TO_ID.get(r, 1) for r in eff_rels]], dtype=torch.long, device=self.device)
+        rel_ids = torch.tensor([[encode_relation_id(r) for r in eff_rels]], dtype=torch.long, device=self.device)
 
         f_tens = {
             b: torch.from_numpy(np.asarray(frame_embeddings_by_backbone[b], dtype=np.float32)).unsqueeze(0).to(self.device)

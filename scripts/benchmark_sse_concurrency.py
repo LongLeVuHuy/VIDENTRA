@@ -26,6 +26,12 @@ if str(_REPO_ROOT / "src") not in sys.path:
 
 from videntra.api.app import StartupState, create_app
 from videntra.cli import _build_unified_serve_pipeline, _resolve_unified_serve_runtime
+from videntra.evaluation.receipts import (
+    assert_receipt_path_available,
+    collect_provenance,
+    default_unique_receipt_path,
+    write_json_exclusive,
+)
 
 
 QUERIES_8: list[dict[str, str]] = [
@@ -148,26 +154,63 @@ def _send_sse_request(base_url: str, query_text: str, *, timeout_s: float = 120.
     }
 
 
-def _run_overload_and_cancel_checks(base_url: str) -> dict[str, Any]:
-    """Send burst > max_pending to verify 429 rejection and early client disconnect cancel."""
-    # 1. Client disconnect while queued (close stream right after partial or short timeout)
+def _run_overload_and_cancel_checks(base_url: str, port: int, search_queue: Any) -> dict[str, Any]:
+    """Send real TCP disconnect before first SSE event while holder blocked, plus burst > max_pending for 429s."""
     cancel_result: dict[str, Any] = {}
-    q_long = QUERIES_8[1]["query"]
+    q_hold = QUERIES_8[0]["query"]
+    q_disc = QUERIES_8[1]["query"]
+    cancelled_before = int(getattr(search_queue, "cancelled_while_waiting_count", 0)) if search_queue is not None else 0
+
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f_hold = pool.submit(_send_sse_request, base_url, QUERIES_8[0]["query"])
-        time.sleep(0.05)
+        f_hold = pool.submit(_send_sse_request, base_url, q_hold)
+        deadline_active = time.perf_counter() + 5.0
+        while search_queue is not None and int(getattr(search_queue, "active_count", 0)) < 1 and time.perf_counter() < deadline_active:
+            time.sleep(0.01)
+
         t_c0 = time.perf_counter()
-        try:
-            with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=0.15, write=5.0, pool=5.0)) as cl:
-                with cl.stream("POST", f"{base_url}/v1/search/stream", json={"query": q_long, "top_k": 5, "mode": "accurate"}) as r:
-                    cancel_result["http_status"] = int(r.status_code)
-                    for _ in r.iter_lines():
-                        break
-        except Exception as exc:
-            cancel_result["disconnect_type"] = type(exc).__name__
-        cancel_result["client_elapsed_ms"] = round((time.perf_counter() - t_c0) * 1000.0, 2)
+        raw_body = json.dumps({"query": q_disc, "top_k": 5, "mode": "accurate"}).encode("utf-8")
+        raw_req = (
+            f"POST /v1/search/stream HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(raw_body)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii") + raw_body
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        sock.sendall(raw_req)
+        buf = b""
+        deadline_q = time.perf_counter() + 3.0
+        while time.perf_counter() < deadline_q:
+            try:
+                chunk = sock.recv(4096)
+                if chunk:
+                    buf += chunk
+            except socket.timeout:
+                pass
+            if b"200 OK" in buf and (search_queue is None or int(getattr(search_queue, "pending_count", 0)) >= 1):
+                break
+            time.sleep(0.01)
+        pending_before_close = int(getattr(search_queue, "pending_count", 0)) if search_queue is not None else 0
+        sock.close()
+
+        deadline_drop = time.perf_counter() + 2.5
+        while search_queue is not None and int(getattr(search_queue, "pending_count", 0)) > 0 and time.perf_counter() < deadline_drop:
+            time.sleep(0.02)
+        pending_after_close = int(getattr(search_queue, "pending_count", 0)) if search_queue is not None else 0
+        active_during_cancel = int(getattr(search_queue, "active_count", 0)) if search_queue is not None else 0
+        cancelled_after = int(getattr(search_queue, "cancelled_while_waiting_count", 0)) if search_queue is not None else 0
+
         hold_res = f_hold.result()
-        cancel_result["companion_status"] = hold_res.get("status")
+        cancel_result = {
+            "http_200_before_close": b"200 OK" in buf,
+            "data_event_before_close": (b"event: final" in buf or b"event: partial" in buf),
+            "pending_before_close": pending_before_close,
+            "pending_after_close": pending_after_close,
+            "active_during_cancel": active_during_cancel,
+            "cancelled_before_inference_delta": cancelled_after - cancelled_before,
+            "client_elapsed_ms": round((time.perf_counter() - t_c0) * 1000.0, 2),
+            "companion_status": hold_res.get("status"),
+        }
 
     # 2. Burst of 12 concurrent requests to test finite queue 429 rejection (when max_pending < 11)
     with ThreadPoolExecutor(max_workers=12) as pool:
@@ -188,10 +231,14 @@ def _run_overload_and_cancel_checks(base_url: str) -> dict[str, Any]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark real HTTP SSE concurrency (1, 2, 4) on RTX 3060")
-    parser.add_argument("--out-json", default="work/experiments/sse_concurrency_20261203/baseline_sse_concurrency.json")
-    parser.add_argument("--max-pending", type=int, default=0, help="If >0, configure app.state.search_queue max_pending")
+    parser.add_argument("--out-json", default=None)
+    parser.add_argument("--max-pending", type=int, default=8, help="Queue max_pending (>0 configures SearchInferenceQueue)")
     parser.add_argument("--test-overload-cancel", action="store_true")
     args = parser.parse_args()
+
+    out_path = assert_receipt_path_available(
+        Path(args.out_json) if args.out_json else default_unique_receipt_path("sse_queued")
+    )
 
     serve_args = SimpleNamespace(
         db_path=None,
@@ -313,17 +360,36 @@ def main() -> None:
                 flush=True,
             )
 
-        overload_res = _run_overload_and_cancel_checks(base_url) if args.test_overload_cancel else None
+        sq = getattr(app.state, "search_queue", None)
+        overload_res = _run_overload_and_cancel_checks(base_url, port, sq) if args.test_overload_cancel else None
 
+        provenance = collect_provenance(
+            harness_version="sse_concurrency_v2",
+            workload={
+                "sample_size": len(QUERIES_8),
+                "query_ids": [q["id"] for q in QUERIES_8],
+                "concurrencies": [1, 2, 4],
+            },
+            queue_config={
+                "mode": "queued_fifo" if args.max_pending > 0 else "default_app_queue",
+                "max_concurrency": 1,
+                "max_pending": args.max_pending if args.max_pending > 0 else 8,
+            },
+            cache_policy={
+                "clear_between_tiers": True,
+                "cold_start_and_warmup_before_tiers": True,
+            },
+        )
         receipt = {
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "hardware": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
+            "provenance": provenance,
+            "timestamp": provenance["timestamp"],
+            "hardware": provenance["hardware"],
             "config": {
                 "grounder": "vpg_sota_v3_span2d(gated,0.20,1.0)",
                 "llm": "qwen2.5-1.5b-instruct(nf4+fast_bypass)",
                 "vlm": "qwen2.5-vl-3b-instruct(nf4,top3,margin=0.32)",
                 "sig400_device": rt.get("sig400_device"),
-                "queue_max_pending": args.max_pending if args.max_pending > 0 else None,
+                "queue_max_pending": args.max_pending if args.max_pending > 0 else 8,
             },
             "boot_preload_ms": boot_ms,
             "boot_vram_alloc_mib": boot_vram_alloc,
@@ -331,9 +397,7 @@ def main() -> None:
             "tiers": tiers,
             "overload_and_cancel": overload_res,
         }
-        out_path = Path(args.out_json)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
+        write_json_exclusive(out_path, receipt)
         print(f"[done] Saved SSE concurrency receipt to {out_path}", flush=True)
     finally:
         server.should_exit = True

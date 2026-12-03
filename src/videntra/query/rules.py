@@ -288,26 +288,78 @@ class EventClause:
 
     clause_id: str
     text: str
-    relation_to_prev: str = "start"  # "start" | "before" | "simultaneous"
+    relation_to_prev: str = "start"  # "start" | "before" | "after" | "simultaneous" | "unknown"
+    source_span: str = ""
+    polarity: str = "positive"
 
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|;")
 _AFTER_SPLIT_RE = re.compile(r"\b(?:after\s+(?!that\b|which\b)|sau\s+khi\b)", flags=re.IGNORECASE)
+_LEADING_AFTER_RE = re.compile(r"^(?:after\s+(?!that\b|which\b)|sau\s+khi\b)\s*", flags=re.IGNORECASE)
+_LEADING_BEFORE_RE = re.compile(r"^(?:before\s+(?!that\b)|trước\s+khi\b)\s*", flags=re.IGNORECASE)
 _SIMULTANEOUS_MARKER_RE = re.compile(
-    r"^(?:meanwhile|at\s+the\s+same\s+time|simultaneously|while|trong\s+khi|trong\s+lúc)\b[\s,:-]*",
+    r"^(?:meanwhile|at\s+the\s+same\s+time|simultaneously|while|trong\s+khi|trong\s+lúc|khi\s+đang|cùng\s+lúc)\b[\s,:-]*",
     flags=re.IGNORECASE,
 )
 _SEQUENTIAL_MARKER_RE = re.compile(
     r"^(?:and\s+leads\s+into|leading\s+into|followed\s+by|and\s+then|after\s+that|"
-    r"then|next|finally|before|afterward|afterwards|trước\s+khi|sau\s+đó|rồi|tiếp\s+theo)\b[\s,:-]*",
+    r"then|next|finally|before|afterward|afterwards|midway(?:\s+through)?|at\s+the\s+end|"
+    r"trước\s+khi|sau\s+đó|rồi\s+sau\s+đó|rồi|tiếp\s+theo|tiếp\s+đó|kế\s+tiếp|cuối\s+cùng|khi\s+kết\s+thúc|đầu\s+tiên)\b[\s,:-]*",
     flags=re.IGNORECASE,
 )
 _FORWARD_SPLIT_RE = re.compile(
-    r"\b(?:and\s+leads\s+into|leading\s+into|followed\s+by|and\s+then|after\s+that|"
-    r"at\s+the\s+same\s+time|simultaneously|meanwhile|while|then|next|finally|"
-    r"before|trước\s+khi|sau\s+đó|rồi|tiếp\s+theo|trong\s+khi|trong\s+lúc|and(?=\s+\w+ing))\b",
+    r"(\b(?:and\s+leads\s+into|leading\s+into|followed\s+by|and\s+then|after\s+that|"
+    r"at\s+the\s+same\s+time|simultaneously|meanwhile|while|afterwards?|then|next|finally|"
+    r"before|midway(?:\s+through)?|at\s+the\s+end|trước\s+khi|sau\s+đó|rồi\s+sau\s+đó|"
+    r"rồi|tiếp\s+theo|tiếp\s+đó|kế\s+tiếp|cuối\s+cùng|khi\s+kết\s+thúc|trong\s+khi|trong\s+lúc|khi\s+đang|cùng\s+lúc|and(?=\s+\w+ing))\b)",
     flags=re.IGNORECASE,
 )
+_CLAUSE_NEGATION_RE = re.compile(
+    r"\b(?:không|chưa|chẳng|đừng|chớ|without|not|no|never|didn't|doesn't|don't|cannot|can't|won't|isn't|aren't)\b",
+    re.IGNORECASE,
+)
+_QUOTED_TEXT_RE = re.compile(r'["\'][^"\']*["\']')
+
+
+def _find_source_span(candidate: str, original_query: str) -> str:
+    if not candidate:
+        return ""
+    if candidate in original_query:
+        return candidate
+    idx = original_query.lower().find(candidate.lower())
+    if idx != -1:
+        return original_query[idx : idx + len(candidate)]
+    return ""
+
+
+def _detect_clause_polarity(text: str) -> str:
+    unquoted = _QUOTED_TEXT_RE.sub(" ", text)
+    return "negative" if _CLAUSE_NEGATION_RE.search(unquoted) else "positive"
+
+
+def _split_unquoted_commas(fragment: str) -> list[str]:
+    """Split a long clause on commas outside quotes when both sides look like full clauses (>=3 words)."""
+    if "," not in fragment or len(fragment.split()) < 7:
+        return [fragment]
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    for ch in fragment:
+        if ch in ('"', "'"):
+            if in_quote == ch:
+                in_quote = None
+            elif in_quote is None:
+                in_quote = ch
+        if ch == "," and in_quote is None:
+            parts.append("".join(buf).strip(" .,;:!?"))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf).strip(" .,;:!?"))
+    parts = [p for p in parts if p]
+    if len(parts) >= 2 and all(len(p.split()) >= 3 for p in parts):
+        return parts
+    return [fragment]
 
 
 def split_query_sentences(query: str) -> list[str]:
@@ -328,16 +380,54 @@ def _normalize_clause_fragment(fragment: str) -> tuple[str, str]:
         text = _SIMULTANEOUS_MARKER_RE.sub("", text).strip(".,;:!? ").strip()
     elif _SEQUENTIAL_MARKER_RE.match(text):
         text = _SEQUENTIAL_MARKER_RE.sub("", text).strip(".,;:!? ").strip()
-    elif text.lower().startswith("and "):
-        text = text[4:].strip(".,;:!? ").strip()
+    elif re.match(r"^(?:and|và|thì)\s+", text, flags=re.IGNORECASE):
+        text = re.sub(r"^(?:and|và|thì)\s+", "", text, flags=re.IGNORECASE).strip(".,;:!? ").strip()
     return text, relation
 
 
-def decompose_query_event_chain(query: str) -> list[EventClause]:
-    """Decompose multi-sentence or multi-clause descriptions into ordered `EventClause` steps (>=4 supported)."""
+def _split_forward_tokens(text: str, initial_rel: str) -> list[tuple[str, str]]:
+    """Split a clause fragment on forward sequential/simultaneous connectives and unquoted commas."""
+    tokens = _FORWARD_SPLIT_RE.split(text)
+    pairs: list[tuple[str, str]] = []
+    next_rel = initial_rel
+    for tok in tokens:
+        if tok is None or not tok.strip():
+            continue
+        tok_s = tok.strip()
+        if _FORWARD_SPLIT_RE.fullmatch(tok_s):
+            if _SIMULTANEOUS_MARKER_RE.match(tok_s):
+                next_rel = "simultaneous"
+            else:
+                next_rel = "before"
+            continue
+
+        frag, frag_rel = _normalize_clause_fragment(tok_s)
+        if not frag or len(frag.split()) < 2:
+            continue
+        eff_rel = "simultaneous" if ("simultaneous" in (frag_rel, next_rel)) else next_rel
+        sub_frags = _split_unquoted_commas(frag)
+        for s_idx, sub in enumerate(sub_frags):
+            sub_clean, sub_hint = _normalize_clause_fragment(sub)
+            if len(sub_clean.split()) < 2:
+                continue
+            if s_idx == 0:
+                pairs.append((sub_clean, eff_rel))
+            else:
+                # Comma without explicit connective: keep "unknown" rather than fabricating "before"
+                pairs.append((sub_clean, "simultaneous" if sub_hint == "simultaneous" else "unknown"))
+        next_rel = "before"
+    return pairs
+
+
+def split_event_clauses_with_relations(
+    query: str,
+    *,
+    max_clauses: int = 24,
+) -> tuple[list[EventClause], list[tuple[int, int, str, str]]]:
+    """Decompose query into chronological `EventClause` steps and directed `(src, dst, op, span)` edges."""
     raw = query.strip()
     if not raw:
-        return []
+        return [], []
 
     raw_norm = raw.strip().strip(".,;:!?").strip()
     sentence_parts = [s.strip() for s in _SENTENCE_SPLIT_RE.split(raw) if s.strip()]
@@ -369,50 +459,50 @@ def decompose_query_event_chain(query: str) -> list[EventClause]:
             if not sent_clean:
                 continue
 
+            if _LEADING_AFTER_RE.match(sent_clean):
+                rest_after = _LEADING_AFTER_RE.sub("", sent_clean, count=1).strip()
+                if "," in rest_after:
+                    first_b, second_a = [p.strip() for p in rest_after.split(",", 1)]
+                    b_pairs = _split_forward_tokens(first_b, sent_rel)
+                    a_pairs = _split_forward_tokens(second_a, "before")
+                    if b_pairs and a_pairs:
+                        ordered_pairs.extend(b_pairs)
+                        ordered_pairs.extend(a_pairs)
+                        continue
+
+            if _LEADING_BEFORE_RE.match(sent_clean):
+                rest_before = _LEADING_BEFORE_RE.sub("", sent_clean, count=1).strip()
+                if "," in rest_before:
+                    later_a, earlier_b = [p.strip() for p in rest_before.split(",", 1)]
+                    b_pairs = _split_forward_tokens(earlier_b, sent_rel)
+                    a_pairs = _split_forward_tokens(later_a, "before")
+                    if b_pairs and a_pairs:
+                        ordered_pairs.extend(b_pairs)
+                        ordered_pairs.extend(a_pairs)
+                        continue
+
             if _AFTER_SPLIT_RE.search(sent_clean):
                 sub_parts = _AFTER_SPLIT_RE.split(sent_clean, maxsplit=1)
                 if len(sub_parts) == 2:
-                    first_frag, _ = _normalize_clause_fragment(sub_parts[0])
-                    second_frag, _ = _normalize_clause_fragment(sub_parts[1])
-                    if len(first_frag.split()) >= 2 and len(second_frag.split()) >= 2:
-                        ordered_pairs.append((second_frag, sent_rel))
-                        ordered_pairs.append((first_frag, "before"))
+                    head_clean, _ = _normalize_clause_fragment(sub_parts[0])
+                    tail_pairs = _split_forward_tokens(sub_parts[1], sent_rel)
+                    if len(head_clean.split()) >= 2 and tail_pairs:
+                        # "A after B[, then C]" -> chronologically B before A [before C]
+                        ordered_pairs.append((tail_pairs[0][0], sent_rel))
+                        ordered_pairs.append((head_clean, "before"))
+                        ordered_pairs.extend(tail_pairs[1:])
                         continue
 
-            tokens = _FORWARD_SPLIT_RE.split(sent_clean)
-            next_rel = sent_rel
-            local_idx = 0
-            for tok in tokens:
-                if tok is None or not tok.strip():
-                    continue
-                tok_low = tok.strip().lower()
-                if _FORWARD_SPLIT_RE.fullmatch(tok.strip()):
-                    if re.fullmatch(
-                        r"while|meanwhile|at\s+the\s+same\s+time|simultaneously|trong\s+khi|trong\s+lúc",
-                        tok_low,
-                    ):
-                        next_rel = "simultaneous"
-                    else:
-                        next_rel = "before"
-                    continue
-
-                frag, frag_rel = _normalize_clause_fragment(tok)
+            local_pairs = _split_forward_tokens(sent_clean, sent_rel)
+            for local_idx, (frag, eff_rel) in enumerate(local_pairs):
                 words = frag.split()
-                if len(words) < 2:
-                    continue
-
-                eff_rel = "simultaneous" if ("simultaneous" in (frag_rel, next_rel)) else next_rel
                 if not ordered_pairs and local_idx == 0:
                     if words[0].lower() in ("a", "an", "the", "two", "three", "four", "five", "multiple"):
                         first_subject = f"{words[0]} {words[1]}"
                 elif first_subject and words[0].lower().endswith("ing") and (local_idx > 0 or ordered_pairs):
                     frag = f"{first_subject} {frag}"
-
                 ordered_pairs.append((frag, eff_rel))
-                local_idx += 1
-                next_rel = "before"
 
-    # Deduplicate consecutive duplicates while retaining full chain length (>=4 supported)
     deduped: list[tuple[str, str]] = []
     for txt, rel in ordered_pairs:
         if txt.lower() == raw_norm.lower() and len(ordered_pairs) > 1:
@@ -422,17 +512,37 @@ def decompose_query_event_chain(query: str) -> list[EventClause]:
         deduped.append((txt, rel))
 
     if len(deduped) < 2:
-        return [EventClause(clause_id="e0", text=raw, relation_to_prev="start")]
+        single = EventClause(
+            clause_id="e0",
+            text=raw,
+            relation_to_prev="start",
+            source_span=raw,
+            polarity=_detect_clause_polarity(raw),
+        )
+        return [single], []
 
+    deduped = deduped[: max(2, int(max_clauses))]
     chain: list[EventClause] = []
+    edges: list[tuple[int, int, str, str]] = []
     for idx, (txt, rel) in enumerate(deduped):
+        eff_rel = "start" if idx == 0 else rel
         chain.append(
             EventClause(
                 clause_id=f"e{idx}",
                 text=txt,
-                relation_to_prev="start" if idx == 0 else rel,
+                relation_to_prev=eff_rel,
+                source_span=_find_source_span(txt, raw),
+                polarity=_detect_clause_polarity(txt),
             )
         )
+        if idx > 0:
+            edges.append((idx - 1, idx, eff_rel, ""))
+    return chain, edges
+
+
+def decompose_query_event_chain(query: str) -> list[EventClause]:
+    """Decompose multi-sentence or multi-clause descriptions into ordered `EventClause` steps (>=4 supported)."""
+    chain, _ = split_event_clauses_with_relations(query, max_clauses=24)
     return chain
 
 

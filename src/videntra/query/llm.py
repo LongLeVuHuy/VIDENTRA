@@ -33,6 +33,7 @@ from .rules import (
     VALID_COCO_CLASSES,
     normalize_object_requirements,
     resolve_coco_class,
+    split_event_clauses_with_relations,
     split_query_sentences,
 )
 from .canonicalize import canonicalize_color, canonicalize_spatial
@@ -440,39 +441,8 @@ _FALLBACK_EVENT_SPLIT_RE = re.compile(
 
 def split_fallback_event_clauses(query: str, max_clauses: int = 16) -> list[str]:
     """Deterministic multi-event splitter for EN/VI run-on queries when LLM parser falls back."""
-    raw = str(query or "").strip()
-    if not raw:
-        return []
-    sents = split_query_sentences(raw)
-    if len(sents) >= 2:
-        return sents[:max_clauses]
-
-    stage1 = [p.strip(" .,;:!?") for p in _FALLBACK_EVENT_SPLIT_RE.split(raw) if p and p.strip(" .,;:!?")]
-    # Further split long comma-separated fragments (>= 10 words) when each side has >= 4 words
-    parts: list[str] = []
-    for frag in stage1:
-        if "," in frag and len(frag.split()) >= 10:
-            sub = [s.strip(" .,;:!?") for s in frag.split(",") if s.strip(" .,;:!?")]
-            if len(sub) >= 2 and all(len(s.split()) >= 4 for s in sub):
-                parts.extend(sub)
-                continue
-        parts.append(frag)
-
-    cleaned: list[str] = []
-    for p in parts:
-        p = re.sub(r"^(?:and|và|thì)\s+", "", p, flags=re.IGNORECASE).strip(" .,;:!?")
-        if not p:
-            continue
-        if len(p.split()) < 3 and cleaned:
-            cleaned[-1] = f"{cleaned[-1]} {p}".strip()
-        else:
-            cleaned.append(p)
-
-    if len(cleaned) >= 2 and len(cleaned[0].split()) < 3:
-        cleaned[1] = f"{cleaned[0]} {cleaned[1]}".strip()
-        cleaned = cleaned[1:]
-
-    return cleaned[:max_clauses] if len(cleaned) >= 2 else [raw]
+    chain, _ = split_event_clauses_with_relations(query, max_clauses=max_clauses)
+    return [ec.text for ec in chain]
 
 
 def _ground_span(candidate: str, original_query: str) -> str:
@@ -1280,22 +1250,33 @@ def expand_compact_wire_to_query_graph(
         )
 
     temporal_edges: list[tuple[str, str]] = []
+    has_temporal_preds = False
     for t_idx, tm in enumerate(wire.temporal, start=1):
         first_raw = _sanitize_id(tm.get("first") or "", prefix="e")
         second_raw = _sanitize_id(tm.get("second") or "", prefix="e")
         op_raw = str(tm.get("op") or "before").strip().lower()
         if op_raw == "after":
             first_raw, second_raw = second_raw, first_raw
-        temporal_edges.append((first_raw, second_raw))
+            norm_op = "before"
+        elif op_raw in ("before", "then", "followed_by", "next", "precedes"):
+            norm_op = "before"
+        elif op_raw in ("simultaneous", "while", "meanwhile", "during", "concurrent", "at_the_same_time"):
+            norm_op = "simultaneous"
+        else:
+            norm_op = "unknown"
+
+        if norm_op == "before":
+            temporal_edges.append((first_raw, second_raw))
 
         ev_a = event_primary_pred.get(first_raw)
         ev_b = event_primary_pred.get(second_raw)
         if ev_a and ev_b:
+            has_temporal_preds = True
             predicates.append(
                 Predicate(
                     id=_sanitize_id(f"temporal_{t_idx}", prefix="t"),
                     kind="temporal",
-                    operator="before",
+                    operator=norm_op,
                     roles={"event_a": ev_a, "event_b": ev_b},
                     value=None,
                     source_span=_ground_span(str(tm.get("span") or ""), original_query),
@@ -1365,7 +1346,7 @@ def expand_compact_wire_to_query_graph(
         has_explicit_ocr_intent=bool(ocr_phrases),
         has_explicit_asr_intent=bool(asr_phrases),
         has_spatial_constraints=has_spatial,
-        has_temporal_constraints=bool(temporal_edges),
+        has_temporal_constraints=has_temporal_preds or bool(temporal_edges),
         query_graph=qg,
         routing_mode=routing_mode,
     )
@@ -2077,15 +2058,30 @@ class AdaptiveQueryDecomposer:
             has_asr = bool(asr_phrases)
 
             if routing_mode == "fallback":
-                fb_clauses = split_fallback_event_clauses(original_query)
-                if len(fb_clauses) >= 2:
-                    visual_clauses = tuple(fb_clauses)
+                fb_chain, fb_edges = split_event_clauses_with_relations(original_query, max_clauses=16)
+                if len(fb_chain) >= 2:
+                    visual_clauses = tuple(ec.text for ec in fb_chain)
                     oq = graph.original_query or original_query
-                    preserved = [p for p in graph.predicates if p.kind in ("ocr", "asr")]
+                    existing_temporals = [
+                        p for p in graph.predicates
+                        if p.kind == "temporal" and p.id == "temporal_order"
+                    ]
+                    referenced_by_temporal = {
+                        role_target
+                        for p in existing_temporals
+                        for role_key, role_target in p.roles.items()
+                        if role_key in ("event_a", "event_b")
+                    }
+                    preserved = [
+                        p for p in graph.predicates
+                        if p.kind not in ("action", "temporal")
+                        or p.id in referenced_by_temporal
+                        or p in existing_temporals
+                    ]
                     existing_ids = {p.id for p in preserved} | {e.id for e in graph.entities} | {l.id for l in graph.logic}
                     fb_actions: list[Predicate] = []
-                    for idx, clause in enumerate(fb_clauses, start=1):
-                        pid = f"fb_action_{idx}"
+                    for idx, ec in enumerate(fb_chain):
+                        pid = ec.clause_id or f"e{idx}"
                         while pid in existing_ids:
                             pid = f"{pid}_x"
                         existing_ids.add(pid)
@@ -2095,15 +2091,17 @@ class AdaptiveQueryDecomposer:
                                 kind="action",
                                 operator="generic_action",
                                 roles={},
-                                value=clause,
-                                source_span=_ground_span(clause, oq),
-                                polarity="positive",
+                                value=ec.text,
+                                source_span=_ground_span(ec.source_span or ec.text, oq),
+                                polarity=ec.polarity if ec.polarity in ("positive", "negative") else "positive",
                                 modality_options=[["visual"]],
                             )
                         )
                     fb_temporals: list[Predicate] = []
-                    for idx in range(len(fb_actions) - 1):
-                        tid = f"fb_temporal_{idx + 1}"
+                    for idx, (src_i, dst_i, rel_op, rel_span) in enumerate(fb_edges, start=1):
+                        if not (0 <= src_i < len(fb_actions) and 0 <= dst_i < len(fb_actions) and src_i != dst_i):
+                            continue
+                        tid = f"fb_temporal_{idx}"
                         while tid in existing_ids:
                             tid = f"{tid}_x"
                         existing_ids.add(tid)
@@ -2111,10 +2109,10 @@ class AdaptiveQueryDecomposer:
                             Predicate(
                                 id=tid,
                                 kind="temporal",
-                                operator="before",
-                                roles={"event_a": fb_actions[idx].id, "event_b": fb_actions[idx + 1].id},
+                                operator=rel_op if rel_op in ("before", "after", "simultaneous", "unknown") else "unknown",
+                                roles={"event_a": fb_actions[src_i].id, "event_b": fb_actions[dst_i].id},
                                 value=None,
-                                source_span="",
+                                source_span=_ground_span(rel_span, oq),
                                 polarity="positive",
                                 modality_options=[["visual"]],
                             )

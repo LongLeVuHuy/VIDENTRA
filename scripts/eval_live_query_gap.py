@@ -23,6 +23,12 @@ if str(_REPO_ROOT / "src") not in sys.path:
 from videntra.config.paths import resolve_env_db_path, resolve_env_faiss_path
 from videntra.encoders.multibackbone_text import OnlineMultiBackboneTextEncoder
 from videntra.evaluation.multievent_evaluator import evaluate_activitynet_full_chain
+from videntra.evaluation.receipts import (
+    assert_receipt_path_available,
+    collect_provenance,
+    default_unique_receipt_path,
+    write_json_exclusive,
+)
 from videntra.query.llm import AdaptiveQueryDecomposer, LocalSmallLLMBackend, ModalityRoutingPlan
 from videntra.query.schemas import LogicNode, ParserMetadata, Predicate, QueryGraph
 from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
@@ -44,7 +50,7 @@ PARAPHRASE_PAIRS: list[dict[str, str]] = [
     {
         "query_id": "anet_cap_train_-vKXPND_mD8",
         "en": "a man in green leads a camel while two riders sit on its back and another man walks beside the camel",
-        "vi": "một người đàn ông mặc đồ xanh lá dắt lạc đà, hai người ngồi trên lưng lạc đà và một người khác đi bộ bên cạnh",
+        "vi": "một người đàn ông mặc đồ xanh lá dắt lạc đà trong khi hai người ngồi trên lưng lạc đà và một người khác đi bộ bên cạnh",
     },
     {
         "query_id": "anet_cap_train_0OxOI3sAIrM",
@@ -106,12 +112,12 @@ PARAPHRASE_PAIRS: list[dict[str, str]] = [
     {
         "query_id": "anet_cap_train_19fGZFUE7yE",
         "en": "a man in a black tuxedo talks to the camera while someone walks behind him then a group walks past in the background next a poker game is shown an odd man appears in front of the camera and finally cards are dealt before fading to black",
-        "vi": "một người đàn ông mặc vest đen nói trước máy quay, một người đi ngang phía sau rồi một nhóm người đi qua nền, tiếp theo là cảnh chơi bài poker, một người đàn ông lạ xuất hiện trước ống kính và cuối cùng chia bài rồi màn hình tối dần",
+        "vi": "một người đàn ông mặc vest đen nói trước máy quay trong khi một người đi ngang phía sau rồi một nhóm người đi qua nền, tiếp theo là cảnh chơi bài poker, một người đàn ông lạ xuất hiện trước ống kính và cuối cùng người đầu tiên xuất hiện lại rồi chia bài trước khi màn hình tối dần",
     },
     {
         "query_id": "anet_cap_train_-yOwB5rvMAo",
-        "en": "a blonde woman yells near a bridge then a brunette hands her purple and red yarn next the blonde woman is in an interview after imagining it a group in a classroom happily knits with yarn the blonde woman laughs hysterically imagining the yarn woman and the group shows off their yarn",
-        "vi": "một phụ nữ tóc vàng la hét bên cây cầu, một phụ nữ tóc nâu đưa len tím và đỏ cho cô, sau đó cô tóc vàng trả lời phỏng vấn, một nhóm người trong lớp vui vẻ đan len, cô tóc vàng cười ngặt nghẽo và cả nhóm giơ len lên khoe",
+        "en": "a blonde woman yells near a bridge then a brunette hands her purple and red yarn next the blonde woman imagines it and is in an interview after a group in a classroom happily knits with yarn the blonde woman laughs hysterically imagining the yarn woman and the group shows off their yarn",
+        "vi": "một phụ nữ tóc vàng la hét bên cây cầu, một phụ nữ tóc nâu đưa len tím và đỏ cho cô, cô tóc vàng tưởng tượng cảnh đó rồi trả lời phỏng vấn, tiếp theo một nhóm người trong lớp vui vẻ đan len, cô tóc vàng cười ngặt nghẽo khi tưởng tượng thấy người phụ nữ đưa len và cả nhóm giơ len lên khoe",
     },
     {
         "query_id": "anet_cap_train_-L-LiCO1v-s",
@@ -337,27 +343,14 @@ def _run_condition(
         if "lean_vpg" not in path:
             fallback_qids.append(qid)
 
-        plan_obj = None
-        if getattr(pipe, "query_decomposer", None) is not None:
-            try:
-                plan_obj = pipe.query_decomposer.decompose(qtext, mode="accurate")
-            except Exception:
-                plan_obj = None
-        qg = getattr(plan_obj, "query_graph", None) or res.get("query_graph")
-        p_status = str(
-            getattr(getattr(qg, "parser", None), "status", None)
-            or diag.get("query_plan_mode")
-            or "unknown"
-        )
-        r_mode = str(getattr(plan_obj, "routing_mode", None) or diag.get("query_plan_mode") or "unknown")
+        p_status = str(diag.get("parser_status") or "unknown")
+        r_mode = str(diag.get("query_plan_mode") or "unknown")
         p_key = f"{p_status}:{r_mode}"
         parser_status_counts[p_key] = parser_status_counts.get(p_key, 0) + 1
-        if plan_obj is not None and getattr(plan_obj, "visual_clauses", None):
-            pred_k = len(plan_obj.visual_clauses)
-        elif qg is not None and getattr(qg, "predicates", None):
-            pred_k = sum(1 for p in qg.predicates if getattr(p, "kind", "") == "action")
-        else:
-            pred_k = len(diag.get("sub_clauses") or ())
+        used_clauses = [str(c) for c in (diag.get("event_clauses") or ())]
+        used_rels = [str(r) for r in (diag.get("event_relations_to_prev") or ())]
+        used_edges = [dict(e) for e in (diag.get("temporal_edges") or ())]
+        pred_k = len(used_clauses)
         if pred_k == gt_k:
             clause_count_exact += 1
         elif pred_k < gt_k:
@@ -366,9 +359,12 @@ def _run_condition(
             clause_count_over += 1
 
         bbs_used = diag.get("active_mb_backbones")
-        online_flag = bool(diag.get("online_text_encoded", False))
+        emb_source = str(
+            diag.get("embedding_source")
+            or ("online" if diag.get("online_text_encoded", False) else ("store" if bbs_used else "none"))
+        )
         if bbs_used:
-            bbs_key = "+".join(str(b) for b in bbs_used) + ("(online)" if online_flag else "(store)")
+            bbs_key = f"{'+'.join(str(b) for b in bbs_used)}({emb_source})"
         else:
             bbs_key = "non_3bb_fallback"
         backbones_counts[bbs_key] = backbones_counts.get(bbs_key, 0) + 1
@@ -399,7 +395,14 @@ def _run_condition(
             "pred_k": pred_k,
             "parser_status": p_key,
             "path": path,
-            "active_mb_backbones": bbs_key,
+            "embedding_source": emb_source,
+            "active_mb_backbones": list(bbs_used) if bbs_used else [],
+            "active_mb_backbones_key": bbs_key,
+            "event_chain_source": diag.get("event_chain_source"),
+            "fallback_reason": diag.get("fallback_reason"),
+            "event_clauses": used_clauses,
+            "event_relations_to_prev": used_rels,
+            "temporal_edges": used_edges,
             "top1_vid": ordered_vids[0] if ordered_vids else None,
             "latency_ms": round(dt_ms, 2),
         })
@@ -470,6 +473,7 @@ def _run_condition(
         "peak_vram_res_mib": peak_res,
         "fc_hits": fc_hits,
         "vh1_hits": vh1_hits,
+        "preds_by_qid": preds_by_qid,
         "per_query_debug": per_query_debug,
     }
 
@@ -480,9 +484,14 @@ def main() -> None:
     parser.add_argument("--grounder-dir", default="work/activitynet_videocomp_20261124/vpg_sota_v3_span2d")
     parser.add_argument("--mb48-dir", default="work/activitynet_videocomp_20261124/features/tune")
     parser.add_argument("--mb128-dir", default="work/activitynet_videocomp_20261124/features/tune_dense128")
-    parser.add_argument("--out-json", default="work/experiments/live_query_gap_20261203/live_query_gap_receipt.json")
+    parser.add_argument("--out-json", default=None)
     parser.add_argument("--max-queries", type=int, default=200)
     args = parser.parse_args()
+
+    out_path = assert_receipt_path_available(
+        Path(args.out_json) if args.out_json else default_unique_receipt_path("live_gap")
+    )
+    preds_out_path = assert_receipt_path_available(out_path.with_name(f"{out_path.stem}_predictions.json"))
 
     manifest_path = Path(args.manifest)
     grounder_dir = Path(args.grounder_dir)
@@ -724,9 +733,62 @@ def main() -> None:
         },
     }
 
+    provenance = collect_provenance(
+        harness_version="live_query_gap_v2",
+        workload={
+            "manifest_path": str(manifest_path),
+            "n_queries": len(all_records),
+            "n_paraphrase_pairs": len(pair_records),
+            "query_ids": qid_list,
+        },
+        cache_policy={"clear_sig400_cache_between_conditions": True},
+    )
+
+    def _norm_toks(s: str) -> set[str]:
+        return {w for w in "".join(c.lower() if c.isalnum() or c.isspace() else " " for c in str(s)).split() if w}
+
+    def _clause_content_mismatch(res_cand: Mapping[str, Any], res_ref: Mapping[str, Any]) -> dict[str, Any]:
+        ref_by_q = {d["query_id"]: d for d in res_ref.get("per_query_debug", [])}
+        cand_by_q = {d["query_id"]: d for d in res_cand.get("per_query_debug", [])}
+        same_k_total = 0
+        same_k_exact_mismatch = 0
+        same_k_low_jaccard = 0
+        rel_mismatch_same_k = 0
+        mean_jaccards: list[float] = []
+        for qid_i, cd in cand_by_q.items():
+            rd = ref_by_q.get(qid_i)
+            if not rd:
+                continue
+            cc = [str(x).strip().lower() for x in (cd.get("event_clauses") or ())]
+            rc = [str(x).strip().lower() for x in (rd.get("event_clauses") or ())]
+            if len(cc) != len(rc) or not cc:
+                continue
+            same_k_total += 1
+            if cc != rc:
+                same_k_exact_mismatch += 1
+            pair_j = []
+            for a_s, b_s in zip(cc, rc):
+                ta, tb = _norm_toks(a_s), _norm_toks(b_s)
+                pair_j.append(len(ta & tb) / max(1, len(ta | tb)))
+            mj = float(np.mean(pair_j))
+            mean_jaccards.append(mj)
+            if mj < 0.70:
+                same_k_low_jaccard += 1
+            if list(cd.get("event_relations_to_prev") or ()) != list(rd.get("event_relations_to_prev") or ()):
+                rel_mismatch_same_k += 1
+        return {
+            "same_k_total": same_k_total,
+            "same_k_exact_text_mismatch": same_k_exact_mismatch,
+            "same_k_low_jaccard_lt07": same_k_low_jaccard,
+            "same_k_relation_mismatch": rel_mismatch_same_k,
+            "mean_clause_token_jaccard": round(float(np.mean(mean_jaccards)) if mean_jaccards else 0.0, 4),
+        }
+
+    # Note: Condition C/EN/VI latency is composed sequentially on 6GB VRAM: Phase 0 parse + Phase 1 search
     receipt = {
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "hardware": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
+        "provenance": provenance,
+        "timestamp": provenance["timestamp"],
+        "hardware": provenance["hardware"],
         "manifest_path": str(manifest_path),
         "manifest_sha256": _sha256_file(manifest_path),
         "grounder_dir": str(grounder_dir),
@@ -741,25 +803,38 @@ def main() -> None:
             "iou_threshold": 0.5,
             "seed": 42,
             "db_video_count": len(indexed_vids),
+            "latency_composition_note": "Sequential 2-phase (Phase 0 Qwen2.5-1.5B parse + Phase 1 VPG search) on 6GB VRAM",
         },
         "query_ids": qid_list,
         "paraphrase_query_ids": pair_qids,
         "sig400_parity": sig400_parity,
         "phase0_parser_stats": {"after_C": c_stats, "after_C_EN_VI": all_parse_stats},
+        "content_and_relation_diagnostics": {
+            "C_vs_A": _clause_content_mismatch(res_c, res_a),
+            "B_vs_A": _clause_content_mismatch(res_b, res_a),
+        },
         "results": {
-            "A": {k: v for k, v in res_a.items() if k not in ("fc_hits", "vh1_hits")},
-            "B": {k: v for k, v in res_b.items() if k not in ("fc_hits", "vh1_hits")},
-            "C": {k: v for k, v in res_c.items() if k not in ("fc_hits", "vh1_hits")},
-            "EN": {k: v for k, v in res_en.items() if k not in ("fc_hits", "vh1_hits")},
-            "VI": {k: v for k, v in res_vi.items() if k not in ("fc_hits", "vh1_hits")},
+            "A": {k: v for k, v in res_a.items() if k not in ("fc_hits", "vh1_hits", "preds_by_qid")},
+            "B": {k: v for k, v in res_b.items() if k not in ("fc_hits", "vh1_hits", "preds_by_qid")},
+            "C": {k: v for k, v in res_c.items() if k not in ("fc_hits", "vh1_hits", "preds_by_qid")},
+            "EN": {k: v for k, v in res_en.items() if k not in ("fc_hits", "vh1_hits", "preds_by_qid")},
+            "VI": {k: v for k, v in res_vi.items() if k not in ("fc_hits", "vh1_hits", "preds_by_qid")},
         },
         "comparisons": comparisons,
+        "predictions_file": str(preds_out_path),
     }
 
-    out_path = Path(args.out_json)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"[done] Saved receipt to {out_path}", flush=True)
+    preds_payload = {
+        "provenance": provenance,
+        "A": res_a["preds_by_qid"],
+        "B": res_b["preds_by_qid"],
+        "C": res_c["preds_by_qid"],
+        "EN": res_en["preds_by_qid"],
+        "VI": res_vi["preds_by_qid"],
+    }
+    write_json_exclusive(preds_out_path, preds_payload)
+    write_json_exclusive(out_path, receipt)
+    print(f"[done] Saved receipt to {out_path} and predictions to {preds_out_path}", flush=True)
 
     gc.collect()
     if torch.cuda.is_available():

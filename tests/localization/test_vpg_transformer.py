@@ -1063,6 +1063,151 @@ def test_refine_single_disagreement_event_insufficient_coverage_and_single_event
     assert out_ref[0, 1] <= out_ref[1, 1] <= out_ref[2, 1]
 
 
+def test_unknown_relation_encoding_and_relation_aware_order_projection() -> None:
+    from videntra.localization.vpg_transformer import RELATION_TO_ID, encode_relation_id
+
+    assert RELATION_TO_ID["unknown"] == -1
+    assert encode_relation_id("unknown") == -1
+    assert encode_relation_id("unseen_rel") == -1
+    assert encode_relation_id("before") == 1
+    assert encode_relation_id("after") == 2
+    assert encode_relation_id("simultaneous") == 3
+
+    # Unknown rel_ids (-1) must run cleanly through CrossModalVPGTransformer without defaulting to 'before'
+    dims = {"pe_bigg": 32, "pe_l": 24, "sig400": 16}
+    model = CrossModalVPGTransformer(backbone_dims=dims, d_model=32, d_grid=32, n_heads=4, n_dec_layers=2)
+    batch = _make_synthetic_inputs(k_events=3, m_frames=24, backbone_dims=dims, seed=11)
+    rel_unknown = torch.tensor([[0, -1, 3]], dtype=torch.long)
+    out = model(
+        frame_embs=batch["frame_embs"],
+        clause_embs=batch["clause_embs"],
+        pts_sec=batch["pts_sec"],
+        duration_sec=batch["duration_sec"],
+        rel_ids=rel_unknown,
+    )
+    assert torch.isfinite(out["pred_spans"]).all()
+
+    # Simultaneous overlap where s0 > s1 must NOT be flattened/reordered
+    spans_sim = np.array([[18.0, 32.0], [10.0, 28.0], [35.0, 50.0]], dtype=np.float64)
+    proj_sim = enforce_monotonic_start_order(
+        spans_sim,
+        duration_sec=60.0,
+        relations_to_prev=["start", "simultaneous", "before"],
+    )
+    assert np.allclose(proj_sim, spans_sim, atol=1e-6)
+
+    # Reverse-narrated 'after' (event 1 occurs BEFORE event 0, so s0 > s1) must NOT invert into s0 <= s1
+    spans_after = np.array([[30.0, 42.0], [10.0, 22.0]], dtype=np.float64)
+    proj_after = enforce_monotonic_start_order(
+        spans_after,
+        duration_sec=60.0,
+        relations_to_prev=["start", "after"],
+    )
+    assert np.allclose(proj_after, spans_after, atol=1e-6)
+
+    # Unknown edge does not force ordering between unconstrained events
+    proj_unk = enforce_monotonic_start_order(
+        spans_after,
+        duration_sec=60.0,
+        relations_to_prev=["start", "unknown"],
+    )
+    assert np.allclose(proj_unk, spans_after, atol=1e-6)
 
 
+def test_anchor_frame_boundary_refinement_edge_cases_and_zero_leakage() -> None:
+    from videntra.localization.vpg_transformer import (
+        compute_anchor_frame_self_similarity,
+        refine_single_disagreement_event_anchor_frame,
+    )
 
+    base = np.array([[2.0, 12.0], [14.0, 42.0], [44.0, 56.0]], dtype=np.float64)
+    consensus = np.array([0.90, 0.35, 0.88], dtype=np.float64)
+    dense_ts = np.linspace(0.5, 59.5, 120, dtype=np.float64)
+
+    # 1. Missing dense128 -> unmodified
+    out_none, meta_none = refine_single_disagreement_event_anchor_frame(
+        base, consensus, np.zeros((0,), dtype=np.float64), np.zeros((3, 0)), None, 60.0, enabled=True
+    )
+    assert np.array_equal(out_none, base)
+    assert meta_none["applied"] is False
+
+    # 2. Flat frame-to-frame embeddings -> flat_or_invalid_scores
+    flat_embs = {"pe_bigg": np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (120, 1))}
+    clause_scores = np.full((3, 120), 0.1, dtype=np.float64)
+    clause_scores[1, 45] = 0.9
+    out_flat, meta_flat = refine_single_disagreement_event_anchor_frame(
+        base, consensus, dense_ts, clause_scores, flat_embs, 60.0, enabled=True, consensus_thresh=0.60
+    )
+    assert np.array_equal(out_flat, base)
+    assert meta_flat["applied"] is False
+    assert meta_flat["reason"] == "flat_or_invalid_scores"
+
+    # 3. Flat clause scores -> flat_or_invalid_scores
+    rng = np.random.default_rng(7)
+    var_embs = {"sig400": rng.standard_normal((120, 16)).astype(np.float32)}
+    out_fc, meta_fc = refine_single_disagreement_event_anchor_frame(
+        base, consensus, dense_ts, np.full((3, 120), 0.4, dtype=np.float64), var_embs, 60.0, enabled=True
+    )
+    assert np.array_equal(out_fc, base)
+    assert meta_fc["applied"] is False
+
+    # 4. Anchor at very start (anchor_local == 0) and very end (anchor_local == win_count - 1)
+    # Build embeddings where a crisp scene block around 20..26s matches itself, and background is orthogonal
+    scene_vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    bg_vec = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    f_arr = np.tile(bg_vec, (120, 1))
+    # For edge-at-start: make anchor at win_lo
+    f_arr[20:30] = scene_vec
+    self_sims = compute_anchor_frame_self_similarity({"sig400": f_arr}, anchor_frame_idx=20)
+    assert pytest.approx(float(self_sims[20]), abs=1e-5) == 1.0
+    assert pytest.approx(float(self_sims[0]), abs=1e-5) == 0.0
+
+    c_start = np.full((3, 120), 0.1, dtype=np.float64)
+    win_mask = (dense_ts >= 10.0) & (dense_ts <= 46.0)
+    first_in_win = int(np.where(win_mask)[0][0])
+    last_in_win = int(np.where(win_mask)[0][-1])
+
+    f_start = np.tile(bg_vec, (120, 1))
+    f_start[first_in_win : first_in_win + 6] = scene_vec
+    c_start[1, first_in_win] = 0.95
+    out_st, meta_st = refine_single_disagreement_event_anchor_frame(
+        base, consensus, dense_ts, c_start, {"sig400": f_start}, 60.0, enabled=True, consensus_thresh=0.60, blend_alpha=0.80
+    )
+    assert 0.0 <= out_st[1, 0] < out_st[1, 1] <= 60.0
+    assert np.array_equal(out_st[0], base[0]) and np.array_equal(out_st[2], base[2])
+    assert out_st[0, 0] <= out_st[1, 0] <= out_st[2, 0]
+
+    f_end = np.tile(bg_vec, (120, 1))
+    f_end[last_in_win - 5 : last_in_win + 1] = scene_vec
+    c_end = np.full((3, 120), 0.1, dtype=np.float64)
+    c_end[1, last_in_win] = 0.95
+    out_en, meta_en = refine_single_disagreement_event_anchor_frame(
+        base, consensus, dense_ts, c_end, {"sig400": f_end}, 60.0, enabled=True, consensus_thresh=0.60, blend_alpha=0.80
+    )
+    assert 0.0 <= out_en[1, 0] < out_en[1, 1] <= 60.0
+    assert np.array_equal(out_en[0], base[0]) and np.array_equal(out_en[2], base[2])
+    assert out_en[0, 0] <= out_en[1, 0] <= out_en[2, 0]
+
+    # 5. Overlapping simultaneous chain preserves non-target events cleanly
+    base_ov = np.array([[10.0, 28.0], [12.0, 44.0], [45.0, 56.0]], dtype=np.float64)
+    f_ov = np.tile(bg_vec, (120, 1))
+    mid_mask = (dense_ts >= 20.0) & (dense_ts <= 26.0)
+    f_ov[mid_mask] = scene_vec
+    c_ov = np.full((3, 120), 0.1, dtype=np.float64)
+    c_ov[1, int(np.where(mid_mask)[0][2])] = 0.95
+    out_ov, meta_ov = refine_single_disagreement_event_anchor_frame(
+        base_ov,
+        consensus,
+        dense_ts,
+        c_ov,
+        {"sig400": f_ov},
+        60.0,
+        enabled=True,
+        consensus_thresh=0.60,
+        blend_alpha=0.80,
+        relations_to_prev=["start", "simultaneous", "before"],
+    )
+    assert meta_ov["applied"] is True
+    assert meta_ov["anchor_mode"] == "anchor_frame_cosine"
+    assert np.array_equal(out_ov[0], base_ov[0])
+    assert np.array_equal(out_ov[2], base_ov[2])

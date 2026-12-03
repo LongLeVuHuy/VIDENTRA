@@ -1,4 +1,5 @@
 """Search API routes and request/response models."""
+import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 import json
@@ -71,6 +72,7 @@ class QueueTicket:
 
     enqueued_at: float
     granted: bool = False
+    started: bool = False
     released: bool = False
     cancelled: threading.Event = field(default_factory=threading.Event)
     ready: threading.Event = field(default_factory=threading.Event)
@@ -84,6 +86,7 @@ class SearchInferenceQueue:
         self.max_pending = max(0, int(max_pending))
         self._cond = threading.Condition()
         self._active = 0
+        self._cancelled_while_waiting = 0
         self._waiters: deque[QueueTicket] = deque()
 
     @property
@@ -95,6 +98,11 @@ class SearchInferenceQueue:
     def pending_count(self) -> int:
         with self._cond:
             return sum(1 for w in self._waiters if not w.cancelled.is_set())
+
+    @property
+    def cancelled_while_waiting_count(self) -> int:
+        with self._cond:
+            return int(self._cancelled_while_waiting)
 
     def _promote_next_locked(self) -> None:
         while self._active < self.max_concurrency and self._waiters:
@@ -138,16 +146,20 @@ class SearchInferenceQueue:
                     self._promote_next_locked()
                     self._cond.notify_all()
                 return False, wait_ms
+            ticket.started = True
             return True, wait_ms
 
     def cancel(self, ticket: QueueTicket) -> None:
         """Mark ticket cancelled; removes queued waiter immediately so slot is never wasted."""
         with self._cond:
+            first_cancel = not ticket.cancelled.is_set()
             ticket.cancelled.set()
             try:
                 self._waiters.remove(ticket)
             except ValueError:
                 pass
+            if first_cancel and not ticket.started:
+                self._cancelled_while_waiting += 1
             ticket.ready.set()
             self._cond.notify_all()
 
@@ -392,10 +404,17 @@ def execute_search_stream(req: SearchRequest, request: Request) -> StreamingResp
 
     threading.Thread(target=_run_worker, name="videntra-sse-search", daemon=True).start()
 
-    def _sse_gen():
+    async def _sse_gen():
         try:
             while True:
-                item = event_queue.get()
+                try:
+                    item = event_queue.get_nowait()
+                except queue.Empty:
+                    if await request.is_disconnected():
+                        search_queue.cancel(ticket)
+                        break
+                    await asyncio.sleep(0.02)
+                    continue
                 if item is None:
                     break
                 ev_name, payload = item

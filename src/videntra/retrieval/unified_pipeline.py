@@ -2494,6 +2494,141 @@ class UnifiedMultimodalSearchPipeline:
 
         return out_final, out_cand, vlm_rerank_stats
 
+    @staticmethod
+    def _normalize_temporal_operator(op: str | None) -> str:
+        """Normalize temporal predicate operator into canonical grounder vocabulary."""
+        raw = str(op or "").strip().lower()
+        if raw in ("before", "then", "followed_by", "next", "precedes"):
+            return "before"
+        if raw in ("after",):
+            return "after"
+        if raw in ("simultaneous", "while", "meanwhile", "during", "concurrent", "at_the_same_time"):
+            return "simultaneous"
+        if raw in ("start", "unknown"):
+            return raw
+        return "unknown"
+
+    @classmethod
+    def _extract_event_chain_from_plan(
+        cls,
+        query: str,
+        routing_plan: ModalityRoutingPlan | None,
+        *,
+        ablation_config: str = "A5",
+    ) -> tuple[list[EventClause], list[dict[str, Any]], str]:
+        """Extract one authoritative `(event_chain, temporal_edges, source)` from routing_plan or rules."""
+        if ablation_config in ("A0", "A1"):
+            return [], [], "disabled"
+
+        plan_modes = ("llm_compact", "fast_sentence_split", "canonical_clauses", "fallback")
+        if (
+            routing_plan is not None
+            and routing_plan.routing_mode in plan_modes
+            and bool(routing_plan.visual_clauses)
+        ):
+            raw_clauses = [str(c).strip() for c in routing_plan.visual_clauses if str(c).strip()][:24]
+            source = f"routing_plan:{routing_plan.routing_mode}"
+            if len(raw_clauses) == 1 and is_redundant_visual_clause(raw_clauses[0], query):
+                return [], [], source
+
+            qg = getattr(routing_plan, "query_graph", None)
+            preds = list(getattr(qg, "predicates", []) or []) if qg is not None else []
+            action_preds = [p for p in preds if getattr(p, "kind", None) == "action"]
+            clause_ids: list[str] = [f"e{i}" for i in range(len(raw_clauses))]
+            pid_to_idx: dict[str, int] = {}
+            norm_to_idx: dict[str, int] = {}
+            for i, c in enumerate(raw_clauses):
+                norm_to_idx.setdefault(c.lower(), i)
+            unmatched_preds: list[tuple[int, Any]] = []
+            matched_indices: set[int] = set()
+            for p_idx, p in enumerate(action_preds):
+                pid = str(getattr(p, "id", "") or "")
+                val = str(getattr(p, "value", "") or getattr(p, "source_span", "") or "").strip().lower()
+                if pid and val in norm_to_idx and norm_to_idx[val] not in matched_indices:
+                    idx_m = norm_to_idx[val]
+                    pid_to_idx[pid] = idx_m
+                    matched_indices.add(idx_m)
+                else:
+                    unmatched_preds.append((p_idx, p))
+            free_indices = [i for i in range(len(raw_clauses)) if i not in matched_indices]
+            for (_, p), idx_m in zip(unmatched_preds, free_indices):
+                pid = str(getattr(p, "id", f"e{idx_m}") or f"e{idx_m}")
+                pid_to_idx[pid] = idx_m
+
+            temporal_preds = [p for p in preds if getattr(p, "kind", None) == "temporal"]
+            temporal_edges: list[dict[str, Any]] = []
+            edge_map: dict[tuple[int, int], str] = {}
+            for p in temporal_preds:
+                roles = getattr(p, "roles", {}) or {}
+                sid = str(roles.get("event_a", "") or "")
+                did = str(roles.get("event_b", "") or "")
+                s_idx = pid_to_idx.get(sid)
+                d_idx = pid_to_idx.get(did)
+                if s_idx is None or d_idx is None or s_idx == d_idx:
+                    continue
+                op = cls._normalize_temporal_operator(getattr(p, "operator", None))
+                edge_map[(s_idx, d_idx)] = op
+                temporal_edges.append({
+                    "src_idx": int(s_idx),
+                    "dst_idx": int(d_idx),
+                    "src_id": clause_ids[s_idx],
+                    "dst_id": clause_ids[d_idx],
+                    "src_pred_id": sid,
+                    "dst_pred_id": did,
+                    "operator": op,
+                    "polarity": str(getattr(p, "polarity", "positive") or "positive"),
+                    "source_span": str(getattr(p, "source_span", "") or ""),
+                })
+
+            has_any_temporal = bool(temporal_edges)
+            chain: list[EventClause] = []
+            for i, txt in enumerate(raw_clauses):
+                if i == 0:
+                    rel = "start"
+                elif (i - 1, i) in edge_map:
+                    rel = edge_map[(i - 1, i)]
+                elif (i, i - 1) in edge_map:
+                    rev_op = edge_map[(i, i - 1)]
+                    if rev_op == "before":
+                        rel = "after"
+                    elif rev_op == "after":
+                        rel = "before"
+                    else:
+                        rel = rev_op
+                elif not has_any_temporal and routing_plan.routing_mode in ("canonical_clauses", "fast_sentence_split"):
+                    rel = "before"
+                else:
+                    rel = "unknown"
+                chain.append(EventClause(clause_id=clause_ids[i], text=txt, relation_to_prev=rel))
+            return chain, temporal_edges, source
+
+        # Rule-based event decomposition only when no multi-event routing plan exists
+        event_chain_raw = decompose_query_event_chain(query)
+        filtered_ec = [
+            ec for ec in event_chain_raw if not is_redundant_visual_clause(ec.text, query)
+        ][:24]
+        chain = [
+            EventClause(
+                clause_id=ec.clause_id,
+                text=ec.text,
+                relation_to_prev="start" if i == 0 else cls._normalize_temporal_operator(ec.relation_to_prev),
+            )
+            for i, ec in enumerate(filtered_ec)
+        ]
+        rule_edges = [
+            {
+                "src_idx": i - 1,
+                "dst_idx": i,
+                "src_id": chain[i - 1].clause_id,
+                "dst_id": chain[i].clause_id,
+                "operator": chain[i].relation_to_prev,
+                "polarity": "positive",
+                "source_span": "",
+            }
+            for i in range(1, len(chain))
+        ]
+        return chain, rule_edges, "rule_event_chain"
+
     def _run_lean_vpg_cascade(
         self,
         *,
@@ -2507,6 +2642,9 @@ class UnifiedMultimodalSearchPipeline:
         sub_clauses: Sequence[str],
         sub_clause_ids: Sequence[str],
         sub_clause_rels: Sequence[str],
+        temporal_edges: Sequence[Mapping[str, Any]] = (),
+        event_chain_source: str = "rule_event_chain",
+        fallback_reason_out: list[str] | None = None,
         primary_q_864_mat: np.ndarray | None,
         t_start: float,
         t_parse_end: float,
@@ -2514,14 +2652,19 @@ class UnifiedMultimodalSearchPipeline:
         stage_callback: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> list[RankedMoment] | None:
         """Lean 3-stage cascade: 3-BB shortlist -> Adaptive 48f/128f VPG -> Weakest-Event VLM."""
-        if len(sub_clauses) < 2 or not self.enable_grounder_v2 or self.multibackbone_features_dir is None:
+        def _abort(reason: str) -> None:
+            if fallback_reason_out is not None:
+                fallback_reason_out.append(reason)
             return None
+
+        if len(sub_clauses) < 2 or not self.enable_grounder_v2 or self.multibackbone_features_dir is None:
+            return _abort("lean_cascade_preconditions_unmet")
         mb48 = self._ensure_multibackbone_store()
         if mb48 is None:
-            return None
+            return _abort("missing_mb_store")
         cl_embs_mb, active_bbs, online_used = self._resolve_or_encode_mb_clauses(mb48, sub_clauses)
         if cl_embs_mb is None or not active_bbs:
-            return None
+            return _abort("clause_encoding_unavailable")
 
         t_s1_start = time.perf_counter()
         shortlist_3bb = self._shortlist_3bb_candidates(
@@ -2563,7 +2706,7 @@ class UnifiedMultimodalSearchPipeline:
                 cand_vids.append(cvid)
                 cand_set.add(cvid)
         if not cand_vids:
-            return None
+            return _abort("empty_shortlist")
         t_s1_end = time.perf_counter()
 
         c2f_k = max(0, int(self.coarse_to_fine_top_k))
@@ -2595,7 +2738,7 @@ class UnifiedMultimodalSearchPipeline:
             seed_consensus_out=coarse_cons_map if self.c2f_multiscale_fusion else None,
         )
         if not vpg_chains:
-            return None
+            return _abort("empty_vpg_chains")
 
         c2f_applied = False
         if c2f_k > 0 and mb128 is not None:
@@ -2811,6 +2954,8 @@ class UnifiedMultimodalSearchPipeline:
             "t_total_ms": t_total_ms,
         }
         ranked_vids_out = [m.video_id for m in final_results[:top_k]]
+        qg_obj = getattr(routing_plan, "query_graph", None) if routing_plan is not None else None
+        parser_status = str(getattr(getattr(qg_obj, "parser", None), "status", None) or "unknown")
         self.last_diagnostics = {
             "lexical_status": "skipped_lean_cascade",
             "modality_intent": modality_intent,
@@ -2818,7 +2963,15 @@ class UnifiedMultimodalSearchPipeline:
             "stage2_retrieval_path": "lean_vpg_cascade_dense128" if (use_dense128 and mb128 is not None) else "lean_vpg_cascade_48f",
             "lean_vpg_cascade_used": True,
             "online_text_encoded": bool(online_used),
+            "embedding_source": "online" if online_used else ("store" if active_bbs else "none"),
             "active_mb_backbones": list(active_bbs),
+            "event_clauses": list(sub_clauses),
+            "event_clause_ids": list(sub_clause_ids),
+            "event_relations_to_prev": list(sub_clause_rels),
+            "temporal_edges": [dict(e) for e in temporal_edges],
+            "event_chain_source": event_chain_source,
+            "parser_status": parser_status,
+            "fallback_reason": None,
             "coarse_to_fine_applied": bool(c2f_applied),
             "adaptive_density_mode": "dense128" if (use_dense128 and mb128 is not None) else "48f",
             "visual_candidate_ids": cand_vids,
@@ -4567,19 +4720,11 @@ class UnifiedMultimodalSearchPipeline:
             else None
         )
         self.last_routing_plan = routing_plan
-        event_chain_raw: list[EventClause] = []
-        use_llm_clauses = (
-            routing_plan is not None
-            and routing_plan.routing_mode in ("llm_compact", "fast_sentence_split")
-            and bool(routing_plan.visual_clauses)
+        active_event_chain, temporal_edges, event_chain_source = self._extract_event_chain_from_plan(
+            query,
+            routing_plan,
+            ablation_config=ablation_config,
         )
-        if use_llm_clauses:
-            clauses = list(routing_plan.visual_clauses)  # type: ignore[union-attr]
-        elif ablation_config not in ("A0", "A1"):
-            event_chain_raw = decompose_query_event_chain(query)
-            clauses = decompose_query_clauses(query)
-        else:
-            clauses = [query]
         obj_reqs = extract_object_requirements(query) if ablation_config != "A0" else []
         if not obj_reqs and routing_plan is not None and routing_plan.object_requirements:
             obj_reqs = normalize_object_requirements(routing_plan.object_requirements)
@@ -4633,67 +4778,6 @@ class UnifiedMultimodalSearchPipeline:
 
         p1 = query
         p2 = f"a video frame showing {query}"
-        active_event_chain: list[EventClause] = []
-        if use_llm_clauses:
-            raw_llm_clauses = [str(c).strip() for c in routing_plan.visual_clauses if str(c).strip()]  # type: ignore[union-attr]
-            if len(raw_llm_clauses) >= 2:
-                llm_subs = raw_llm_clauses[:24]
-            else:
-                llm_subs = [
-                    c
-                    for c in raw_llm_clauses
-                    if not is_redundant_visual_clause(c, query)
-                ][:24]
-            if (
-                not llm_subs
-                and not routing_plan.ocr_phrases  # type: ignore[union-attr]
-                and not routing_plan.asr_phrases  # type: ignore[union-attr]
-                and ablation_config not in ("A0", "A1")
-            ):
-                fallback_chain = [
-                    ec for ec in decompose_query_event_chain(query)
-                    if not is_redundant_visual_clause(ec.text, query)
-                ][:24]
-                active_event_chain = [
-                    EventClause(
-                        clause_id=ec.clause_id,
-                        text=ec.text,
-                        relation_to_prev="start" if i == 0 else ec.relation_to_prev,
-                    )
-                    for i, ec in enumerate(fallback_chain)
-                ]
-            else:
-                active_event_chain = [
-                    EventClause(
-                        clause_id=f"e{i}",
-                        text=c,
-                        relation_to_prev="start" if i == 0 else "before",
-                    )
-                    for i, c in enumerate(llm_subs)
-                ]
-        else:
-            if event_chain_raw and len(event_chain_raw) >= 2:
-                filtered_ec = [
-                    ec for ec in event_chain_raw if not is_redundant_visual_clause(ec.text, query)
-                ][:24]
-                active_event_chain = [
-                    EventClause(
-                        clause_id=ec.clause_id,
-                        text=ec.text,
-                        relation_to_prev="start" if i == 0 else ec.relation_to_prev,
-                    )
-                    for i, ec in enumerate(filtered_ec)
-                ]
-            else:
-                rule_subs = [c for c in clauses if not is_redundant_visual_clause(c, query)][:24]
-                active_event_chain = [
-                    EventClause(
-                        clause_id=f"e{i}",
-                        text=c,
-                        relation_to_prev="start" if i == 0 else "before",
-                    )
-                    for i, c in enumerate(rule_subs)
-                ]
         sub_clauses = [ec.text for ec in active_event_chain]
         sub_clause_ids = [ec.clause_id for ec in active_event_chain]
         sub_clause_rels = [ec.relation_to_prev for ec in active_event_chain]
@@ -4764,6 +4848,7 @@ class UnifiedMultimodalSearchPipeline:
             return fast_results
 
         use_lean_cascade = self.lean_vpg_cascade if lean_vpg is None else bool(lean_vpg)
+        lean_fallback_reasons: list[str] = []
         if use_lean_cascade and len(sub_clauses) >= 2 and ablation_config not in ("A0", "A1"):
             lean_out = self._run_lean_vpg_cascade(
                 query=query,
@@ -4776,6 +4861,9 @@ class UnifiedMultimodalSearchPipeline:
                 sub_clauses=sub_clauses,
                 sub_clause_ids=sub_clause_ids,
                 sub_clause_rels=sub_clause_rels,
+                temporal_edges=temporal_edges,
+                event_chain_source=event_chain_source,
+                fallback_reason_out=lean_fallback_reasons,
                 primary_q_864_mat=primary_q_864_mat,
                 t_start=t_start,
                 t_parse_end=t_parse_end,
@@ -4784,6 +4872,7 @@ class UnifiedMultimodalSearchPipeline:
             )
             if lean_out is not None:
                 return lean_out
+        stage2_fallback_reason = lean_fallback_reasons[0] if lean_fallback_reasons else None
 
         # =========================================================================
         # Stage 2: FAISS IP Retrieval & Multi-Clause Sequential Alignment (B4, B11)
@@ -4798,6 +4887,7 @@ class UnifiedMultimodalSearchPipeline:
         vpg_rerank_signals: dict[str, tuple[float, float]] = {}
         video_min_clause_sim: dict[str, float] = {}
         stage2_retrieval_path = "uninitialized"
+        prefetched_vpg: dict[str, EventChainLocalizationResult] = {}
         active_sims_768_all: np.ndarray | None = None
         active_sims_864_all: np.ndarray | None = None
         active_sims_comb_all: np.ndarray | None = None
@@ -4902,7 +4992,6 @@ class UnifiedMultimodalSearchPipeline:
             # Top-35 candidate videos for sequential alignment DP
             top_aligned_vids = sorted(cand_vids, key=lambda v: (-vid_prelim_scores.get(v, 0.0), v))[:35]
 
-            prefetched_vpg: dict[str, EventChainLocalizationResult] = {}
             vpg_batch_active = False
             if self.enable_grounder_v2 and len(sub_clauses) >= 2 and self.multibackbone_features_dir is not None:
                 vpg_top_vids = top_aligned_vids[: self.grounder_v2_top_k_videos]
@@ -7355,6 +7444,19 @@ class UnifiedMultimodalSearchPipeline:
             "vlm_rerank_enabled": bool(self.vlm_reranker is not None and self.vlm_reranker.enabled),
             "vlm_rerank_stats": vlm_rerank_stats,
             "query_plan_mode": routing_plan.routing_mode if routing_plan is not None else None,
+            "parser_status": str(
+                getattr(getattr(getattr(routing_plan, "query_graph", None), "parser", None), "status", None)
+                or ("rule" if event_chain_source == "rule_event_chain" else "unknown")
+            ),
+            "event_clauses": list(sub_clauses),
+            "event_clause_ids": list(sub_clause_ids),
+            "event_relations_to_prev": list(sub_clause_rels),
+            "temporal_edges": [dict(e) for e in temporal_edges],
+            "event_chain_source": event_chain_source,
+            "embedding_source": "store" if prefetched_vpg else "none",
+            "online_text_encoded": False,
+            "active_mb_backbones": ["pe_bigg", "pe_l", "sig400"] if prefetched_vpg else [],
+            "fallback_reason": stage2_fallback_reason,
             "query_plan_cache_hit": routing_plan.cache_hit if routing_plan is not None else None,
             "llm_enabled": bool(getattr(getattr(self.query_decomposer, "llm_backend", None), "enabled", False)),
             "query_plan_prompt_version": getattr(self.query_decomposer, "prompt_version", None),

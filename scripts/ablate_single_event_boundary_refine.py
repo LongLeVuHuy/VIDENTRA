@@ -33,10 +33,17 @@ from scripts.run_activitynet_grounder_upgrade import (
 )
 from scripts.run_activitynet_videocomp_pipeline import _load_split_feature_store
 from videntra.evaluation.multievent_evaluator import compute_tiou, paired_source_group_bootstrap_ci
+from videntra.evaluation.receipts import (
+    assert_receipt_path_available,
+    collect_provenance,
+    default_unique_receipt_path,
+    write_json_exclusive,
+)
 from videntra.localization.vpg_transformer import (
-    RELATION_TO_ID,
+    encode_relation_id,
     JointVPGTransformerGrounder,
     compute_seed_consensus_scores,
+    refine_single_disagreement_event_anchor_frame,
     refine_single_disagreement_event_with_dense_pts,
     refine_spans_with_2d_iou_map,
 )
@@ -134,7 +141,7 @@ def _forward_with_consensus_and_2d(
 
     word_counts = np.array([max(1.0, float(len(t.split()))) for t in etxts], dtype=np.float32)
     ws_b = torch.from_numpy(word_counts / max(1.0, float(word_counts.sum()))).unsqueeze(0).expand(b_sz, -1).to(grounder.device)
-    rel_b = torch.tensor([[RELATION_TO_ID.get(r, 1) for r in rels]], dtype=torch.long, device=grounder.device).expand(b_sz, -1)
+    rel_b = torch.tensor([[encode_relation_id(r) for r in rels]], dtype=torch.long, device=grounder.device).expand(b_sz, -1)
     c_tens = {
         b: torch.from_numpy(np.asarray(clause_embs[b], dtype=np.float32)).unsqueeze(0).expand(b_sz, -1, -1).contiguous().to(grounder.device)
         for b in grounder.backbone_names
@@ -302,7 +309,8 @@ def _freeze_baseline_cache(
         ordered_vids: list[str] = []
         for (vid_s, s1_sc), it, fw in zip(meta48, items48, fwds):
             ordered_vids.append(vid_s)
-            d_ts, d_sc = _compute_dense_clause_scores(dense128_fdata.get(f"full::{vid_s}"), cl_embs)
+            dense_fd_v = dense128_fdata.get(f"full::{vid_s}")
+            d_ts, d_sc = _compute_dense_clause_scores(dense_fd_v, cl_embs)
             head_by_vid[vid_s] = {
                 **fw,
                 "video_id": vid_s,
@@ -310,6 +318,7 @@ def _freeze_baseline_cache(
                 "fd": it["fd"],
                 "dense_ts": d_ts,
                 "dense_scores": d_sc,
+                "dense_fd": ({b: dense_fd_v[b] for b in BACKBONE_DIMS_3BB if b in dense_fd_v} if dense_fd_v is not None else None),
             }
         cached_e2e[qid] = {
             "ordered_vids": ordered_vids,
@@ -338,13 +347,15 @@ def _freeze_baseline_cache(
                 grounder, it_r, cl_embs, cids=cids, etxts=etxts, rels=rels,
                 span2d_gain_thresh=0.20, span2d_blend=1.0,
             )[0]
-            d_ts_r, d_sc_r = _compute_dense_clause_scores(dense128_fdata.get(f"full::{ref_vid}"), cl_embs)
+            dense_fd_r = dense128_fdata.get(f"full::{ref_vid}")
+            d_ts_r, d_sc_r = _compute_dense_clause_scores(dense_fd_r, cl_embs)
             cached_gv[qid] = {
                 **fw_r,
                 "video_id": ref_vid,
                 "fd": fd_r,
                 "dense_ts": d_ts_r,
                 "dense_scores": d_sc_r,
+                "dense_fd": ({b: dense_fd_r[b] for b in BACKBONE_DIMS_3BB if b in dense_fd_r} if dense_fd_r is not None else None),
             }
 
     peak_alloc = round(torch.cuda.max_memory_allocated(0) / (1024**2), 2) if torch.cuda.is_available() else 0.0
@@ -370,6 +381,7 @@ def _eval_variant(
     cap_queries: Sequence[Mapping[str, Any]],
     *,
     enabled: bool,
+    anchor_mode: str = "clause_frame",
     consensus_thresh: float = 0.65,
     window_margin_sec: float = 4.0,
     min_window_points: int = 4,
@@ -387,19 +399,37 @@ def _eval_variant(
 
     def _run_one(entry: Mapping[str, Any], cids, etxts, rels, cl_embs, *, track_stats: bool) -> tuple[list[dict[str, Any]], float]:
         nonlocal applied_count, insufficient_cov_count, high_cons_count
-        spans_sec, meta = refine_single_disagreement_event_with_dense_pts(
-            entry["base_spans"],
-            entry["consensus"],
-            entry["dense_ts"],
-            entry["dense_scores"],
-            entry["dur"],
-            enabled=enabled,
-            consensus_thresh=consensus_thresh,
-            window_margin_sec=window_margin_sec,
-            min_window_points=min_window_points,
-            score_quantile=score_quantile,
-            blend_alpha=blend_alpha,
-        )
+        if anchor_mode == "anchor_frame":
+            spans_sec, meta = refine_single_disagreement_event_anchor_frame(
+                entry["base_spans"],
+                entry["consensus"],
+                entry["dense_ts"],
+                entry["dense_scores"],
+                entry.get("dense_fd"),
+                entry["dur"],
+                enabled=enabled,
+                consensus_thresh=consensus_thresh,
+                window_margin_sec=window_margin_sec,
+                min_window_points=min_window_points,
+                score_quantile=score_quantile,
+                blend_alpha=blend_alpha,
+                relations_to_prev=rels,
+            )
+        else:
+            spans_sec, meta = refine_single_disagreement_event_with_dense_pts(
+                entry["base_spans"],
+                entry["consensus"],
+                entry["dense_ts"],
+                entry["dense_scores"],
+                entry["dur"],
+                enabled=enabled,
+                consensus_thresh=consensus_thresh,
+                window_margin_sec=window_margin_sec,
+                min_window_points=min_window_points,
+                score_quantile=score_quantile,
+                blend_alpha=blend_alpha,
+                relations_to_prev=rels,
+            )
         if track_stats:
             if meta.get("applied"):
                 applied_count += 1
@@ -485,8 +515,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Ablate single-event low-consensus dense PTS boundary refinement")
     parser.add_argument("--split", default="tune", choices=("tune", "valid_confirm"))
     parser.add_argument("--model-dir", default="work/activitynet_videocomp_20261124/vpg_sota_v3_span2d")
-    parser.add_argument("--out", default="work/experiments/boundary_refine_20261203/tune_ablation.json")
+    parser.add_argument("--out", "--out-json", dest="out", default=None)
     args = parser.parse_args()
+
+    out_path = assert_receipt_path_available(
+        Path(args.out) if args.out else default_unique_receipt_path("boundary_refine_ablation")
+    )
 
     work_root = Path("work/activitynet_videocomp_20261124")
     model_dir = Path(args.model_dir)
@@ -534,63 +568,78 @@ def main() -> None:
 
     sweep_rows: list[dict[str, Any]] = []
     best_candidate: dict[str, Any] | None = None
-    for ct, ba, sq in grid:
-        r = _eval_variant(
-            cached,
-            cap_queries,
-            enabled=True,
-            consensus_thresh=ct,
-            window_margin_sec=4.0,
-            min_window_points=4,
-            score_quantile=sq,
-            blend_alpha=ba,
-        )
-        m_all = r["metrics"]["ALL"]
-        m_k4 = r["metrics"]["K>=4"]
-        rescued = [str(cap_queries[i]["query_id"]) for i in range(len(cap_queries)) if base_res["per_q_e2e"][i] == 0 and r["per_q_e2e"][i] == 1]
-        broken = [str(cap_queries[i]["query_id"]) for i in range(len(cap_queries)) if base_res["per_q_e2e"][i] == 1 and r["per_q_e2e"][i] == 0]
-        net = len(rescued) - len(broken)
-        ci = paired_source_group_bootstrap_ci(r["per_q_e2e"], base_res["per_q_e2e"], sg_ids, n_resamples=2000, seed=42)
-        gate_pass = (net > 0) and (int(m_k4["e2e_fc1"]) >= int(base_k4["e2e_fc1"])) and (cached["peak_vram_alloc_mib"] <= 6144.0)
-        row = {
-            "consensus_thresh": ct,
-            "blend_alpha": ba,
-            "score_quantile": sq,
-            "e2e_fc1": int(m_all["e2e_fc1"]),
-            "e2e_fc1_pct": round(float(m_all["e2e_fc1_rate"]) * 100.0, 2),
-            "gv_fc1": int(m_all["gv_fc1"]),
-            "vh1": int(m_all["vh1"]),
-            "k3_fc1": int(r["metrics"]["K=3"]["e2e_fc1"]),
-            "k4_fc1": int(r["metrics"]["K=4"]["e2e_fc1"]),
-            "k5p_fc1": int(r["metrics"]["K>=5"]["e2e_fc1"]),
-            "k4p_fc1": int(m_k4["e2e_fc1"]),
-            "pe_pct": round(float(m_all["e2e_pe_rate"]) * 100.0, 2),
-            "short_lt10s": r["short_lt10s"],
-            "diag_1miss_all": r["diag_1miss_all"],
-            "net": net,
-            "rescued_count": len(rescued),
-            "broken_count": len(broken),
-            "rescued_qids": rescued,
-            "broken_qids": broken,
-            "ci95_pp": [round(float(ci["ci95_low"]) * 100.0, 2), round(float(ci["ci95_high"]) * 100.0, 2)],
-            "decode_p95_ms": r["decode_lat"]["p95_ms"],
-            "top1_refinement_stats": r["top1_refinement_stats"],
-            "gate_pass": gate_pass,
-        }
-        sweep_rows.append(row)
-        print(
-            f"  [ct={ct:.2f} ba={ba:.2f} sq={sq:.2f}] FC@1={row['e2e_fc1']}/400 (net={net:+d}, +{len(rescued)}/-{len(broken)}, CI={row['ci95_pp']}) "
-            f"| K>=4={row['k4p_fc1']} | <10s={row['short_lt10s']['short_events_hit']}/{row['short_lt10s']['short_events_total']} "
-            f"| applied={row['top1_refinement_stats']['applied']} | gate={gate_pass}",
-            flush=True,
-        )
-        if gate_pass and (best_candidate is None or (row["net"], -row["broken_count"], row["k4p_fc1"]) > (best_candidate["net"], -best_candidate["broken_count"], best_candidate["k4p_fc1"])):
-            best_candidate = row
+    best_by_mode: dict[str, dict[str, Any] | None] = {"clause_frame": None, "anchor_frame": None}
+    for mode_name in ("clause_frame", "anchor_frame"):
+        for ct, ba, sq in grid:
+            r = _eval_variant(
+                cached,
+                cap_queries,
+                enabled=True,
+                anchor_mode=mode_name,
+                consensus_thresh=ct,
+                window_margin_sec=4.0,
+                min_window_points=4,
+                score_quantile=sq,
+                blend_alpha=ba,
+            )
+            m_all = r["metrics"]["ALL"]
+            m_k4 = r["metrics"]["K>=4"]
+            rescued = [str(cap_queries[i]["query_id"]) for i in range(len(cap_queries)) if base_res["per_q_e2e"][i] == 0 and r["per_q_e2e"][i] == 1]
+            broken = [str(cap_queries[i]["query_id"]) for i in range(len(cap_queries)) if base_res["per_q_e2e"][i] == 1 and r["per_q_e2e"][i] == 0]
+            net = len(rescued) - len(broken)
+            ci = paired_source_group_bootstrap_ci(r["per_q_e2e"], base_res["per_q_e2e"], sg_ids, n_resamples=2000, seed=42)
+            gate_pass = (net > 0) and (int(m_k4["e2e_fc1"]) >= int(base_k4["e2e_fc1"])) and (cached["peak_vram_alloc_mib"] <= 6144.0)
+            row = {
+                "anchor_mode": mode_name,
+                "consensus_thresh": ct,
+                "blend_alpha": ba,
+                "score_quantile": sq,
+                "e2e_fc1": int(m_all["e2e_fc1"]),
+                "e2e_fc1_pct": round(float(m_all["e2e_fc1_rate"]) * 100.0, 2),
+                "gv_fc1": int(m_all["gv_fc1"]),
+                "gv_fc1_pct": round(float(m_all["gv_fc1_rate"]) * 100.0, 2),
+                "vh1": int(m_all["vh1"]),
+                "k3_fc1": int(r["metrics"]["K=3"]["e2e_fc1"]),
+                "k4_fc1": int(r["metrics"]["K=4"]["e2e_fc1"]),
+                "k5p_fc1": int(r["metrics"]["K>=5"]["e2e_fc1"]),
+                "k4p_fc1": int(m_k4["e2e_fc1"]),
+                "pe_pct": round(float(m_all["e2e_pe_rate"]) * 100.0, 2),
+                "short_lt10s": r["short_lt10s"],
+                "diag_1miss_all": r["diag_1miss_all"],
+                "net": net,
+                "rescued_count": len(rescued),
+                "broken_count": len(broken),
+                "rescued_qids": rescued,
+                "broken_qids": broken,
+                "ci95_pp": [round(float(ci["ci95_low"]) * 100.0, 2), round(float(ci["ci95_high"]) * 100.0, 2)],
+                "decode_p95_ms": r["decode_lat"]["p95_ms"],
+                "top1_refinement_stats": r["top1_refinement_stats"],
+                "gate_pass": gate_pass,
+            }
+            sweep_rows.append(row)
+            print(
+                f"  [{mode_name} ct={ct:.2f} ba={ba:.2f} sq={sq:.2f}] FC@1={row['e2e_fc1']}/400 (net={net:+d}, +{len(rescued)}/-{len(broken)}, CI={row['ci95_pp']}) "
+                f"| K>=4={row['k4p_fc1']} | <10s={row['short_lt10s']['short_events_hit']}/{row['short_lt10s']['short_events_total']} "
+                f"| applied={row['top1_refinement_stats']['applied']} | gate={gate_pass}",
+                flush=True,
+            )
+            mode_best = best_by_mode[mode_name]
+            if mode_best is None or (row["net"], -row["broken_count"], row["k4p_fc1"], row["short_lt10s"]["short_events_hit"]) > (
+                mode_best["net"], -mode_best["broken_count"], mode_best["k4p_fc1"], mode_best["short_lt10s"]["short_events_hit"]
+            ):
+                best_by_mode[mode_name] = row
+            if gate_pass and (best_candidate is None or (row["net"], -row["broken_count"], row["k4p_fc1"]) > (best_candidate["net"], -best_candidate["broken_count"], best_candidate["k4p_fc1"])):
+                best_candidate = row
 
+    provenance = collect_provenance(
+        harness_version="boundary_refine_3branch_v2",
+        workload={"split": args.split, "n_queries": len(cap_queries), "branches": ["champion_off", "clause_frame", "anchor_frame"]},
+    )
     receipt = {
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "provenance": provenance,
+        "timestamp": provenance["timestamp"],
         "split": args.split,
-        "hardware": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
+        "hardware": provenance["hardware"],
         "model_dir": str(model_dir),
         "checkpoint_sha256": _sha256_dir(model_dir),
         "dense128_videos_count": len(dense128_fdata),
@@ -598,12 +647,11 @@ def main() -> None:
         "peak_vram_alloc_mib": cached["peak_vram_alloc_mib"],
         "peak_vram_res_mib": cached["peak_vram_res_mib"],
         "baseline_off": {k: v for k, v in base_res.items() if k != "per_q_e2e"},
+        "best_by_mode": best_by_mode,
         "sweep_results": sweep_rows,
         "best_gate_candidate": best_candidate,
     }
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_json_exclusive(out_path, receipt)
     print(f"[done] Saved receipt to {out_path} | best_gate_candidate={best_candidate is not None}", flush=True)
 
 
