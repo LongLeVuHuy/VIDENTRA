@@ -1233,6 +1233,161 @@ def refine_spans_with_2d_iou_map(
     return enforce_monotonic_start_order(out, dur, min_dur_sec=min_dur_sec)
 
 
+def refine_single_disagreement_event_with_dense_pts(
+    base_spans_sec: np.ndarray | Sequence[Sequence[float]],
+    seed_consensus: np.ndarray | Sequence[float],
+    dense_timestamps_sec: np.ndarray | Sequence[float],
+    dense_frame_scores: np.ndarray | None,
+    duration_sec: float,
+    *,
+    enabled: bool = False,
+    consensus_thresh: float = 0.60,
+    window_margin_sec: float = 4.0,
+    min_window_points: int = 4,
+    score_quantile: float = 0.65,
+    blend_alpha: float = 0.50,
+    min_dur_sec: float = 0.5,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Refine at most one low-consensus event span using dense PTS similarity inside its window.
+
+    All other events (`j != k*`) and strict monotonic order are preserved untouched.
+    If disabled, high-consensus across all events, or lacking dense PTS coverage in the
+    predicted window, returns an unmodified copy of `base_spans_sec`.
+    """
+    base = np.asarray(base_spans_sec, dtype=np.float64).copy()
+    k_ev = int(base.shape[0]) if base.ndim == 2 else 0
+    if not enabled or k_ev == 0:
+        return base, {"applied": False, "reason": "disabled", "window_pts_count": 0}
+
+    cons = np.asarray(seed_consensus, dtype=np.float64).reshape(-1)
+    if cons.size != k_ev:
+        return base, {"applied": False, "reason": "consensus_shape_mismatch", "window_pts_count": 0}
+
+    k_star = int(np.argmin(cons))
+    min_cons = float(cons[k_star])
+    if min_cons >= float(consensus_thresh):
+        return base, {
+            "applied": False,
+            "reason": "high_consensus",
+            "target_event_index": k_star,
+            "min_consensus": min_cons,
+            "window_pts_count": 0,
+        }
+
+    dur = max(float(min_dur_sec) + 0.1, float(duration_sec))
+    ts = np.asarray(dense_timestamps_sec, dtype=np.float64).reshape(-1)
+    s_k, e_k = float(base[k_star, 0]), float(base[k_star, 1])
+    win_lo = max(0.0, s_k - max(0.0, float(window_margin_sec)))
+    win_hi = min(dur, e_k + max(0.0, float(window_margin_sec)))
+    win_mask = (ts >= win_lo) & (ts <= win_hi)
+    win_indices = np.where(win_mask)[0]
+    win_count = int(win_indices.size)
+
+    if win_count < int(min_window_points) or dense_frame_scores is None:
+        return base, {
+            "applied": False,
+            "reason": "insufficient_dense_coverage",
+            "target_event_index": k_star,
+            "min_consensus": min_cons,
+            "window_pts_count": win_count,
+        }
+
+    scores_arr = np.asarray(dense_frame_scores, dtype=np.float64)
+    if scores_arr.ndim == 2 and scores_arr.shape[0] == k_ev:
+        ev_scores = scores_arr[k_star]
+    elif scores_arr.ndim == 1:
+        ev_scores = scores_arr
+    else:
+        return base, {
+            "applied": False,
+            "reason": "invalid_dense_scores_shape",
+            "target_event_index": k_star,
+            "window_pts_count": win_count,
+        }
+
+    if ev_scores.size != ts.size:
+        return base, {
+            "applied": False,
+            "reason": "dense_scores_ts_mismatch",
+            "target_event_index": k_star,
+            "window_pts_count": win_count,
+        }
+
+    win_scores = ev_scores[win_indices]
+    if not np.all(np.isfinite(win_scores)) or float(np.ptp(win_scores)) < 1e-8:
+        return base, {
+            "applied": False,
+            "reason": "flat_or_invalid_scores",
+            "target_event_index": k_star,
+            "window_pts_count": win_count,
+        }
+
+    peak_local = int(np.argmax(win_scores))
+    lo_ref = float(np.quantile(win_scores, 0.25))
+    hi_ref = float(win_scores[peak_local])
+    thresh = lo_ref + float(np.clip(score_quantile, 0.0, 1.0)) * (hi_ref - lo_ref)
+    left_local = peak_local
+    while left_local > 0 and float(win_scores[left_local - 1]) >= thresh:
+        left_local -= 1
+    right_local = peak_local
+    while right_local + 1 < win_count and float(win_scores[right_local + 1]) >= thresh:
+        right_local += 1
+
+    le_list, re_list = _voronoi_frame_edges(ts.tolist(), v_dur_sec=dur)
+    left_global = int(win_indices[left_local])
+    right_global = int(win_indices[right_local])
+    peak_s = float(le_list[left_global])
+    peak_e = max(peak_s + float(min_dur_sec), float(re_list[right_global]))
+
+    alpha = float(np.clip(blend_alpha, 0.0, 1.0))
+    cand_s = (1.0 - alpha) * s_k + alpha * peak_s
+    cand_e = (1.0 - alpha) * e_k + alpha * peak_e
+
+    lo_s = float(base[k_star - 1, 0]) if k_star > 0 else 0.0
+    hi_s = float(base[k_star + 1, 0]) if (k_star + 1) < k_ev else (dur - float(min_dur_sec))
+    lo_e = float(base[k_star - 1, 1]) if k_star > 0 else float(min_dur_sec)
+    hi_e = float(base[k_star + 1, 1]) if (k_star + 1) < k_ev else dur
+
+    if lo_s > hi_s or lo_e > hi_e:
+        return base, {
+            "applied": False,
+            "reason": "order_bounds_infeasible",
+            "target_event_index": k_star,
+            "window_pts_count": win_count,
+        }
+
+    new_s = float(np.clip(cand_s, lo_s, min(hi_s, dur - float(min_dur_sec))))
+    new_e = float(np.clip(cand_e, max(lo_e, new_s + float(min_dur_sec)), hi_e))
+    if (new_e - new_s) < float(min_dur_sec) - 1e-6 or new_s > hi_s + 1e-6 or new_e > hi_e + 1e-6:
+        return base, {
+            "applied": False,
+            "reason": "order_or_duration_rejected",
+            "target_event_index": k_star,
+            "window_pts_count": win_count,
+        }
+
+    if abs(new_s - s_k) < 1e-4 and abs(new_e - e_k) < 1e-4:
+        return base, {
+            "applied": False,
+            "reason": "no_significant_change",
+            "target_event_index": k_star,
+            "window_pts_count": win_count,
+        }
+
+    out = base.copy()
+    out[k_star, 0] = round(new_s, 4)
+    out[k_star, 1] = round(new_e, 4)
+    return out, {
+        "applied": True,
+        "reason": "refined_single_disagreement_event",
+        "target_event_index": k_star,
+        "min_consensus": min_cons,
+        "window_pts_count": win_count,
+        "old_span": [round(s_k, 4), round(e_k, 4)],
+        "new_span": [float(out[k_star, 0]), float(out[k_star, 1])],
+    }
+
+
 def save_vpg_checkpoint(
     model: CrossModalVPGTransformer,
     path: str | Path,

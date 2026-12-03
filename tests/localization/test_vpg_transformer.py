@@ -973,6 +973,95 @@ def test_cli_serve_defaults_and_span2d_flags() -> None:
     assert ns_custom.llm_quant == "nf4_4bit"
 
 
+def test_refine_single_disagreement_event_disabled_and_high_consensus() -> None:
+    from videntra.localization.vpg_transformer import refine_single_disagreement_event_with_dense_pts
+
+    base = np.array([[2.0, 12.0], [14.0, 34.0], [36.0, 50.0]], dtype=np.float64)
+    dense_ts = np.linspace(0.5, 59.5, 120, dtype=np.float64)
+    dense_scores = np.full((3, 120), 0.1, dtype=np.float64)
+    dense_scores[1, 34:42] = 0.9
+
+    # 1. Disabled -> exact baseline preserved
+    out_off, meta_off = refine_single_disagreement_event_with_dense_pts(
+        base,
+        np.array([0.85, 0.25, 0.90]),
+        dense_ts,
+        dense_scores,
+        duration_sec=60.0,
+        enabled=False,
+    )
+    assert np.array_equal(out_off, base)
+    assert meta_off["applied"] is False
+    assert meta_off["reason"] == "disabled"
+
+    # 2. High consensus across all events -> preserve exact chain
+    out_hi, meta_hi = refine_single_disagreement_event_with_dense_pts(
+        base,
+        np.array([0.82, 0.72, 0.88]),
+        dense_ts,
+        dense_scores,
+        duration_sec=60.0,
+        enabled=True,
+        consensus_thresh=0.65,
+    )
+    assert np.array_equal(out_hi, base)
+    assert meta_hi["applied"] is False
+    assert meta_hi["reason"] == "high_consensus"
+
+
+def test_refine_single_disagreement_event_insufficient_coverage_and_single_event_update() -> None:
+    from videntra.localization.vpg_transformer import refine_single_disagreement_event_with_dense_pts
+
+    base = np.array([[2.0, 12.0], [14.0, 40.0], [42.0, 56.0]], dtype=np.float64)
+    consensus = np.array([0.88, 0.30, 0.91], dtype=np.float64)
+
+    # 3. Sparse coverage inside event 1 window -> keep original spans
+    sparse_ts = np.array([2.0, 8.0, 25.0, 48.0, 55.0], dtype=np.float64)
+    sparse_scores = np.full((3, 5), 0.5, dtype=np.float64)
+    out_sparse, meta_sparse = refine_single_disagreement_event_with_dense_pts(
+        base,
+        consensus,
+        sparse_ts,
+        sparse_scores,
+        duration_sec=60.0,
+        enabled=True,
+        consensus_thresh=0.60,
+        window_margin_sec=2.0,
+        min_window_points=4,
+    )
+    assert np.array_equal(out_sparse, base)
+    assert meta_sparse["applied"] is False
+    assert meta_sparse["reason"] == "insufficient_dense_coverage"
+    assert meta_sparse["window_pts_count"] == 1
+
+    # 4. Dense coverage with concentrated peak inside event 1 -> refine only k*=1, preserve j!=1 & order
+    dense_ts = np.linspace(0.5, 59.5, 120, dtype=np.float64)
+    dense_scores = np.full((3, 120), 0.15, dtype=np.float64)
+    # Peak for event 1 concentrated at 20.0..26.0s (indices ~39..52)
+    peak_mask = (dense_ts >= 20.0) & (dense_ts <= 26.0)
+    dense_scores[1, peak_mask] = 0.92
+    out_ref, meta_ref = refine_single_disagreement_event_with_dense_pts(
+        base,
+        consensus,
+        dense_ts,
+        dense_scores,
+        duration_sec=60.0,
+        enabled=True,
+        consensus_thresh=0.60,
+        window_margin_sec=4.0,
+        min_window_points=4,
+        score_quantile=0.70,
+        blend_alpha=0.80,
+    )
+    assert meta_ref["applied"] is True
+    assert meta_ref["target_event_index"] == 1
+    assert meta_ref["window_pts_count"] >= 4
+    assert np.array_equal(out_ref[0], base[0])
+    assert np.array_equal(out_ref[2], base[2])
+    assert (out_ref[1, 1] - out_ref[1, 0]) < (base[1, 1] - base[1, 0])
+    assert out_ref[0, 0] <= out_ref[1, 0] <= out_ref[2, 0]
+    assert out_ref[0, 1] <= out_ref[1, 1] <= out_ref[2, 1]
+
 
 
 
