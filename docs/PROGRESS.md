@@ -1,5 +1,13 @@
 # Tiến độ triển khai VIDENTRA
 
+## 03/12/2026 — Đánh giá kiến trúc và ưu tiên nâng cấp
+
+- Đối chiếu đường serving với [benchmark 3-backbone](../benchmark/vpg_chain_upgrade_ablation_20261203.md). Trên Valid-Confirm 400 câu tách sẵn, Champion tìm đúng video 371 lần, đúng toàn bộ chuỗi 124 lần và đúng chuỗi 137 lần khi evaluator cung cấp video đích. Mức tăng riêng của đầu 2D có điều kiện là 1/400 so với Champion cũ.
+- Kiểm đếm ID trong manifest và từng shard cho thấy 1.066 (Tune) và 1.078 (Valid-Confirm) là số item của feature store. Cả hai gallery ActivityNet mà Stage 1 xếp hạng đều có 400 video có feature. Cần sửa nhãn quy mô gallery ở README §5.2 và bảng kiểm chứng trong báo cáo ngày 03/12 khi cập nhật benchmark.
+- Ưu tiên đề xuất trên Tune là đo riêng ảnh hưởng của parser và text encoder online. Khi thiếu một mệnh đề trong kho, pipeline chuyển cả chuỗi sang encoder online, mặc định chỉ có Sig400. So sánh trên cùng truy vấn và corpus rồi mới quyết định có bổ sung text tower.
+- Hướng thử nghiệm grounding là lấy thêm frame quanh biên dự đoán của sự kiện thiếu đồng thuận, theo dõi chuỗi dài, ca cứu được và ca mới trượt. Với serving, đo thời gian chờ trước inference và thời gian tới kết quả đầu/cuối khi có nhiều request. Các hướng này chưa được chạy benchmark trong đợt đánh giá.
+- Kiểm chứng trên Windows bằng `.\.venv\Scripts\python.exe -B -m pytest -q --tb=line --disable-warnings` cho kết quả 708 passed, 4 failed, 3 warnings (70,79 s). Bốn test vướng import `resolve_canonical_source_group`, mock của SearchResponse, executable `ffmpeg` và audio preroll (0 so với −200.000 µs). Chạy riêng test SearchResponse tái hiện lỗi kiểu dữ liệu của `parser_status` và `query_graph` từ MagicMock.
+
 ## 03/12/2026 (c) — Tối Ưu Độ Trễ Toàn Pipeline Dưới `3.5s` E2E + SSE Progressive Streaming (`/v1/search/stream`)
 
 - **Tối ưu 6 tầng khâu suy luận & truyền tải (`llm.py`, `vlm_reranker.py`, `unified_pipeline.py`, `cli.py`, `search.py`, `ui_html.py`):**
