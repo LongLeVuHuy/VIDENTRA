@@ -1,5 +1,12 @@
 # Tiến độ triển khai VIDENTRA
 
+## 03/12/2026 — Review độc lập bốn commit sau kế hoạch Antigravity
+
+- Review tại `8a6902f`. Chạy lại `.\.venv\Scripts\python.exe -B -m pytest -q --tb=line` được 719 passed, 3 warnings (73,06 s). Đọc receipt chi tiết trên Tune xác nhận A/B/C đạt 55/55/52 chuỗi trên 200 câu và cả 27 cấu hình tinh chỉnh biên đều có net từ −32 đến −1. Giữ Champion. Lượt review dùng receipt GPU có sẵn và chạy các phép kiểm tra CPU/HTTP độc lập.
+- Cần sửa phép đo clause: harness phát `canonical_clauses`, parser có thể phát `fallback`, nhưng `search()` chỉ nhận trực tiếp `visual_clauses` của `llm_compact` và `fast_sentence_split`. Trên đúng 200 query ID của receipt, chuỗi tách bằng luật có cùng K với mệnh đề chuẩn, song 20 chuỗi vẫn khác nội dung sau chuẩn hóa chữ thường, khoảng trắng và dấu chấm ở hai đầu. A thực dùng Sig400 online ở 1/200 câu. Đề nghị ghi clause/quan hệ thực vào grounder và chấm lại A/B/C. Ép fallback bằng backend timeout xác nhận “meanwhile” bị ghi thành `before`.
+- HTTP loopback qua Uvicorn thật với pipeline giả có barrier: sau khi client SSE thứ hai đóng kết nối trước lượt, hàng đợi vẫn báo pending=1 sau 350 ms và pipeline thực thi cả hai query. Test cũ gọi `cancel(ticket)` trực tiếp. Cần theo dõi disconnect khi đang chờ event đầu và kiểm tra danh sách job thực thi. Benchmark SSE mặc định ghi đè receipt baseline nhưng HEAD tự tạo queue khi chưa cấu hình. Cần đường dẫn run mới và định danh chế độ/commit để tái lập đối chứng.
+- Hướng nghiên cứu sau khi sửa phép đo: thử giữ quan hệ giữa sự kiện trong QueryGraph theo ý tưởng [CoMET-Agent](https://arxiv.org/abs/2606.15320), kiểm tra tính nhất quán EN/VI theo [R-Ground](https://openaccess.thecvf.com/content/CVPR2025/papers/Jung_On_the_Consistency_of_Video_Large_Language_Models_in_Temporal_CVPR_2025_paper.pdf), sau đó ablate riêng tín hiệu tương đồng frame–frame quanh frame neo trên dense128 theo [CVPR Workshops 2026](https://openaccess.thecvf.com/content/CVPR2026W/GRAIL-V/papers/Banditakkarakul_Towards_Robust_Zero-Shot_Video_Temporal_Grounding_CVPRW_2026_paper.pdf). Đây là các đề xuất chưa đo trên VIDENTRA.
+
 ## 03/12/2026 (d) — Sửa 4 Test Lỗi, Đo Khoảng Cách Truy Vấn Live, Ablation Biên Đơn Sự Kiện & Hàng Đợi SSE Hữu Hạn
 
 - **Sửa nhãn gallery & 4 test lỗi (`README.md` §5.2, [`benchmark/vpg_chain_upgrade_ablation_20261203.md`](../benchmark/vpg_chain_upgrade_ablation_20261203.md) §5):**
