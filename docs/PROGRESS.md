@@ -1,5 +1,9 @@
 # Tiến độ triển khai VIDENTRA
 
+## 03/12/2026 — Bàn giao kế hoạch sửa VIDENTRA cho Antigravity
+
+- [Kế hoạch triển khai](plans/antigravity_videntra_review_followup.md) gồm hiệu chỉnh số liệu gallery, sửa bốn test lỗi, đối chứng parser/encoder trên Tune, ablation biên sự kiện và đo tải SSE. Các mục thực thi và số đo mới thuộc lượt triển khai của Antigravity.
+
 ## 03/12/2026 — Đánh giá kiến trúc và ưu tiên nâng cấp
 
 - Đối chiếu đường serving với [benchmark 3-backbone](../benchmark/vpg_chain_upgrade_ablation_20261203.md). Trên Valid-Confirm 400 câu tách sẵn, Champion tìm đúng video 371 lần, đúng toàn bộ chuỗi 124 lần và đúng chuỗi 137 lần khi evaluator cung cấp video đích. Mức tăng riêng của đầu 2D có điều kiện là 1/400 so với Champion cũ.
