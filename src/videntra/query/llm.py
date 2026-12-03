@@ -428,6 +428,53 @@ def _is_xanh_ambiguous(query: str, color_val: str | None = None) -> bool:
     return bool(re.search(r"\bxanh\b", q_low))
 
 
+_FALLBACK_EVENT_SPLIT_RE = re.compile(
+    r"(?:\s*;\s*"
+    r"|(?:,\s*|\s+)(?:"
+    r"and\s+then|then|next|afterwards?|finally|followed\s+by|at\s+the\s+end|midway(?:\s+through)?|meanwhile"
+    r"|sau\s+đó|tiếp\s+theo|tiếp\s+đó|rồi\s+sau\s+đó|rồi|cuối\s+cùng|sau\s+khi|khi\s+kết\s+thúc|đầu\s+tiên|trong\s+khi"
+    r")\b[\s,]*)",
+    flags=re.IGNORECASE | re.UNICODE,
+)
+
+
+def split_fallback_event_clauses(query: str, max_clauses: int = 16) -> list[str]:
+    """Deterministic multi-event splitter for EN/VI run-on queries when LLM parser falls back."""
+    raw = str(query or "").strip()
+    if not raw:
+        return []
+    sents = split_query_sentences(raw)
+    if len(sents) >= 2:
+        return sents[:max_clauses]
+
+    stage1 = [p.strip(" .,;:!?") for p in _FALLBACK_EVENT_SPLIT_RE.split(raw) if p and p.strip(" .,;:!?")]
+    # Further split long comma-separated fragments (>= 10 words) when each side has >= 4 words
+    parts: list[str] = []
+    for frag in stage1:
+        if "," in frag and len(frag.split()) >= 10:
+            sub = [s.strip(" .,;:!?") for s in frag.split(",") if s.strip(" .,;:!?")]
+            if len(sub) >= 2 and all(len(s.split()) >= 4 for s in sub):
+                parts.extend(sub)
+                continue
+        parts.append(frag)
+
+    cleaned: list[str] = []
+    for p in parts:
+        p = re.sub(r"^(?:and|và|thì)\s+", "", p, flags=re.IGNORECASE).strip(" .,;:!?")
+        if not p:
+            continue
+        if len(p.split()) < 3 and cleaned:
+            cleaned[-1] = f"{cleaned[-1]} {p}".strip()
+        else:
+            cleaned.append(p)
+
+    if len(cleaned) >= 2 and len(cleaned[0].split()) < 3:
+        cleaned[1] = f"{cleaned[0]} {cleaned[1]}".strip()
+        cleaned = cleaned[1:]
+
+    return cleaned[:max_clauses] if len(cleaned) >= 2 else [raw]
+
+
 def _ground_span(candidate: str, original_query: str) -> str:
     """Return an exact substring of original_query matching candidate, or '' if paraphrased/translated."""
     if not candidate:
@@ -879,7 +926,8 @@ class LocalSmallLLMBackend:
                 f"LocalSmallLLMBackend is busy with an in-flight request (deadline_ms={eff_deadline_ms})"
             )
 
-        deadline_monotonic = time.monotonic() + (eff_deadline_ms / 1000.0)
+        soft_deadline_ms = eff_deadline_ms - 150 if eff_deadline_ms >= 500 else eff_deadline_ms
+        deadline_monotonic = time.monotonic() + (soft_deadline_ms / 1000.0)
 
         def _run_guarded() -> str:
             try:
@@ -2027,6 +2075,57 @@ class AdaptiveQueryDecomposer:
             visual_clauses = tuple(dict.fromkeys(vis)) if vis else (original_query,)
             has_ocr = bool(ocr_phrases)
             has_asr = bool(asr_phrases)
+
+            if routing_mode == "fallback":
+                fb_clauses = split_fallback_event_clauses(original_query)
+                if len(fb_clauses) >= 2:
+                    visual_clauses = tuple(fb_clauses)
+                    oq = graph.original_query or original_query
+                    preserved = [p for p in graph.predicates if p.kind in ("ocr", "asr")]
+                    existing_ids = {p.id for p in preserved} | {e.id for e in graph.entities} | {l.id for l in graph.logic}
+                    fb_actions: list[Predicate] = []
+                    for idx, clause in enumerate(fb_clauses, start=1):
+                        pid = f"fb_action_{idx}"
+                        while pid in existing_ids:
+                            pid = f"{pid}_x"
+                        existing_ids.add(pid)
+                        fb_actions.append(
+                            Predicate(
+                                id=pid,
+                                kind="action",
+                                operator="generic_action",
+                                roles={},
+                                value=clause,
+                                source_span=_ground_span(clause, oq),
+                                polarity="positive",
+                                modality_options=[["visual"]],
+                            )
+                        )
+                    fb_temporals: list[Predicate] = []
+                    for idx in range(len(fb_actions) - 1):
+                        tid = f"fb_temporal_{idx + 1}"
+                        while tid in existing_ids:
+                            tid = f"{tid}_x"
+                        existing_ids.add(tid)
+                        fb_temporals.append(
+                            Predicate(
+                                id=tid,
+                                kind="temporal",
+                                operator="before",
+                                roles={"event_a": fb_actions[idx].id, "event_b": fb_actions[idx + 1].id},
+                                value=None,
+                                source_span="",
+                                polarity="positive",
+                                modality_options=[["visual"]],
+                            )
+                        )
+                    graph.predicates = preserved + fb_actions + fb_temporals
+                    if graph.logic:
+                        root_node = next((l for l in graph.logic if l.id == graph.root_id), graph.logic[0])
+                        root_node.children = [p.id for p in graph.predicates]
+                    else:
+                        graph.logic = [LogicNode(id=graph.root_id, op="AND", children=[p.id for p in graph.predicates])]
+                    validate("query_graph", graph.to_dict())
 
         obj_reqs = tuple(
             {

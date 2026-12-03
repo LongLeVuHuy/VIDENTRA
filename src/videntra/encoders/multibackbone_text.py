@@ -55,6 +55,8 @@ class OnlineMultiBackboneTextEncoder:
         )
         self.cache_size = max(0, int(cache_size))
         self._cache: OrderedDict[tuple[str, str], np.ndarray] = OrderedDict()
+        self.cache_hits: int = 0
+        self.cache_misses: int = 0
         self._sig400_model: Any | None = None
         self._sig400_tokenizer: Any | None = None
         self._loaded_device: str | None = None
@@ -151,8 +153,10 @@ class OnlineMultiBackboneTextEncoder:
                 hit = self._cache.get(ckey) if self.cache_size > 0 else None
                 if hit is not None:
                     self._cache.move_to_end(ckey)
+                    self.cache_hits += 1
                     rows[i] = hit
                 else:
+                    self.cache_misses += 1
                     missing_idxs.append(i)
                     missing_texts.append(txt)
             if missing_texts:

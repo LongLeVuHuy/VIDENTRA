@@ -1415,5 +1415,46 @@ def test_fast_sentence_bypass_and_llama_cpp_gpu_grammar(tmp_path, monkeypatch):
     assert chat_calls and chat_calls[0].get("response_format") == {"type": "json_object"}
 
 
+def test_fallback_multievent_splits_en_runon_and_vi_queries():
+    """When live LLM times out or returns None, fallback must still split multi-event EN/VI chains."""
+    class _TimeoutLLM(LocalSmallLLMBackend):
+        def __init__(self):
+            super().__init__(enabled=True)
+
+        def generate(self, prompt: str, deadline_ms=None, system_prompt=None):
+            raise TimeoutError("simulated deadline exceeded")
+
+    decomp = AdaptiveQueryDecomposer(
+        llm_backend=_TimeoutLLM(),
+        rules_only=False,
+        enable_disk_cache=False,
+        prompt_version="event-chunk-aligned-v2",
+        fast_sentence_bypass=True,
+    )
+
+    en_runon = (
+        "a boy eats a thin waffle then an older woman drinks water from a small glass "
+        "next a young boy eats a parfait and finally a boy eats a spoonful of milkshake"
+    )
+    plan_en = decomp.decompose(en_runon, mode="accurate")
+    assert plan_en.routing_mode == "fallback"
+    assert plan_en.query_graph.parser.status == "fallback"
+    assert len(plan_en.visual_clauses) >= 4
+    assert plan_en.has_temporal_constraints is True
+
+    vi_multi = (
+        "nhiều người mặc đồ tập bước lên xuống trên bục tập, sau đó xoay người nhảy nhanh hơn, "
+        "tiếp theo huấn luyện viên bước xuống đi quanh lớp rồi cuối cùng họ cất bục tập sát tường"
+    )
+    plan_vi = decomp.decompose(vi_multi, mode="accurate")
+    assert plan_vi.routing_mode == "fallback"
+    assert plan_vi.query_graph.parser.status == "fallback"
+    assert len(plan_vi.visual_clauses) >= 4
+    assert plan_vi.has_temporal_constraints is True
+
+    single_short = "a dog running on green grass"
+    plan_single = decomp.decompose(single_short, mode="accurate")
+    assert len(plan_single.visual_clauses) == 1
+
 
 
