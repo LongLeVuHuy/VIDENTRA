@@ -1,5 +1,9 @@
 # Tiến độ triển khai VIDENTRA
 
+## 03/12/2026 — Kế hoạch Antigravity sau review đường truy vấn và SSE
+
+- [Kế hoạch thực thi](plans/antigravity_event_routing_and_grounding.md) bao gồm bốn regression, phép đo lại A/B/C ở đầu vào grounder và ba thử nghiệm trên Tune theo thứ tự chấm quan hệ, kiểm tra nhất quán EN/VI, tinh chỉnh bằng frame neo. Receipt và quyết định về Champion sẽ được ghi ở lượt triển khai.
+
 ## 03/12/2026 — Review độc lập bốn commit sau kế hoạch Antigravity
 
 - Review tại `8a6902f`. Chạy lại `.\.venv\Scripts\python.exe -B -m pytest -q --tb=line` được 719 passed, 3 warnings (73,06 s). Đọc receipt chi tiết trên Tune xác nhận A/B/C đạt 55/55/52 chuỗi trên 200 câu và cả 27 cấu hình tinh chỉnh biên đều có net từ −32 đến −1. Giữ Champion. Lượt review dùng receipt GPU có sẵn và chạy các phép kiểm tra CPU/HTTP độc lập.
