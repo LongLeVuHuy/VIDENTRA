@@ -1335,3 +1335,22 @@ def test_resolve_coco_class_and_normalize_object_requirements():
     ]
 
 
+def test_local_small_llm_backend_quant_nf4_and_preload_contract():
+    from videntra.query.llm import AdaptiveQueryDecomposer, LocalSmallLLMBackend
+
+    backend = LocalSmallLLMBackend(enabled=True, quant="nf4_4bit", generate_fn=lambda _p: "{}")
+    assert backend.quant == "nf4_4bit"
+    assert backend.is_loaded is False
+    assert backend.preload() is True
+    assert backend.is_loaded is True
+
+    decomp = AdaptiveQueryDecomposer(llm_backend=backend, enable_disk_cache=False)
+    assert decomp.is_llm_loaded is True
+    assert decomp.preload() is True
+
+    disabled_backend = LocalSmallLLMBackend(enabled=False, quant="nf4_4bit")
+    assert disabled_backend.preload() is False
+    assert disabled_backend.is_loaded is False
+
+
+

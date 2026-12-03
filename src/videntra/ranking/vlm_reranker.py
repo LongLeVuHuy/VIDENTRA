@@ -852,6 +852,17 @@ class Qwen25VLReranker:
         self._loaded_device = dev
         return True
 
+    @property
+    def is_loaded(self) -> bool:
+        """Return True when VLM model weights and processor are resident in memory."""
+        return bool(self._model is not None and self._processor is not None)
+
+    def preload(self) -> bool:
+        """Eagerly load VLM weights and processor when enabled."""
+        if not self.enabled:
+            return False
+        return bool(self._ensure_loaded())
+
     def unload(self) -> None:
         """Release model weights and reclaim CUDA VRAM (critical for 6GB GPUs)."""
         import gc

@@ -543,12 +543,19 @@ class LocalSmallLLMBackend:
         n_threads: int | None = None,
         max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
         prompt_version: str = "compact-v1",
+        quant: str = "auto",
     ):
         env_path = os.environ.get("VIDENTRA_LLM_MODEL_PATH")
         resolved_path = model_path if model_path is not None else env_path
         self.model_path: Path | None = Path(resolved_path) if resolved_path else None
         self.backend = backend
         self.prompt_version = prompt_version
+        env_quant = os.environ.get("VIDENTRA_LLM_QUANT", "").strip().lower()
+        q_raw = str(quant or env_quant or "auto").strip().lower()
+        if q_raw not in ("auto", "nf4_4bit", "fp16"):
+            q_raw = "auto"
+        self.quant: str = q_raw
+        self._loaded_quant: str | None = None
         self._model_revision_is_default = model_revision is None
         if model_revision is not None:
             self.model_revision = model_revision
@@ -662,15 +669,52 @@ class LocalSmallLLMBackend:
 
                 self._hf_tokenizer = AutoTokenizer.from_pretrained(str(discovered), local_files_only=True)
                 device = "cuda" if torch.cuda.is_available() else "cpu"
-                dtype = torch.float16 if device == "cuda" else torch.float32
-                model = AutoModelForCausalLM.from_pretrained(
-                    str(discovered),
-                    local_files_only=True,
-                    torch_dtype=dtype,
-                ).to(device)
+                use_nf4 = False
+                if device == "cuda":
+                    if self.quant == "nf4_4bit":
+                        use_nf4 = True
+                    elif self.quant == "auto":
+                        try:
+                            vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)
+                            use_nf4 = vram_gb <= 8.5
+                        except Exception:
+                            use_nf4 = False
+
+                model = None
+                if use_nf4:
+                    try:
+                        from transformers import BitsAndBytesConfig  # type: ignore
+
+                        bnb_cfg = BitsAndBytesConfig(
+                            load_in_4bit=True,
+                            bnb_4bit_quant_type="nf4",
+                            bnb_4bit_compute_dtype=torch.float16,
+                            bnb_4bit_use_double_quant=True,
+                        )
+                        model = AutoModelForCausalLM.from_pretrained(
+                            str(discovered),
+                            local_files_only=True,
+                            quantization_config=bnb_cfg,
+                            device_map="cuda:0",
+                        )
+                        self._loaded_quant = "nf4_4bit"
+                    except Exception:
+                        model = None
+
+                if model is None:
+                    dtype = torch.float16 if device == "cuda" else torch.float32
+                    model = AutoModelForCausalLM.from_pretrained(
+                        str(discovered),
+                        local_files_only=True,
+                        torch_dtype=dtype,
+                    ).to(device)
+                    if device == "cpu":
+                        model = self._quantize_cpu_model(model, torch)
+                        self._loaded_quant = "int8_cpu"
+                    else:
+                        self._loaded_quant = "fp16"
+
                 model.eval()
-                if device == "cpu":
-                    model = self._quantize_cpu_model(model, torch)
                 self._hf_model = model
                 self._loaded_backend = "transformers"
                 self._available = True
@@ -680,6 +724,24 @@ class LocalSmallLLMBackend:
 
         self._available = False
         return False
+
+    @property
+    def is_loaded(self) -> bool:
+        """Return True once LLM weights or custom generate_fn are ready in memory."""
+        return bool(
+            self._available
+            and (
+                self._hf_model is not None
+                or self._llama_model is not None
+                or self.generate_fn is not None
+            )
+        )
+
+    def preload(self) -> bool:
+        """Eagerly load LLM weights into memory when enabled."""
+        if not self.enabled:
+            return False
+        return bool(self._ensure_loaded())
 
     @staticmethod
     def _quantize_cpu_model(model: Any, torch_module: Any) -> Any:
@@ -1688,6 +1750,17 @@ class AdaptiveQueryDecomposer:
         """Reset all decomposer counters to zero."""
         for key in self._stats:
             self._stats[key] = 0
+
+    @property
+    def is_llm_loaded(self) -> bool:
+        """Return True when the underlying Small-LLM backend is resident in memory."""
+        return bool(self.llm_backend is not None and getattr(self.llm_backend, "is_loaded", False))
+
+    def preload(self) -> bool:
+        """Eagerly load underlying Small-LLM backend if enabled."""
+        if self.rules_only or self.llm_backend is None:
+            return False
+        return bool(self.llm_backend.preload())
 
     def unload(self) -> None:
         """Release underlying small-LLM VRAM/RAM resources."""

@@ -652,12 +652,14 @@ class UnifiedMultimodalSearchPipeline:
         vlm_refine_weakest: bool = False,
         online_mb_text_encoder: Any | None = None,
         grounder_vpg_abrr_weight: float = 0.0,
+        text_encoder_device: str | None = None,
     ):
         self.db_path = resolve_env_db_path(db_path)
         self.faiss_path = resolve_env_faiss_path(faiss_path)
         self.processed_dir = resolve_processed_root(self.db_path)
         self.model_dir = Path(model_dir if model_dir is not None else os.environ.get("VIDENTRA_MODEL_DIR", "models/siglip2"))
         self.device = resolve_device(device, default="auto")
+        self.text_encoder_device = resolve_device(text_encoder_device, default=self.device) if text_encoder_device is not None else self.device
         self.use_disk_cache = use_disk_cache
         if memory_cache_size < 0:
             raise ValueError("memory_cache_size must be non-negative")
@@ -1274,11 +1276,12 @@ class UnifiedMultimodalSearchPipeline:
             # Drop image tower before moving to CUDA to save ~1 GB VRAM on 6 GB GPUs
             if hasattr(full_model, "vision_model"):
                 del full_model.vision_model
-            target_dtype = preferred_cuda_dtype(self.device)
+            target_dev = self.text_encoder_device
+            target_dtype = preferred_cuda_dtype(target_dev)
             try:
-                full_model = full_model.to(device=self.device, dtype=target_dtype)
+                full_model = full_model.to(device=target_dev, dtype=target_dtype)
             except TypeError:
-                full_model = full_model.to(self.device)
+                full_model = full_model.to(target_dev)
             full_model.eval()
             self.text_model = full_model
 
@@ -1315,7 +1318,7 @@ class UnifiedMultimodalSearchPipeline:
                     truncation=True,
                     max_length=64,
                     return_tensors="pt",
-                ).to(self.device)
+                ).to(self.text_encoder_device)
 
                 with torch.inference_mode():
                     if hasattr(self.text_model, "get_text_features"):

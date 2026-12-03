@@ -944,6 +944,9 @@ def test_cli_serve_defaults_and_span2d_flags() -> None:
     assert ns_default.span2d_blend == pytest.approx(1.0)
     assert ns_default.c2f_multiscale_fusion is False
     assert ns_default.vlm_refine_weakest is False
+    assert ns_default.preload_all is True
+    assert ns_default.vlm_rerank is None
+    assert ns_default.llm_quant == "auto"
 
     ns_custom = parser.parse_args([
         "serve",
@@ -956,11 +959,18 @@ def test_cli_serve_defaults_and_span2d_flags() -> None:
         "--span2d-blend",
         "0.5",
         "--c2f-multiscale-fusion",
+        "--no-preload-all",
+        "--vlm-rerank",
+        "--llm-quant",
+        "nf4_4bit",
     ])
     assert ns_custom.span2d_mode == "gated"
     assert ns_custom.span2d_gain_thresh == pytest.approx(0.15)
     assert ns_custom.span2d_blend == pytest.approx(0.5)
     assert ns_custom.c2f_multiscale_fusion is True
+    assert ns_custom.preload_all is False
+    assert ns_custom.vlm_rerank is True
+    assert ns_custom.llm_quant == "nf4_4bit"
 
 
 

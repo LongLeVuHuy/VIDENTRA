@@ -433,6 +433,80 @@ UI_HTML = r"""<!DOCTYPE html>
       padding: 10px 16px; border-radius: 8px; border: 1px solid var(--primary);
       font-size: 13px; z-index: 2000; display: none; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
     }
+    .startup-overlay {
+      position: fixed; inset: 0; z-index: 3000;
+      display: none; align-items: center; justify-content: center; padding: 20px;
+      background: rgba(8, 12, 22, 0.88); backdrop-filter: blur(12px);
+    }
+    .startup-overlay.active { display: flex; }
+    .startup-card {
+      width: 100%; max-width: 600px; background: linear-gradient(180deg, #11192D 0%, #0C1323 100%);
+      border: 1px solid rgba(99, 102, 241, 0.35); border-radius: 16px; padding: 24px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+    }
+    .startup-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px;
+    }
+    .startup-title-wrap { display: flex; align-items: center; gap: 12px; }
+    .startup-spinner {
+      width: 24px; height: 24px; border-radius: 50%; flex-shrink: 0;
+      border: 2.5px solid rgba(99, 102, 241, 0.25); border-top-color: #6366F1;
+      animation: startupSpin 0.85s linear infinite;
+    }
+    @keyframes startupSpin { to { transform: rotate(360deg); } }
+    .startup-title { font-size: 17px; font-weight: 700; color: #F8FAFC; letter-spacing: -0.01em; }
+    .startup-sub { font-size: 12.5px; color: var(--text-muted); margin-top: 2px; }
+    .startup-elapsed {
+      font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #A5B4FC;
+      background: rgba(99, 102, 241, 0.14); border: 1px solid rgba(99, 102, 241, 0.3);
+      padding: 4px 9px; border-radius: 999px; white-space: nowrap;
+    }
+    .startup-meter-label {
+      display: flex; justify-content: space-between; font-size: 12px; color: #CBD5E1; margin-bottom: 6px;
+      font-family: 'JetBrains Mono', monospace;
+    }
+    .startup-track {
+      width: 100%; height: 9px; border-radius: 999px; overflow: hidden;
+      background: rgba(148, 163, 184, 0.14); border: 1px solid rgba(148, 163, 184, 0.18);
+      margin-bottom: 14px;
+    }
+    .startup-fill {
+      height: 100%; width: 0%; border-radius: 999px;
+      background: linear-gradient(90deg, #4F46E5 0%, #10B981 100%);
+      transition: width 0.28s ease;
+    }
+    .startup-fill.vram {
+      background: linear-gradient(90deg, #0EA5E9 0%, #8B5CF6 100%);
+    }
+    .startup-stages {
+      display: flex; flex-direction: column; gap: 8px; margin-top: 8px; margin-bottom: 12px;
+    }
+    .startup-stage-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 9px 12px; border-radius: 10px;
+      background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(148, 163, 184, 0.14);
+      font-size: 12.5px;
+    }
+    .startup-stage-row.loading {
+      border-color: rgba(99, 102, 241, 0.55); background: rgba(79, 70, 229, 0.12);
+    }
+    .startup-stage-row.ready { border-color: rgba(16, 185, 129, 0.35); }
+    .startup-stage-row.degraded { border-color: rgba(245, 158, 11, 0.45); }
+    .startup-stage-name { color: #E2E8F0; font-weight: 500; }
+    .startup-stage-detail { color: var(--text-muted); font-size: 11.5px; margin-left: 6px; }
+    .startup-stage-badge {
+      font-family: 'JetBrains Mono', monospace; font-size: 11px; padding: 2px 8px;
+      border-radius: 999px; white-space: nowrap; text-transform: uppercase;
+      background: rgba(148, 163, 184, 0.14); color: #94A3B8;
+    }
+    .startup-stage-badge.loading { background: rgba(99, 102, 241, 0.25); color: #C7D2FE; }
+    .startup-stage-badge.ready { background: rgba(16, 185, 129, 0.2); color: #6EE7B7; }
+    .startup-stage-badge.degraded { background: rgba(245, 158, 11, 0.2); color: #FCD34D; }
+    .startup-error {
+      display: none; margin-top: 10px; padding: 10px 12px; border-radius: 8px;
+      background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45);
+      color: #FCA5A5; font-size: 12.5px;
+    }
     @media (max-width: 960px) {
       .inspector-layout,
       .inspector-layout.split-view { grid-template-columns: 1fr; }
@@ -446,6 +520,36 @@ UI_HTML = r"""<!DOCTYPE html>
   </style>
 </head>
 <body>
+  <div id="startupOverlay" class="startup-overlay" role="dialog" aria-modal="true" aria-labelledby="startupTitle">
+    <div class="startup-card">
+      <div class="startup-head">
+        <div class="startup-title-wrap">
+          <div id="startupSpinner" class="startup-spinner" aria-hidden="true"></div>
+          <div>
+            <div id="startupTitle" class="startup-title">Đang khởi tạo mô hình VIDENTRA</div>
+            <div id="startupMessage" class="startup-sub">Nạp sẵn Query Chunking LLM + VLM Reranker vào GPU (RTX 3060 6GB)...</div>
+          </div>
+        </div>
+        <span id="startupElapsed" class="startup-elapsed">0.0s</span>
+      </div>
+      <div class="startup-meter-label">
+        <span>Tiến độ nạp</span>
+        <span id="startupProgressText">0%</span>
+      </div>
+      <div class="startup-track"><div id="startupProgressBar" class="startup-fill"></div></div>
+      <div class="startup-meter-label">
+        <span>CUDA VRAM (RTX 3060)</span>
+        <span id="startupVramText">-- / -- MiB</span>
+      </div>
+      <div class="startup-track"><div id="startupVramBar" class="startup-fill vram"></div></div>
+      <div id="startupStageList" class="startup-stages"></div>
+      <div id="startupErrorBanner" class="startup-error">
+        <div id="startupErrorText"></div>
+        <button id="startupRetryBtn" class="btn btn-secondary btn-sm" style="margin-top:8px;" onclick="pollStartupHealth()">Kiểm tra lại /health</button>
+      </div>
+    </div>
+  </div>
+
   <div class="container">
     <header class="header">
       <div class="brand-row">
@@ -478,7 +582,9 @@ UI_HTML = r"""<!DOCTYPE html>
       <span class="health-pill" id="healthDevicePill">Device: --</span>
       <span class="health-pill" id="healthCorpusPill">Corpus: --</span>
       <span class="health-pill" id="healthCascadePill">Cascade: --</span>
+      <span class="health-pill" id="healthLlmPill">LLM: --</span>
       <span class="health-pill" id="healthVlmPill">VLM: --</span>
+      <span class="health-pill" id="healthVramPill">VRAM: --</span>
     </div>
 
     <div class="search-panel">
@@ -772,19 +878,105 @@ UI_HTML = r"""<!DOCTYPE html>
       el.style.display = "block";
     }
 
-    async function refreshHealthTelemetry() {
+    function renderStartupOverlay(h) {
+      const overlay = document.getElementById("startupOverlay");
+      const msgEl = document.getElementById("startupMessage");
+      const elapsedEl = document.getElementById("startupElapsed");
+      const pctText = document.getElementById("startupProgressText");
+      const pctBar = document.getElementById("startupProgressBar");
+      const vramText = document.getElementById("startupVramText");
+      const vramBar = document.getElementById("startupVramBar");
+      const listEl = document.getElementById("startupStageList");
+      const errBanner = document.getElementById("startupErrorBanner");
+      const errText = document.getElementById("startupErrorText");
+      const spinnerEl = document.getElementById("startupSpinner");
+      const searchBtn = document.getElementById("searchBtn");
+      const queryInput = document.getElementById("queryInput");
+
+      const st = (h && h.startup) ? h.startup : { status: "ready", progress_pct: 100, stages: [] };
+      const status = String(st.status || "ready");
+      const isLoading = status === "loading";
+      const isError = status === "error";
+
+      if (overlay) {
+        overlay.classList.toggle("active", isLoading || isError);
+      }
+      if (searchBtn) searchBtn.disabled = isLoading;
+      if (queryInput) queryInput.disabled = isLoading;
+      if (spinnerEl) spinnerEl.style.display = isLoading ? "block" : "none";
+
+      if (msgEl && st.message) msgEl.textContent = st.message;
+      const elapsedSec = Number(st.elapsed_ms || 0) / 1000.0;
+      if (elapsedEl) elapsedEl.textContent = `${elapsedSec.toFixed(1)}s`;
+      const pct = Math.max(0, Math.min(100, Number(st.progress_pct ?? (isLoading ? 0 : 100))));
+      if (pctText) pctText.textContent = `${pct}%`;
+      if (pctBar) pctBar.style.width = `${pct}%`;
+
+      const alloc = st.vram_allocated_mib ?? h?.vram_allocated_mib;
+      const res = st.vram_reserved_mib ?? h?.vram_reserved_mib;
+      const total = st.vram_total_mib ?? h?.vram_total_mib;
+      if (vramText && vramBar) {
+        if (alloc !== null && alloc !== undefined && total) {
+          vramText.textContent = `${Number(alloc).toFixed(0)} MiB alloc (${Number(res ?? alloc).toFixed(0)} MiB res) / ${Number(total).toFixed(0)} MiB`;
+          const vPct = Math.max(0, Math.min(100, Math.round((Number(res ?? alloc) / Number(total)) * 100)));
+          vramBar.style.width = `${vPct}%`;
+        } else {
+          vramText.textContent = "CPU / VRAM N/A";
+          vramBar.style.width = "0%";
+        }
+      }
+
+      if (listEl) {
+        const stages = Array.isArray(st.stages) ? st.stages : [];
+        listEl.innerHTML = stages.map((s) => {
+          const sStat = String(s.status || "pending");
+          const detailHtml = s.detail ? `<span class="startup-stage-detail">${escapeHtml(String(s.detail))}</span>` : "";
+          const msTxt = (s.elapsed_ms !== null && s.elapsed_ms !== undefined) ? ` (${(Number(s.elapsed_ms) / 1000).toFixed(1)}s)` : "";
+          return `<div class="startup-stage-row ${escapeHtml(sStat)}">
+            <div><span class="startup-stage-name">${escapeHtml(String(s.label || s.id))}</span>${detailHtml}</div>
+            <span class="startup-stage-badge ${escapeHtml(sStat)}">${escapeHtml(sStat)}${escapeHtml(msTxt)}</span>
+          </div>`;
+        }).join("");
+      }
+
+      if (errBanner && errText) {
+        if (isError && st.error) {
+          errBanner.style.display = "block";
+          errText.textContent = String(st.error);
+        } else {
+          errBanner.style.display = "none";
+        }
+      }
+    }
+
+    async function refreshHealthTelemetry(dataOpt = null) {
       const dot = document.getElementById("healthStatusDot");
       const txt = document.getElementById("healthStatusText");
       const devP = document.getElementById("healthDevicePill");
       const corP = document.getElementById("healthCorpusPill");
       const casP = document.getElementById("healthCascadePill");
+      const llmP = document.getElementById("healthLlmPill");
       const vlmP = document.getElementById("healthVlmPill");
+      const vramP = document.getElementById("healthVramPill");
       try {
-        const resp = await fetch("/health");
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const h = await resp.json();
-        dot.className = `health-dot ${h.engine_active ? "ok" : "warn"}`;
-        txt.textContent = h.engine_active ? `Engine Online (${h.backend})` : "Engine Standby";
+        let h = dataOpt;
+        if (!h) {
+          const resp = await fetch("/health");
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          h = await resp.json();
+        }
+        renderStartupOverlay(h);
+        const stStatus = String(h?.startup?.status || "ready");
+        if (stStatus === "loading") {
+          dot.className = "health-dot warn";
+          txt.textContent = `Preloading (${h?.startup?.progress_pct ?? 0}%)`;
+        } else if (stStatus === "error") {
+          dot.className = "health-dot err";
+          txt.textContent = "Startup Error";
+        } else {
+          dot.className = `health-dot ${h.engine_active ? "ok" : "warn"}`;
+          txt.textContent = h.engine_active ? `Engine Online (${h.backend})` : "Engine Standby";
+        }
         devP.textContent = `Device: ${h.device || (h.cuda_available ? "cuda" : "cpu")}`;
         corP.textContent = `Corpus: ${h.indexed_videos ?? 0} videos • ${h.indexed_vectors ?? 0} vectors`;
         const feats = [];
@@ -793,10 +985,48 @@ UI_HTML = r"""<!DOCTYPE html>
         if (h.dense128_ready) feats.push("+128f");
         if (h.lean_vpg_cascade) feats.push("Lean-Cascade");
         casP.textContent = `Grounding: ${feats.length ? feats.join(" + ") : "Base"}`;
-        vlmP.textContent = `VLM: ${h.vlm_enabled ? "Qwen2.5-VL-3B NF4 Ready" : "Off (Fast Stage 1+2)"}`;
+        if (llmP) {
+          if (h.llm_enabled) {
+            llmP.textContent = h.llm_loaded ? "LLM: Qwen2.5-1.5B NF4 Loaded" : "LLM: Qwen2.5-1.5B Pending";
+          } else {
+            llmP.textContent = "LLM: Rules-Only";
+          }
+        }
+        if (vlmP) {
+          if (h.vlm_enabled) {
+            vlmP.textContent = h.vlm_loaded ? "VLM: Qwen2.5-VL-3B NF4 Loaded" : "VLM: Qwen2.5-VL-3B Pending";
+          } else {
+            vlmP.textContent = "VLM: Off (Fast Stage 1+2)";
+          }
+        }
+        if (vramP) {
+          vramP.textContent = (h.vram_allocated_mib !== null && h.vram_allocated_mib !== undefined && h.vram_total_mib)
+            ? `VRAM: ${Number(h.vram_allocated_mib).toFixed(0)}/${Number(h.vram_total_mib).toFixed(0)} MiB`
+            : "VRAM: CPU";
+        }
+        return h;
       } catch (err) {
         dot.className = "health-dot err";
         txt.textContent = "Health check error";
+        return null;
+      }
+    }
+
+    let _startupPollTimer = null;
+    async function pollStartupHealth() {
+      if (_startupPollTimer) {
+        clearTimeout(_startupPollTimer);
+        _startupPollTimer = null;
+      }
+      const h = await refreshHealthTelemetry();
+      const status = String(h?.startup?.status || "loading");
+      if (!h || status === "loading") {
+        _startupPollTimer = setTimeout(pollStartupHealth, 450);
+      } else {
+        const qi = document.getElementById("queryInput");
+        if (qi && !qi.disabled && document.activeElement === document.body) {
+          qi.focus();
+        }
       }
     }
 
@@ -1632,7 +1862,7 @@ UI_HTML = r"""<!DOCTYPE html>
     }
 
     document.addEventListener("DOMContentLoaded", () => {
-      refreshHealthTelemetry();
+      pollStartupHealth();
       setGridDensity(3);
       document.querySelectorAll("#gridDensityControls .seg-btn").forEach((btn) => {
         btn.addEventListener("click", (ev) => {

@@ -1,5 +1,18 @@
 # Tiến độ triển khai VIDENTRA
 
+## 03/12/2026 (b) — Co-Resident Preload Query Chunking LLM + VLM 4-bit NF4 & Startup Loading Screen (`videntra serve`)
+
+- **Đo kiểm chứng đồng cư trú RTX 3060 6GB (`6,144 MiB` VRAM + `32 GB` RAM):**
+  - Chuyển `SigLIP2-base` (`70.6 ms`) và `SigLIP2-SO400M` text tower (`580.4 ms` / 3 clauses) lên **CPU** (`0 MiB` VRAM, giữ RAM LRU cache) và lượng tử hóa **`Qwen2.5-1.5B-Instruct` 4-bit NF4** (`BitsAndBytesConfig`) chạy cùng **`Qwen2.5-VL-3B-Instruct` 4-bit NF4** + `CrossModalVPGTransformer` (`vpg_sota_v3_span2d`): tổng VRAM đo thực tế **`3,449.3 MiB` alloc / `3,568.0 MiB` res** (`peak = 3,494.9 MiB`, dư ~2.5 GiB headroom), sinh NF4 ổn định `2,837.4 ms` / 48 tokens.
+- **TDD & Nâng cấp hệ thống nạp nền Web Workstation:**
+  - [`src/videntra/query/llm.py`](../src/videntra/query/llm.py): thêm `quant="auto|nf4_4bit|fp16"` (tự chọn 4-bit NF4 trên GPU `<= 8.5 GiB`), thuộc tính `is_loaded` và `preload()` trên `LocalSmallLLMBackend` & `AdaptiveQueryDecomposer`.
+  - [`src/videntra/ranking/vlm_reranker.py`](../src/videntra/ranking/vlm_reranker.py): thêm `is_loaded` và `preload()` trên `Qwen25VLReranker`.
+  - [`src/videntra/retrieval/unified_pipeline.py`](../src/videntra/retrieval/unified_pipeline.py): thêm `text_encoder_device` tách riêng thiết bị text encoder (`cpu` khi chạy co-resident 6GB).
+  - [`src/videntra/api/app.py`](../src/videntra/api/app.py), [`src/videntra/api/search.py`](../src/videntra/api/search.py), [`src/videntra/cli.py`](../src/videntra/cli.py), [`src/videntra/api/ui_html.py`](../src/videntra/api/ui_html.py): triển khai `StartupState`, `FastAPI lifespan` nạp nền 5 pha không chặn cổng HTTP (`503` khi `status == "loading"`), màn hình chờ `#startupOverlay` (tiến độ `%`, 5 pha, đồng hồ VRAM sống `/health`), thêm cờ `--preload-all` / `--no-preload-all`, `--llm-quant`, `--vlm-rerank`.
+- **Kiểm chứng thực tế:**
+  - `pytest -q tests/api/ tests/query/test_llm_decomposer.py tests/localization/test_vpg_transformer.py tests/ranking/test_vlm_p0_p1_upgrades.py`: **`127 passed`**.
+  - Kiểm chứng trực tiếp `videntra serve --backend unified` trên RTX 3060 6GB qua trình duyệt (`browser` subagent `Model="flash"`): `#startupOverlay` cập nhật từ `27%` (`13.4s`) -> `67%` (`52.2s`, `3,429 MiB`) -> tự ẩn khi `ready` (`52,695.3 ms`), `#healthLlmPill = LLM: Qwen2.5-1.5B NF4 Loaded`, `#healthVlmPill = VLM: Qwen2.5-VL-3B NF4 Loaded`, `#healthVramPill = VRAM: 3456/6144 MiB`, `0` lỗi JS & `0` tràn ngang, truy vấn `"A chef chops fresh vegetables on a wooden board. Then he fries them in a hot pan."` trả `10` kết quả (`#1: 2ICT6R4XpG8`, `vlm_reranked`, `E1: 0.0–236.8s`, `E2: 244.0–467.6s`).
+
 ## 03/12/2026 — Dọn Tài Sản DMR-JRG, Chẩn Đoán Theo `K`, Nâng Cấp Frozen-Grid `span2d_head` (RTX 3060 6GB)
 
 - **Dọn tài sản DMR-JRG & kiểm tra Smoke VIDENTRA (`work/experiments/vpg_chain_upgrade_20261203/cleanup_and_smoke.json`):**

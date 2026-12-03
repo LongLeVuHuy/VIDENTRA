@@ -91,15 +91,15 @@ flowchart TB
 
 ## 3. Phân Tải RTX 3060 6GB Local-First & Ngân Sách VRAM
 
-Hệ thống chạy mặc định **Local-First** trên **CPU + `NVIDIA GeForce RTX 3060 Laptop GPU` (`6.144 MB` VRAM) + `32 GB` RAM**; tuân thủ nguyên tắc chạy tuần tự **1 model/pha** và giải phóng CUDA cache qua `unload()`:
+Hệ thống chạy mặc định **Local-First** trên **CPU + `NVIDIA GeForce RTX 3060 Laptop GPU` (`6.144 MB` VRAM) + `32 GB` RAM**. Ở chế độ **Co-Resident Serving (`videntra serve --backend unified`, mặc định `--preload-all`)**, cả **Query Chunking LLM (`4-bit NF4`)** và **VLM Reranker (`4-bit NF4`)** cùng `CrossModalVPGTransformer` nạp song song vào GPU khi khởi động với màn hình chờ `#startupOverlay`, trong khi `SigLIP2` text towers chuyển sang CPU (`32 GB` RAM, LRU cache) để giữ tổng VRAM an toàn; các pipeline benchmark/offline vẫn giữ nguyên cơ chế tuần tự `1 model/pha` + `unload()`:
 
 | Thành phần | Định dạng / Cấu hình | Peak VRAM đo thực tế | Vai trò & Quy tắc Local RTX 3060 6GB |
 | :--- | :--- | :---: | :--- |
 | **Faiss + 3-BB Shortlist + PAVA** | NumPy Float32 / CPU | `0 MB` GPU | Nhân ma trận Frame-Clause cosine & xếp hạng `< 5 ms` |
-| **`OnlineMultiBackboneTextEncoder`** (`SigLIP2-SO400M`) | Text tower `float16` CUDA | `~850 MiB` | Mã hóa live mọi truy vấn *open-vocabulary* (`58 ms`, `cos = 0.999999`) |
-| **`CrossModalVPGTransformer` (`3 seeds`)** | Tensor `bfloat16/float32` | **`181.5–336.5 MiB`** | Định vị toàn chuỗi `K × M` + Coarse-to-Fine `48f->128f` (`81–323 ms`) |
-| **Query Decomposer LLM** (`Qwen2.5-1.5B-Instruct`) | `float16` trên CUDA | `3,796.6 MB` *(Phase A)* | `VIDENTRA_LLM_ENABLED=auto` tự bật khi cần tách câu phức; CPU rules `< 1 ms` |
-| **Stage-2 VLM Reranker** (`Qwen2.5-VL-3B-Instruct`) | `bitsandbytes` **4-bit NF4** (`bs=1`) | **`3,053.7 MiB`** *(alloc)* / `4,210 MiB` *(res)* | Chạy solo theo margin gate (`~30–35%` ca khó) + storyboard 2×4 & `unload()` |
+| **`OnlineMultiBackboneTextEncoder`** (`SigLIP2-SO400M`) | Text tower `float16` CUDA *(offline)* / `float32` CPU *(co-resident serve)* | `~850 MiB` *(CUDA)* / **`0 MiB`** *(CPU RAM cache)* | Mã hóa live mọi truy vấn *open-vocabulary* (`58 ms` CUDA / `580 ms` CPU lần đầu, cache RAM) |
+| **`CrossModalVPGTransformer` (`3 seeds`)** | Tensor `bfloat16/float32` CUDA | **`181.5–336.5 MiB`** | Định vị toàn chuỗi `K × M` + Coarse-to-Fine `48f->128f` (`81–323 ms`) |
+| **Query Decomposer LLM** (`Qwen2.5-1.5B-Instruct`) | `bitsandbytes` **4-bit NF4** *(serve)* / `float16` *(Phase A solo)* | **`1,145.9 MiB`** *(cộng dồn NF4)* / `3,796.6 MB` *(FP16)* | Tự nạp sẵn cùng VLM ở `videntra serve`; có `deadline_ms` bảo vệ và fallback rules `< 1 ms` |
+| **Stage-2 VLM Reranker** (`Qwen2.5-VL-3B-Instruct`) | `bitsandbytes` **4-bit NF4** (`bs=1`, `gate=0.32`) | **`3,456 MiB`** *(cộng dồn cả LLM NF4 + VPG + VLM NF4 trên `6,144 MiB`)* | Nạp sẵn qua `--preload-all` (`52.7s` boot trên RTX 3060); kích hoạt theo margin gate `0.32` + storyboard 2×4 |
 
 ---
 
@@ -273,11 +273,14 @@ pip install --no-build-isolation --no-deps -e .
 .\.venv\Scripts\python.exe -B -m videntra dataset verify
 .\.venv\Scripts\python.exe -B -m pytest -q
 
-# Mặc định tự nạp Champion 3-BB mới vpg_sota_v3_span2d (gated g=0.20, b=1.0) + Coarse-to-Fine Top-5 + Online SigLIP2-SO400M Open-Vocab:
+# Mặc định tự nạp nền (co-resident) Query Chunking LLM (Qwen2.5-1.5B NF4) + VLM Reranker (Qwen2.5-VL-3B NF4, gate=0.32) + vpg_sota_v3_span2d + SigLIP2 text trên CPU, kèm màn hình chờ #startupOverlay:
 .\.venv\Scripts\python.exe -B -m videntra serve --backend unified --host 127.0.0.1 --port 8000
 
+# Tùy chọn khởi động nhanh không nạp sẵn VLM/LLM nền (chế độ tối giản CPU rules):
+.\.venv\Scripts\python.exe -B -m videntra serve --backend unified --no-preload-all --rules-only --no-vlm-rerank --host 127.0.0.1 --port 8000
+
 # Tùy chọn chạy với vpg_sota_v4 RL (mạnh cho chuỗi dài K>=4) + Seed-Consensus Multi-Scale Fusion 48f+128f:
-.\.venv\Scripts\python.exe -B -m videntra serve --backend unified --grounder-dir work/activitynet_videocomp_20261124/vpg_sota_v4/rl --coarse-to-fine-top-k 5 --c2f-multiscale-fusion --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -B -m videntra serve --backend unified --grounder-dir work/activitynet_videocomp_20261124/vpg_sota_v4/rl --coarse-to-fine-top-k 5 --c2f-multiscale-fusion --llm-quant auto --host 127.0.0.1 --port 8000
 ```
 
 ### Huấn luyện & Chạy Benchmark Local RTX 3060 6GB

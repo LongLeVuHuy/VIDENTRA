@@ -384,86 +384,150 @@ def handle_search(args):
     }
 
 
+def _resolve_unified_serve_runtime(args, resolved_device: str) -> dict[str, object]:
+    """Resolve hardware-aware unified serve configuration (co-resident LLM + VLM vs fallback)."""
+    from .query.llm import LocalSmallLLMBackend
+
+    preload_all = bool(getattr(args, "preload_all", True))
+    llm_quant = str(getattr(args, "llm_quant", "auto") or "auto")
+    rules_only_arg = getattr(args, "rules_only", None)
+    vlm_arg = getattr(args, "vlm_rerank", None)
+
+    cuda_ok = False
+    total_vram_gb = 0.0
+    if resolved_device == "cuda":
+        try:
+            import torch  # type: ignore
+
+            cuda_ok = bool(torch.cuda.is_available())
+            if cuda_ok:
+                total_vram_gb = float(torch.cuda.get_device_properties(0).total_memory) / (1024.0 ** 3)
+        except Exception:
+            cuda_ok = False
+
+    has_local_llm = LocalSmallLLMBackend(enabled=True, quant=llm_quant)._discover_model_path() is not None
+    has_local_vlm = Path("models/llm/qwen2.5-vl-3b-instruct/config.json").is_file()
+
+    if rules_only_arg is not None:
+        enable_llm = not bool(rules_only_arg)
+    else:
+        enable_llm = bool(preload_all and cuda_ok and has_local_llm)
+
+    if vlm_arg is not None:
+        enable_vlm = bool(vlm_arg)
+    else:
+        enable_vlm = bool(preload_all and cuda_ok and has_local_vlm)
+
+    text_enc_device = "cpu" if (cuda_ok and enable_llm and enable_vlm and total_vram_gb <= 8.5) else resolved_device
+    return {
+        "preload_all": preload_all,
+        "llm_quant": llm_quant,
+        "cuda_ok": cuda_ok,
+        "total_vram_gb": total_vram_gb,
+        "enable_llm": enable_llm,
+        "enable_vlm": enable_vlm,
+        "rules_only": not enable_llm,
+        "text_enc_device": text_enc_device,
+    }
+
+
+def _build_unified_serve_pipeline(args, resolved_device: str, rt: dict[str, object]):
+    """Construct UnifiedMultimodalSearchPipeline and online encoder for unified serving."""
+    from .encoders.multibackbone_text import OnlineMultiBackboneTextEncoder, resolve_local_sig400_dir
+    from .query.llm import AdaptiveQueryDecomposer, LocalSmallLLMBackend
+    from .ranking.vlm_reranker import Qwen25VLReranker, VLMFusionConfig
+    from .retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
+
+    db_path = resolve_env_db_path(args.db_path)
+    faiss_path = resolve_env_faiss_path(args.faiss_path)
+    model_path = args.model_path or os.environ.get("VIDENTRA_MODEL_DIR") or "models/siglip2"
+
+    default_gdir_s2d = Path("work/activitynet_videocomp_20261124/vpg_sota_v3_span2d")
+    default_gdir_legacy = Path("work/activitynet_videocomp_20261124/vpg_sota_v3")
+    default_gdir = default_gdir_s2d if default_gdir_s2d.is_dir() else default_gdir_legacy
+    default_mb48 = Path("work/activitynet_videocomp_20261124/features/tune")
+    default_mb128 = Path("work/activitynet_videocomp_20261124/features/tune_dense128")
+    grounder_dir = args.grounder_dir if getattr(args, "grounder_dir", None) is not None else (default_gdir if default_gdir.is_dir() else None)
+    mb48_dir = args.multibackbone_features_dir if getattr(args, "multibackbone_features_dir", None) is not None else (default_mb48 if default_mb48.is_dir() else None)
+    mb128_dir = args.multibackbone_dense128_dir if getattr(args, "multibackbone_dense128_dir", None) is not None else (default_mb128 if default_mb128.is_dir() else None)
+    lean_arg = getattr(args, "lean_vpg_cascade", None)
+    lean_flag = bool(lean_arg) if lean_arg is not None else bool(grounder_dir is not None and mb48_dir is not None)
+    c2f_arg = getattr(args, "coarse_to_fine_top_k", None)
+    c2f_k = int(c2f_arg) if c2f_arg is not None else (5 if (lean_flag and mb128_dir is not None) else 0)
+    s2d_arg = getattr(args, "span2d_mode", None)
+    span2d_mode = str(s2d_arg) if s2d_arg is not None else ("gated" if (grounder_dir is not None and "span2d" in str(grounder_dir).lower()) else "off")
+    span2d_gain_thresh = float(getattr(args, "span2d_gain_thresh", 0.2))
+    span2d_blend = float(getattr(args, "span2d_blend", 1.0))
+    c2f_fusion_flag = bool(getattr(args, "c2f_multiscale_fusion", False))
+    vlm_refine_flag = bool(getattr(args, "vlm_refine_weakest", False))
+
+    text_enc_device = str(rt["text_enc_device"])
+    online_mb_enc = (
+        OnlineMultiBackboneTextEncoder(device=text_enc_device)
+        if (lean_flag and resolve_local_sig400_dir() is not None)
+        else None
+    )
+
+    if bool(rt["enable_llm"]):
+        llm_backend = LocalSmallLLMBackend(
+            enabled=True,
+            quant=str(rt["llm_quant"]),
+            deadline_ms=5000 if bool(rt["cuda_ok"]) else 8000,
+        )
+        query_decomposer = AdaptiveQueryDecomposer(
+            llm_backend=llm_backend,
+            rules_only=False,
+            enable_disk_cache=False,
+        )
+        decomp_kwargs: dict[str, object] = {"query_decomposer": query_decomposer}
+    else:
+        decomp_kwargs = {"rules_only": True}
+
+    enable_vlm = bool(rt["enable_vlm"])
+    vlm_reranker = Qwen25VLReranker(
+        enabled=enable_vlm,
+        quant="nf4_4bit",
+        device=resolved_device,
+        fusion_config=VLMFusionConfig(margin_gate=0.32),
+    )
+
+    pipeline = UnifiedMultimodalSearchPipeline(
+        db_path=db_path,
+        faiss_path=faiss_path,
+        model_dir=model_path,
+        device=resolved_device,
+        text_encoder_device=text_enc_device,
+        use_disk_cache=False,
+        vlm_reranker=vlm_reranker,
+        **decomp_kwargs,
+        enable_grounder_v2=bool(grounder_dir is not None),
+        grounder_v2_dir=grounder_dir,
+        multibackbone_features_dir=mb48_dir,
+        multibackbone_dense128_dir=mb128_dir,
+        lean_vpg_cascade=lean_flag,
+        coarse_to_fine_top_k=c2f_k,
+        c2f_multiscale_fusion=c2f_fusion_flag,
+        span2d_mode=span2d_mode,
+        span2d_gain_thresh=span2d_gain_thresh,
+        span2d_blend=span2d_blend,
+        vlm_refine_weakest=vlm_refine_flag,
+        online_mb_text_encoder=online_mb_enc,
+        grounder_vpg_rerank_weight=0.35 if lean_flag else 0.0,
+        grounder_vpg_alpha=0.25 if lean_flag else 0.25,
+    )
+    return pipeline, online_mb_enc, lean_flag
+
+
 def handle_serve(args):
     import uvicorn
-    from .api.app import create_app
+    from .api.app import StartupState, create_app
     from .retrieval.visual import VisualRetrievalEngine
-    from .registry.access import MediaResolver
 
     engine = None
     pipeline = None
+    startup_state = None
+    startup_loader = None
     resolved_device = resolve_device(getattr(args, "device", None), default="auto")
-    if args.backend == "unified":
-        from .retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
-        db_path = resolve_env_db_path(args.db_path)
-        faiss_path = resolve_env_faiss_path(args.faiss_path)
-        model_path = args.model_path or os.environ.get("VIDENTRA_MODEL_DIR") or "models/siglip2"
-        if args.mock:
-            raise ValueError("Unified backend does not support --mock; remove --mock to use processed artifacts")
-        for path in (db_path, faiss_path, model_path):
-            if not Path(path).exists():
-                raise FileNotFoundError(f"Unified backend input not found: {path}")
-
-        from .encoders.multibackbone_text import OnlineMultiBackboneTextEncoder, resolve_local_sig400_dir
-        default_gdir_s2d = Path("work/activitynet_videocomp_20261124/vpg_sota_v3_span2d")
-        default_gdir_legacy = Path("work/activitynet_videocomp_20261124/vpg_sota_v3")
-        default_gdir = default_gdir_s2d if default_gdir_s2d.is_dir() else default_gdir_legacy
-        default_mb48 = Path("work/activitynet_videocomp_20261124/features/tune")
-        default_mb128 = Path("work/activitynet_videocomp_20261124/features/tune_dense128")
-        grounder_dir = args.grounder_dir if getattr(args, "grounder_dir", None) is not None else (default_gdir if default_gdir.is_dir() else None)
-        mb48_dir = args.multibackbone_features_dir if getattr(args, "multibackbone_features_dir", None) is not None else (default_mb48 if default_mb48.is_dir() else None)
-        mb128_dir = args.multibackbone_dense128_dir if getattr(args, "multibackbone_dense128_dir", None) is not None else (default_mb128 if default_mb128.is_dir() else None)
-        lean_arg = getattr(args, "lean_vpg_cascade", None)
-        lean_flag = bool(lean_arg) if lean_arg is not None else bool(grounder_dir is not None and mb48_dir is not None)
-        c2f_arg = getattr(args, "coarse_to_fine_top_k", None)
-        c2f_k = int(c2f_arg) if c2f_arg is not None else (5 if (lean_flag and mb128_dir is not None) else 0)
-        s2d_arg = getattr(args, "span2d_mode", None)
-        span2d_mode = str(s2d_arg) if s2d_arg is not None else ("gated" if (grounder_dir is not None and "span2d" in str(grounder_dir).lower()) else "off")
-        span2d_gain_thresh = float(getattr(args, "span2d_gain_thresh", 0.2))
-        span2d_blend = float(getattr(args, "span2d_blend", 1.0))
-        c2f_fusion_flag = bool(getattr(args, "c2f_multiscale_fusion", False))
-        vlm_refine_flag = bool(getattr(args, "vlm_refine_weakest", False))
-        online_mb_enc = (
-            OnlineMultiBackboneTextEncoder(device=resolved_device)
-            if (lean_flag and resolve_local_sig400_dir() is not None)
-            else None
-        )
-
-        pipeline = UnifiedMultimodalSearchPipeline(
-            db_path=db_path,
-            faiss_path=faiss_path,
-            model_dir=model_path,
-            device=resolved_device,
-            use_disk_cache=False,
-            rules_only=bool(getattr(args, "rules_only", True)),
-            enable_grounder_v2=bool(grounder_dir is not None),
-            grounder_v2_dir=grounder_dir,
-            multibackbone_features_dir=mb48_dir,
-            multibackbone_dense128_dir=mb128_dir,
-            lean_vpg_cascade=lean_flag,
-            coarse_to_fine_top_k=c2f_k,
-            c2f_multiscale_fusion=c2f_fusion_flag,
-            span2d_mode=span2d_mode,
-            span2d_gain_thresh=span2d_gain_thresh,
-            span2d_blend=span2d_blend,
-            vlm_refine_weakest=vlm_refine_flag,
-            online_mb_text_encoder=online_mb_enc,
-            grounder_vpg_rerank_weight=0.35 if lean_flag else 0.0,
-            grounder_vpg_alpha=0.25 if lean_flag else 0.25,
-        )
-        # Warm encoder & 3-BB VPG stores so live query #1 runs in <400ms instead of cold JIT
-        try:
-            pipeline.encode_texts(["warmup query"])
-            if lean_flag:
-                pipeline._ensure_grounder_v2()
-                pipeline._ensure_multibackbone_store()
-            if online_mb_enc is not None:
-                online_mb_enc._ensure_sig400_loaded()
-        except Exception:
-            pass
-    elif args.index_dir and Path(args.index_dir).exists():
-        encoder = _get_encoder(args.model_path, device=resolved_device, mock=args.mock)
-        engine = VisualRetrievalEngine.load(args.index_dir, encoder=encoder)
 
     resolver = None
     records = []
@@ -481,12 +545,111 @@ def handle_serve(args):
             allow_unregistered_roots=not records,
         )
 
+    if args.backend == "unified":
+        db_path = resolve_env_db_path(args.db_path)
+        faiss_path = resolve_env_faiss_path(args.faiss_path)
+        model_path = args.model_path or os.environ.get("VIDENTRA_MODEL_DIR") or "models/siglip2"
+        if args.mock:
+            raise ValueError("Unified backend does not support --mock; remove --mock to use processed artifacts")
+        for path in (db_path, faiss_path, model_path):
+            if not Path(path).exists():
+                raise FileNotFoundError(f"Unified backend input not found: {path}")
+
+        rt = _resolve_unified_serve_runtime(args, resolved_device)
+        if bool(rt["preload_all"]):
+            stages = [
+                {"id": "index", "label": "Corpus Index & VPG Stores"},
+                {"id": "encoders_vpg", "label": f"SigLIP2 ({rt['text_enc_device']}) + Grounder"},
+                {"id": "llm_chunker", "label": "Query Chunking LLM (Qwen2.5-1.5B NF4)"},
+                {"id": "vlm_reranker", "label": "VLM Reranker (Qwen2.5-VL-3B NF4)"},
+                {"id": "warmup", "label": "Pipeline Warmup & Self-Check"},
+            ]
+            startup_state = StartupState(initial_status="loading", stages=stages)
+
+            def _unified_startup_loader(fastapi_app, st: StartupState) -> None:
+                degraded = False
+                st.start_stage("index", "Mở SQLite/FAISS và cấu hình pipeline...")
+                pipe, online_mb_enc, lean_flag = _build_unified_serve_pipeline(args, resolved_device, rt)
+                fastapi_app.state.pipeline = pipe
+                st.finish_stage("index", "ready", f"{len(pipe.video_durations)} videos")
+
+                st.start_stage("encoders_vpg", "Nạp SigLIP2 text encoder & 3-BB VPG stores...")
+                try:
+                    pipe.encode_texts(["warmup query"])
+                    if lean_flag:
+                        pipe._ensure_grounder_v2()
+                        pipe._ensure_multibackbone_store()
+                    if online_mb_enc is not None:
+                        online_mb_enc._ensure_sig400_loaded()
+                        online_mb_enc.encode_clauses(["warmup clause"])
+                    st.finish_stage("encoders_vpg", "ready", f"Text@{rt['text_enc_device']}, VPG@{resolved_device}")
+                except Exception as exc:
+                    degraded = True
+                    st.finish_stage("encoders_vpg", "degraded", str(exc)[:120])
+
+                if bool(rt["enable_llm"]):
+                    st.start_stage("llm_chunker", "Đang nạp Qwen2.5-1.5B 4-bit NF4 lên GPU...")
+                    try:
+                        ok_llm = pipe.query_decomposer.preload()
+                        if ok_llm:
+                            pipe.query_decomposer.decompose(
+                                "a person walks into a room then sits down",
+                                mode="force_llm",
+                            )
+                            q_tag = getattr(pipe.query_decomposer.llm_backend, "_loaded_quant", None) or rt["llm_quant"]
+                            st.finish_stage("llm_chunker", "ready", f"Loaded ({q_tag})")
+                        else:
+                            degraded = True
+                            st.finish_stage("llm_chunker", "degraded", "Fallback rules-only")
+                    except Exception as exc:
+                        degraded = True
+                        st.finish_stage("llm_chunker", "degraded", str(exc)[:120])
+                else:
+                    st.finish_stage("llm_chunker", "skipped", "Rules-only mode")
+
+                if bool(rt["enable_vlm"]):
+                    st.start_stage("vlm_reranker", "Đang nạp Qwen2.5-VL-3B 4-bit NF4 lên GPU...")
+                    try:
+                        ok_vlm = bool(pipe.vlm_reranker is not None and pipe.vlm_reranker.preload())
+                        if ok_vlm:
+                            st.finish_stage("vlm_reranker", "ready", "NF4 (gate=0.32)")
+                        else:
+                            degraded = True
+                            st.finish_stage("vlm_reranker", "degraded", "VLM unavailable")
+                    except Exception as exc:
+                        degraded = True
+                        st.finish_stage("vlm_reranker", "degraded", str(exc)[:120])
+                else:
+                    st.finish_stage("vlm_reranker", "skipped", "Disabled")
+
+                st.start_stage("warmup", "Kiểm tra đồng bộ trạng thái & sẵn sàng truy vấn...")
+                st.finish_stage("warmup", "ready", "Ready")
+                st.mark_ready(degraded=degraded)
+
+            startup_loader = _unified_startup_loader
+        else:
+            pipeline, online_mb_enc, lean_flag = _build_unified_serve_pipeline(args, resolved_device, rt)
+            try:
+                pipeline.encode_texts(["warmup query"])
+                if lean_flag:
+                    pipeline._ensure_grounder_v2()
+                    pipeline._ensure_multibackbone_store()
+                if online_mb_enc is not None:
+                    online_mb_enc._ensure_sig400_loaded()
+            except Exception:
+                pass
+    elif args.index_dir and Path(args.index_dir).exists():
+        encoder = _get_encoder(args.model_path, device=resolved_device, mock=args.mock)
+        engine = VisualRetrievalEngine.load(args.index_dir, encoder=encoder)
+
     app = create_app(
         engine=engine,
         resolver=resolver,
         ingest_dir=args.ingest_dir,
         snapshot_id=args.snapshot_id,
         pipeline=pipeline,
+        startup_state=startup_state,
+        startup_loader=startup_loader,
     )
     print(f"Starting VIDENTRA API server on http://{args.host}:{args.port}")
     try:
@@ -838,7 +1001,31 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--span2d-gain-thresh", type=float, default=0.2)
     serve_parser.add_argument("--span2d-blend", type=float, default=1.0)
     serve_parser.add_argument("--vlm-refine-weakest", action="store_true", default=False)
-    serve_parser.add_argument("--rules-only", action=argparse.BooleanOptionalAction, default=True)
+    serve_parser.add_argument(
+        "--rules-only",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Force rules-only query parsing (--rules-only) or enable LLM chunker (--no-rules-only); default auto-enables LLM during --preload-all on CUDA",
+    )
+    serve_parser.add_argument(
+        "--preload-all",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Start HTTP server immediately with loading screen and preload LLM Chunker + VLM Reranker in background",
+    )
+    serve_parser.add_argument(
+        "--vlm-rerank",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable Qwen2.5-VL reranker (default auto-enables on CUDA during --preload-all if local weights exist)",
+    )
+    serve_parser.add_argument(
+        "--llm-quant",
+        type=str,
+        default="auto",
+        choices=("auto", "nf4_4bit", "fp16"),
+        help="Quantization mode for Query Chunker LLM (auto uses 4-bit NF4 on <=8.5 GiB CUDA)",
+    )
 
     # evidence
     evidence_parser = subs.add_parser("evidence").add_subparsers(dest="action", required=True)

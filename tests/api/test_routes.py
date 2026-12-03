@@ -375,3 +375,56 @@ def test_frame_lookup_prefers_unified_keyframe_when_present(tmp_path):
     assert resp.headers["X-Timeline-Revision"] == "unified_keyframe"
     assert resp.headers["X-PTS"] == "12000"
     assert resp.headers["X-Timestamp-Us"] == "500000"
+
+
+def test_startup_state_loading_gate_and_health_telemetry(tmp_path):
+    """Ensure /health exposes startup progress + LLM/VLM status and search returns 503 while loading."""
+    from fastapi.testclient import TestClient
+    from videntra.api.app import StartupState, create_app
+
+    state = StartupState(
+        stages=[
+            {"id": "index", "label": "FAISS & SQLite Index"},
+            {"id": "llm_chunker", "label": "Qwen2.5-1.5B Query Chunker"},
+            {"id": "vlm_reranker", "label": "Qwen2.5-VL-3B NF4 Reranker"},
+        ],
+        initial_status="loading",
+    )
+    state.start_stage("index", "loading")
+    state.finish_stage("index", detail="220 videos")
+    state.start_stage("llm_chunker", "NF4")
+
+    app = create_app(engine=None, pipeline=None, startup_state=state)
+    client = TestClient(app)
+
+    h1 = client.get("/health")
+    assert h1.status_code == 200
+    d1 = h1.json()
+    assert d1["startup"]["status"] == "loading"
+    assert d1["startup"]["current_stage"] == "llm_chunker"
+    assert d1["startup"]["progress_pct"] > 0
+    assert "llm_enabled" in d1 and "llm_loaded" in d1 and "vlm_loaded" in d1
+
+    s_block = client.post("/v1/search", json={"query": "a chef chops carrots", "top_k": 5})
+    assert s_block.status_code == 503
+    sim_block = client.post("/v1/search/similar", json={"video_id": "v1", "top_k": 5})
+    assert sim_block.status_code == 503
+
+    state.finish_stage("llm_chunker", detail="ready")
+    state.finish_stage("vlm_reranker", status="skipped", detail="disabled")
+    state.mark_ready()
+
+    h2 = client.get("/health").json()
+    assert h2["startup"]["status"] == "ready"
+    assert h2["startup"]["progress_pct"] == 100
+
+    s_ok = client.post("/v1/search", json={"query": "a chef chops carrots", "top_k": 5})
+    assert s_ok.status_code == 200
+
+    ui_html = client.get("/").text
+    assert "startupOverlay" in ui_html
+    assert "startupProgressBar" in ui_html
+    assert "startupStageList" in ui_html
+    assert "healthLlmPill" in ui_html
+    assert "pollStartupHealth" in ui_html
+

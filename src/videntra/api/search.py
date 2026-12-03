@@ -67,6 +67,12 @@ def parse_query_endpoint(query: str) -> dict[str, Any]:
 
 @router.post("/search", response_model=SearchResponse)
 def execute_search(req: SearchRequest, request: Request) -> SearchResponse:
+    st = getattr(request.app.state, "startup_state", None)
+    if st is not None and getattr(st, "status", "ready") == "loading":
+        raise HTTPException(
+            status_code=503,
+            detail=f"Hệ thống đang nạp mô hình ({getattr(st, 'current_stage', None) or 'initializing'}). Vui lòng chờ hoàn tất.",
+        )
     t0 = time.perf_counter()
     req_id = str(uuid.uuid4())
     pipeline = getattr(request.app.state, "pipeline", None)
@@ -99,9 +105,13 @@ def execute_search(req: SearchRequest, request: Request) -> SearchResponse:
 
     if pipeline is not None:
         warnings.append("Snapshot provenance and frame timestamp mappings are not verified by this endpoint.")
-        # Single Source of Truth pipeline execution
-        parser = RuleBasedQueryParser()
-        query_graph = parser.parse(req.query)
+        # Single Source of Truth pipeline execution (use LLM decomposer when active, hitting cache inside pipeline)
+        decomposer = getattr(pipeline, "query_decomposer", None)
+        if decomposer is not None and hasattr(decomposer, "decompose") and req.mode == "accurate":
+            query_graph = decomposer.decompose(req.query, mode=req.mode).query_graph
+        else:
+            parser = RuleBasedQueryParser()
+            query_graph = parser.parse(req.query)
         query_graph_dict = query_graph.to_dict()
         parser_status = query_graph.parser.status
 
@@ -236,6 +246,12 @@ def execute_search(req: SearchRequest, request: Request) -> SearchResponse:
 def execute_similar_search(req: SimilarSearchRequest, request: Request) -> SearchResponse:
     """Find visually & temporally similar scenes across corpus using SigLIP2 + VideoPrism."""
     import numpy as np
+    st = getattr(request.app.state, "startup_state", None)
+    if st is not None and getattr(st, "status", "ready") == "loading":
+        raise HTTPException(
+            status_code=503,
+            detail=f"Hệ thống đang nạp mô hình ({getattr(st, 'current_stage', None) or 'initializing'}). Vui lòng chờ hoàn tất.",
+        )
     t0 = time.perf_counter()
     req_id = str(uuid.uuid4())
     pipeline = getattr(request.app.state, "pipeline", None)
