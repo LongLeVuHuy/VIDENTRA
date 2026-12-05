@@ -2,6 +2,8 @@
 import csv
 import io
 import json
+import math
+import re
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -18,12 +20,36 @@ class ExportRequest(BaseModel):
     snapshot_id: str = Field(default="corpus_current")
 
 
+_SAFE_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
 def _safe_escape_csv_cell(value: Any) -> str:
     """Escape spreadsheet formula triggers (=, +, -, @) to prevent injection."""
     s = str(value) if value is not None else ""
     if s and s[0] in ("=", "+", "-", "@"):
         return "'" + s
     return s
+
+
+def _safe_escape_video_id_csv(value: Any) -> str:
+    """Keep canonical video IDs (including hyphen-prefixed YouTube IDs) unescaped while guarding formulas."""
+    s = str(value).strip() if value is not None else ""
+    if s and _SAFE_VIDEO_ID_RE.fullmatch(s):
+        return s
+    return _safe_escape_csv_cell(s)
+
+
+def _normalize_frame_index(value: Any) -> int:
+    """Coerce a frame index to a clean non-negative integer."""
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(num):
+        return 0
+    return max(0, int(round(num)))
 
 
 @router.post("/exports")
@@ -38,7 +64,7 @@ def export_results(req: ExportRequest):
         }
         return JSONResponse(content=data)
 
-    if fmt not in ("csv", "aic_kis", "aic_trake", "vbs_csv"):
+    if fmt not in ("csv", "aic_kis", "answer", "aic_trake", "vbs_csv"):
         raise HTTPException(status_code=400, detail=f"Unsupported export format: {req.format}")
 
     output = io.StringIO()
@@ -62,7 +88,7 @@ def export_results(req: ExportRequest):
                     rep_f = item.get("start_original_frame_index", 0)
                 frame_cells = [rep_f]
             writer.writerow([
-                _safe_escape_csv_cell(item.get("video_id")),
+                _safe_escape_video_id_csv(item.get("video_id")),
                 *(_safe_escape_csv_cell(fc) for fc in frame_cells),
             ])
         return Response(
@@ -71,7 +97,7 @@ def export_results(req: ExportRequest):
             headers={"Content-Disposition": 'attachment; filename="videntra_aic_trake.csv"'},
         )
 
-    if fmt == "aic_kis":
+    if fmt in ("aic_kis", "answer"):
         seen_vids: set[str] = set()
         emitted = 0
         for item in req.results:
@@ -83,16 +109,17 @@ def export_results(req: ExportRequest):
             if frame_idx is None:
                 frame_idx = item.get("start_original_frame_index", 0)
             writer.writerow([
-                _safe_escape_csv_cell(vid),
-                _safe_escape_csv_cell(frame_idx),
+                _safe_escape_video_id_csv(vid),
+                _normalize_frame_index(frame_idx),
             ])
             emitted += 1
             if emitted >= 100:
                 break
+        filename = "videntra_answer.csv" if fmt == "answer" else "videntra_aic_kis.csv"
         return Response(
             content=output.getvalue(),
             media_type="text/csv",
-            headers={"Content-Disposition": 'attachment; filename="videntra_aic_kis.csv"'},
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
 
     if fmt == "vbs_csv":
@@ -108,7 +135,7 @@ def export_results(req: ExportRequest):
             if frame_idx is None:
                 frame_idx = item.get("start_original_frame_index", 0)
             writer.writerow([
-                _safe_escape_csv_cell(item.get("video_id")),
+                _safe_escape_video_id_csv(item.get("video_id")),
                 _safe_escape_csv_cell(st_ms),
                 _safe_escape_csv_cell(et_ms),
                 _safe_escape_csv_cell(frame_idx),

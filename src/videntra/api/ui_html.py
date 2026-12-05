@@ -590,11 +590,11 @@ UI_HTML = r"""<!DOCTYPE html>
         </div>
       </div>
       <div class="header-actions">
-        <button id="exportTrakeBtn" class="btn btn-accent-green btn-sm" onclick="exportData('aic_trake')">
+        <button id="exportAicKisBtn" class="btn btn-accent-green btn-sm" onclick="exportData('aic_kis')">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-          Export AIC TRAKE
+          Export Đáp Án (video_id, frame_index)
         </button>
-        <button id="exportAicKisBtn" class="btn btn-secondary btn-sm" onclick="exportData('aic_kis')">Export AIC KIS (Top-100)</button>
+        <button id="exportTrakeBtn" class="btn btn-secondary btn-sm" onclick="exportData('aic_trake')">Export AIC TRAKE</button>
         <button class="btn btn-secondary btn-sm" onclick="exportData('vbs_csv')">Export VBS CSV</button>
         <button class="btn btn-secondary btn-sm" onclick="exportData('csv')">Export CSV</button>
         <button class="btn btn-secondary btn-sm" onclick="exportData('json')">Export JSON</button>
@@ -736,8 +736,8 @@ UI_HTML = r"""<!DOCTYPE html>
       <div class="shortlist-header">
         <div><strong style="color:#FBBF24;">Shortlist Đã Ghim (<span id="shortlistCount">0</span>)</strong> <span style="color:var(--text-muted);">• Nhấn phím <span class="kbd">P</span> hoặc nút Ghim để chọn ứng viên nộp bài</span></div>
         <div style="display:flex; gap:6px; flex-wrap:wrap;">
-          <button class="btn btn-accent-green btn-sm" onclick="exportPinned('aic_trake')">Export Pinned TRAKE</button>
-          <button class="btn btn-secondary btn-sm" onclick="exportPinned('aic_kis')">Export Pinned KIS</button>
+          <button class="btn btn-accent-green btn-sm" onclick="exportPinned('aic_kis')">Export Đáp Án Đã Ghim (video_id, frame_index)</button>
+          <button class="btn btn-secondary btn-sm" onclick="exportPinned('aic_trake')">Export Pinned TRAKE</button>
           <button class="btn btn-secondary btn-sm" onclick="clearShortlist()">Xóa hết</button>
         </div>
       </div>

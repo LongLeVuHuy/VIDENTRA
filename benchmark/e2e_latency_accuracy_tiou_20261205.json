@@ -1,0 +1,173 @@
+{
+  "date": "2026-12-05",
+  "hardware": "NVIDIA GeForce RTX 3060 Laptop GPU (6 GB VRAM), 32 GB RAM",
+  "split": "Tune (200 ActivityNet Captions queries / 869 events trên 220 local indexed videos, Zero Leakage)",
+  "configs": {
+    "v3_span2d_prod": {
+      "label": "vpg_sota_v3_span2d_lgbm",
+      "method_vi": "SigLIP2 + Multi-Backbone + LightGBM LambdaRank + Grounder v3 Span2D (Mặc định Serve, VLM tắt)",
+      "corpus": {
+        "total_indexed_videos": 220,
+        "activitynet_queries": 200,
+        "youcook2_queries": 20,
+        "split_source": "work\\activitynet_videocomp_20261124\\splits\\tune_manifest.json"
+      },
+      "num_queries": 200,
+      "num_events": 869,
+      "latency": {
+        "median_ms": 437.02,
+        "mean_ms": 441.67,
+        "iqr_ms": 29.42,
+        "p95_ms": 491.45,
+        "p99_ms": 556.79,
+        "non_neural_median_ms": 419.51,
+        "non_neural_mean_ms": 424.99,
+        "peak_vram_allocated_mb": 1180.59,
+        "peak_vram_reserved_mb": 2688.0,
+        "peak_rss_mb": 6374.8
+      },
+      "accuracy": {
+        "stage1_hit_at_1": 0.85,
+        "video_hit_at_1": 0.905,
+        "video_hit_at_1_ci95": [
+          0.86,
+          0.94
+        ],
+        "video_hit_at_5": 0.985,
+        "video_hit_at_10": 0.995,
+        "video_recall_at_20": 0.995,
+        "mrr_at_20": 0.9433,
+        "ndcg_at_10": 0.9563
+      },
+      "tiou": {
+        "e2e_mean_tiou": 0.522249,
+        "e2e_mean_tiou_on_hit1": 0.567293,
+        "given_video_mean_tiou": 0.569979,
+        "e2e_per_event_tiou_03": 0.700806,
+        "e2e_per_event_tiou_05": 0.566168,
+        "e2e_per_event_tiou_07": 0.378596,
+        "gv_per_event_tiou_03": 0.761795,
+        "gv_per_event_tiou_05": 0.617952,
+        "gv_per_event_tiou_07": 0.422325,
+        "e2e_full_chain_hit1_03": 0.48,
+        "e2e_full_chain_hit1_05": 0.27,
+        "e2e_full_chain_hit1_07": 0.095,
+        "e2e_full_chain_hit5_05": 0.29,
+        "gv_full_chain_hit1_03": 0.525,
+        "gv_full_chain_hit1_05": 0.295,
+        "gv_full_chain_hit1_07": 0.115,
+        "by_chain_length_05": {
+          "2": {
+            "queries": 1,
+            "full_chain_hit_at_1": 0.0,
+            "events": 2,
+            "per_event_tiou_05_rate": 0.0
+          },
+          "3": {
+            "queries": 86,
+            "full_chain_hit_at_1": 0.44186,
+            "events": 258,
+            "per_event_tiou_05_rate": 0.674419
+          },
+          ">=4": {
+            "queries": 113,
+            "full_chain_hit_at_1": 0.141593,
+            "events": 609,
+            "per_event_tiou_05_rate": 0.522167
+          }
+        }
+      },
+      "token_length_stats": {
+        "mean_tokens": 64.28,
+        "max_tokens": 275,
+        "gt_64_tokens_count": 77,
+        "gt_64_tokens_rate": 0.385,
+        "hit_at_1_le_64": 0.8862,
+        "hit_at_1_gt_64": 0.9351
+      }
+    },
+    "v4_rl_champion": {
+      "label": "vpg_sota_v4_rl_lgbm",
+      "method_vi": "SigLIP2 + Multi-Backbone + LightGBM LambdaRank + Grounder v4 RL (VLM tắt)",
+      "corpus": {
+        "total_indexed_videos": 220,
+        "activitynet_queries": 200,
+        "youcook2_queries": 20,
+        "split_source": "work\\activitynet_videocomp_20261124\\splits\\tune_manifest.json"
+      },
+      "num_queries": 200,
+      "num_events": 869,
+      "latency": {
+        "median_ms": 385.99,
+        "mean_ms": 388.15,
+        "iqr_ms": 17.94,
+        "p95_ms": 422.68,
+        "p99_ms": 452.9,
+        "non_neural_median_ms": 368.86,
+        "non_neural_mean_ms": 370.68,
+        "peak_vram_allocated_mb": 851.02,
+        "peak_vram_reserved_mb": 1062.0,
+        "peak_rss_mb": 6347.1
+      },
+      "accuracy": {
+        "stage1_hit_at_1": 0.85,
+        "video_hit_at_1": 0.925,
+        "video_hit_at_1_ci95": [
+          0.885,
+          0.9551
+        ],
+        "video_hit_at_5": 0.99,
+        "video_hit_at_10": 0.995,
+        "video_recall_at_20": 0.995,
+        "mrr_at_20": 0.9553,
+        "ndcg_at_10": 0.9654
+      },
+      "tiou": {
+        "e2e_mean_tiou": 0.526567,
+        "e2e_mean_tiou_on_hit1": 0.561456,
+        "given_video_mean_tiou": 0.56545,
+        "e2e_per_event_tiou_03": 0.724971,
+        "e2e_per_event_tiou_05": 0.567319,
+        "e2e_per_event_tiou_07": 0.368239,
+        "gv_per_event_tiou_03": 0.774453,
+        "gv_per_event_tiou_05": 0.609896,
+        "gv_per_event_tiou_07": 0.405063,
+        "e2e_full_chain_hit1_03": 0.5,
+        "e2e_full_chain_hit1_05": 0.29,
+        "e2e_full_chain_hit1_07": 0.105,
+        "e2e_full_chain_hit5_05": 0.315,
+        "gv_full_chain_hit1_03": 0.545,
+        "gv_full_chain_hit1_05": 0.32,
+        "gv_full_chain_hit1_07": 0.13,
+        "by_chain_length_05": {
+          "2": {
+            "queries": 1,
+            "full_chain_hit_at_1": 0.0,
+            "events": 2,
+            "per_event_tiou_05_rate": 0.0
+          },
+          "3": {
+            "queries": 86,
+            "full_chain_hit_at_1": 0.488372,
+            "events": 258,
+            "per_event_tiou_05_rate": 0.686047
+          },
+          ">=4": {
+            "queries": 113,
+            "full_chain_hit_at_1": 0.141593,
+            "events": 609,
+            "per_event_tiou_05_rate": 0.518883
+          }
+        }
+      },
+      "token_length_stats": {
+        "mean_tokens": 64.28,
+        "max_tokens": 275,
+        "gt_64_tokens_count": 77,
+        "gt_64_tokens_rate": 0.385,
+        "hit_at_1_le_64": 0.9106,
+        "hit_at_1_gt_64": 0.9481
+      }
+    }
+  }
+}

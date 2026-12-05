@@ -102,3 +102,48 @@ def test_search_request_allows_top_100_and_aic_kis_export_deduplicates_top_100()
     assert lines[2] == "vid_002,102"  # keeps first/highest-rank representative frame
     vids = [ln.split(",")[0] for ln in lines]
     assert len(vids) == len(set(vids)) == 100
+
+
+def test_aic_kis_and_answer_export_strict_video_id_frame_index_without_corrupting_hyphen_ids() -> None:
+    import csv
+    import io
+
+    app = create_app(snapshot_id="aic_strict_test")
+    client = TestClient(app)
+
+    rows = [
+        {"video_id": "-4VuHlphgL4", "representative_original_frame_index": 458.4},
+        {"video_id": "-XCESzrIWXA", "start_original_frame_index": -5},
+        {"video_id": "=cmd|'bad'", "representative_original_frame_index": 25},
+        {"video_id": "+1+1", "representative_original_frame_index": 12},
+        {"video_id": "@SUM(1+2)", "representative_original_frame_index": 34},
+        {"video_id": "-1+1", "representative_original_frame_index": 56},
+        {"video_id": "-cmd|'calc'", "representative_original_frame_index": 78},
+    ]
+
+    for fmt, expected_fn in (("aic_kis", "videntra_aic_kis.csv"), ("answer", "videntra_answer.csv")):
+        resp = client.post("/v1/exports", json={"results": rows, "format": fmt})
+        assert resp.status_code == 200
+        assert expected_fn in resp.headers.get("content-disposition", "")
+        lines = [ln.strip() for ln in resp.text.splitlines() if ln.strip()]
+        assert lines == [
+            "-4VuHlphgL4,458",
+            "-XCESzrIWXA,0",
+            "'=cmd|'bad',25",
+            "'+1+1,12",
+            "'@SUM(1+2),34",
+            "'-1+1,56",
+            "'-cmd|'calc',78",
+        ]
+        parsed = list(csv.reader(io.StringIO(resp.text)))
+        assert all(len(row) == 2 for row in parsed)
+
+
+def test_ui_promotes_strict_answer_export_as_primary_button() -> None:
+    from videntra.api.ui_html import render_ui_html
+
+    html = render_ui_html()
+    assert 'id="exportAicKisBtn" class="btn btn-accent-green btn-sm" onclick="exportData(\'aic_kis\')"' in html
+    assert "Export Đáp Án (video_id, frame_index)" in html
+    assert 'id="exportTrakeBtn" class="btn btn-secondary btn-sm" onclick="exportData(\'aic_trake\')"' in html
+    assert "Export Đáp Án Đã Ghim (video_id, frame_index)" in html
