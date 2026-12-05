@@ -312,7 +312,7 @@ pip install --no-build-isolation --no-deps -e .
 .\.venv\Scripts\python.exe -B -m videntra dataset verify
 .\.venv\Scripts\python.exe -B -m pytest -q
 
-# Mặc định chạy chế độ VLM-free tốc độ cao: LightGBM LambdaRank + Dịch VI→EN (Opus-MT Apache-2.0) + Query Chunking LLM (Qwen2.5-1.5B NF4) + vpg_sota_v3_span2d (48f/128f) + Sig400 CUDA (không nạp VLM 3B):
+# Mặc định chạy chế độ VLM-free tốc độ cao & chính xác nhất: LightGBM LambdaRank + Dịch VI→EN (Opus-MT Apache-2.0) + Query Chunking LLM (Qwen2.5-1.5B NF4) + Grounder vpg_sota_v4/rl (48f/128f, span2d=off) + Sig400 CUDA (không nạp VLM 3B):
 .\.venv\Scripts\python.exe -B -m videntra serve --backend unified --host 127.0.0.1 --port 8000
 
 # Tùy chọn chuyển chế độ Fast Reranker (`training_free` / `off`) hoặc mô hình dịch (`qwen_llm` / `vinai_v2` / `off`):
@@ -322,8 +322,8 @@ pip install --no-build-isolation --no-deps -e .
 .\.venv\Scripts\python.exe -B -m videntra serve --backend unified --vlm-rerank --host 127.0.0.1 --port 8000
 .\.venv\Scripts\python.exe -B -m videntra serve --backend unified --no-preload-all --rules-only --host 127.0.0.1 --port 8000
 
-# Tùy chọn chạy với vpg_sota_v4 RL (mạnh cho chuỗi dài K>=4) + Seed-Consensus Multi-Scale Fusion 48f+128f:
-.\.venv\Scripts\python.exe -B -m videntra serve --backend unified --grounder-dir work/activitynet_videocomp_20261124/vpg_sota_v4/rl --coarse-to-fine-top-k 5 --c2f-multiscale-fusion --llm-quant auto --host 127.0.0.1 --port 8000
+# Tùy chọn chạy với Grounder v3 Span2D (`gated`) hoặc Seed-Consensus Multi-Scale Fusion 48f+128f:
+.\.venv\Scripts\python.exe -B -m videntra serve --backend unified --grounder-dir work/activitynet_videocomp_20261124/vpg_sota_v3_span2d --span2d-mode gated --coarse-to-fine-top-k 5 --host 127.0.0.1 --port 8000
 ```
 
 ### Huấn luyện & Chạy Benchmark Local RTX 3060 6GB

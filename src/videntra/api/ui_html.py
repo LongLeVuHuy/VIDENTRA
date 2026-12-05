@@ -11,21 +11,22 @@ UI_HTML = r"""<!DOCTYPE html>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
     :root {
-      --bg: #0F172A;
-      --bg-elev: #151E31;
-      --card: #1B2336;
-      --muted-surface: #272F42;
-      --primary: #38BDF8;
-      --primary-hover: #0EA5E9;
-      --secondary: #22C55E;
-      --warn: #F59E0B;
-      --danger: #EF4444;
-      --purple: #A855F7;
-      --text: #F8FAFC;
-      --text-muted: #94A3B8;
-      --border: #334155;
-      --border-strong: #475569;
-      --grid-cols: 3;
+      --bg: #FFFFFF;
+      --bg-elev: #F8FAFC;
+      --card: #FFFFFF;
+      --muted-surface: #F1F5F9;
+      --primary: #2563EB;
+      --primary-hover: #1D4ED8;
+      --secondary: #059669;
+      --secondary-hover: #047857;
+      --warn: #D97706;
+      --danger: #DC2626;
+      --purple: #7C3AED;
+      --text: #0F172A;
+      --text-muted: #475569;
+      --border: #E2E8F0;
+      --border-strong: #CBD5E1;
+      --grid-cols: 4;
       --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
@@ -35,8 +36,8 @@ UI_HTML = r"""<!DOCTYPE html>
       background: var(--bg);
       color: var(--text);
       font-family: var(--font-sans);
-      padding: 18px 22px 48px;
-      line-height: 1.5;
+      padding: 12px 18px 40px;
+      line-height: 1.45;
       font-size: 14px;
     }
     @media (prefers-reduced-motion: reduce) {
@@ -45,118 +46,148 @@ UI_HTML = r"""<!DOCTYPE html>
         transition-duration: 0.01ms !important;
       }
     }
-    .container { max-width: 1460px; margin: 0 auto; }
+    .container { max-width: 1520px; margin: 0 auto; }
 
-    /* Header & Telemetry Strip */
-    .header {
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      margin-bottom: 14px;
+    /* Sticky Competition Command Bar */
+    .top-bar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(255, 255, 255, 0.96);
+      backdrop-filter: blur(8px);
       border-bottom: 1px solid var(--border);
-      padding-bottom: 12px;
-      gap: 14px;
+      padding: 10px 0 12px;
+      margin-bottom: 12px;
+    }
+    .command-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
       flex-wrap: wrap;
     }
-    .brand-row { display: flex; align-items: center; gap: 10px; }
+    .brand-row { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
     .brand-icon {
-      width: 34px; height: 34px; border-radius: 8px;
-      background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(34, 197, 94, 0.18));
-      border: 1px solid rgba(56, 189, 248, 0.45);
+      width: 30px; height: 30px; border-radius: 7px;
+      background: #EFF6FF;
+      border: 1px solid #BFDBFE;
       display: inline-flex; align-items: center; justify-content: center;
       color: var(--primary); flex-shrink: 0;
     }
-    .header h1 {
-      font-size: 20px; font-weight: 700; letter-spacing: 0.5px; color: var(--text);
-      display: flex; align-items: center; gap: 8px;
+    .brand-name {
+      font-size: 16px; font-weight: 700; letter-spacing: 0.2px; color: var(--text);
+      display: flex; align-items: center; gap: 6px; white-space: nowrap;
     }
-    .brand-tag {
-      font-family: var(--font-mono); font-size: 11px; font-weight: 600;
-      padding: 2px 7px; border-radius: 4px;
-      background: rgba(56, 189, 248, 0.14); color: var(--primary);
-      border: 1px solid rgba(56, 189, 248, 0.35);
-    }
-    .subtitle { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
-    .header-actions { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
-
-    .health-strip {
-      display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
-      margin-bottom: 14px; padding: 8px 12px; border-radius: 8px;
-      background: var(--bg-elev); border: 1px solid var(--border);
-      font-size: 12px; font-family: var(--font-mono);
-    }
-    .health-pill {
+    .status-badge-mini {
       display: inline-flex; align-items: center; gap: 5px;
-      padding: 3px 8px; border-radius: 5px;
-      background: var(--muted-surface); border: 1px solid var(--border);
-      color: var(--text);
+      padding: 3px 8px; border-radius: 999px;
+      background: var(--bg-elev); border: 1px solid var(--border);
+      font-family: var(--font-mono); font-size: 11px; color: var(--text-muted);
+      white-space: nowrap;
     }
-    .health-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); }
-    .health-dot.ok { background: var(--secondary); box-shadow: 0 0 8px rgba(34, 197, 94, 0.6); }
+    .health-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); flex-shrink: 0; }
+    .health-dot.ok { background: var(--secondary); }
     .health-dot.warn { background: var(--warn); }
     .health-dot.err { background: var(--danger); }
 
-    /* Search & Controls */
-    .search-panel {
-      background: var(--card); border: 1px solid var(--border);
-      border-radius: 10px; padding: 14px 16px; margin-bottom: 14px;
-    }
-    .query-box { display: flex; gap: 10px; margin-bottom: 10px; align-items: stretch; }
+    .query-box { display: flex; gap: 8px; align-items: center; flex: 1; min-width: 280px; }
     .query-input-wrap { position: relative; flex: 1; display: flex; align-items: center; }
     .query-input-icon {
-      position: absolute; left: 12px; color: var(--text-muted); pointer-events: none;
+      position: absolute; left: 11px; color: var(--text-muted); pointer-events: none;
       display: inline-flex; align-items: center;
     }
     .query-input {
-      width: 100%; background: #0B1120; border: 1px solid var(--border-strong);
-      border-radius: 7px; padding: 10px 44px 10px 36px;
+      width: 100%; background: #FFFFFF; border: 1px solid var(--border-strong);
+      border-radius: 8px; padding: 9px 40px 9px 34px;
       color: var(--text); font-size: 14px; font-family: var(--font-sans); outline: none;
-      transition: border-color 0.15s ease;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
     }
-    .query-input:focus { border-color: var(--primary); }
+    .query-input:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12); }
     .query-slash-hint {
-      position: absolute; right: 10px; font-family: var(--font-mono); font-size: 11px;
+      position: absolute; right: 9px; font-family: var(--font-mono); font-size: 11px;
       color: var(--text-muted); background: var(--muted-surface); border: 1px solid var(--border);
       border-radius: 4px; padding: 1px 6px; pointer-events: none;
     }
+    .quick-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 
     .btn {
-      background: var(--primary); color: #081226; border: none; border-radius: 7px;
+      background: var(--primary); color: #FFFFFF; border: 1px solid var(--primary); border-radius: 7px;
       padding: 8px 14px; font-weight: 600; font-size: 13px; font-family: var(--font-sans);
       cursor: pointer; transition: background 0.15s ease, border-color 0.15s ease;
       display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
     }
-    .btn:hover:not(:disabled) { background: var(--primary-hover); }
+    .btn:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
     .btn:disabled { opacity: 0.55; cursor: not-allowed; }
-    .btn-accent-green { background: rgba(34, 197, 94, 0.16); color: #4ADE80; border: 1px solid rgba(34, 197, 94, 0.45); }
-    .btn-accent-green:hover:not(:disabled) { background: rgba(34, 197, 94, 0.28); }
-    .btn-secondary { background: var(--muted-surface); color: var(--text); border: 1px solid var(--border-strong); }
-    .btn-secondary:hover:not(:disabled) { background: #323B54; border-color: #64748B; }
-    .btn-sm { padding: 5px 10px; font-size: 12px; }
-    .btn-pin.pinned { background: rgba(245, 158, 11, 0.2); border-color: var(--warn); color: #FBBF24; }
+    .btn-accent-green { background: var(--secondary); color: #FFFFFF; border: 1px solid var(--secondary); }
+    .btn-accent-green:hover:not(:disabled) { background: var(--secondary-hover); border-color: var(--secondary-hover); }
+    .btn-secondary { background: #FFFFFF; color: var(--text); border: 1px solid var(--border-strong); }
+    .btn-secondary:hover:not(:disabled) { background: var(--muted-surface); border-color: #94A3B8; }
+    .btn-sm { padding: 6px 10px; font-size: 12px; }
+    .btn-xs { padding: 4px 8px; font-size: 11px; }
+    .btn-pin.pinned { background: #FEF3C7; border-color: #F59E0B; color: #92400E; }
+
+    /* Collapsible Advanced Drawer */
+    .options-drawer { margin-top: 8px; }
+    .options-summary {
+      list-style: none;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 6px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      user-select: none;
+    }
+    .options-summary::-webkit-details-marker { display: none; }
+    .options-summary:hover { border-color: var(--border-strong); color: var(--text); }
+    .options-drawer-wrap { position: relative; }
+    .options-panel {
+      margin-top: 8px;
+      padding: 12px 14px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .health-strip {
+      display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+      font-size: 11px; font-family: var(--font-mono);
+    }
+    .health-pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 8px; border-radius: 5px;
+      background: #FFFFFF; border: 1px solid var(--border);
+      color: var(--text-muted);
+    }
 
     .quick-samples {
       display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
-      margin-bottom: 10px; font-size: 12px;
+      font-size: 12px;
     }
     .quick-sample-label { color: var(--text-muted); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px; }
     .sample-pill {
-      background: var(--bg-elev); color: #CBD5E1; border: 1px solid var(--border);
+      background: #FFFFFF; color: var(--text-muted); border: 1px solid var(--border-strong);
       border-radius: 14px; padding: 3px 10px; font-size: 11px; cursor: pointer;
-      max-width: 310px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
       transition: border-color 0.15s ease, color 0.15s ease;
     }
-    .sample-pill:hover { border-color: var(--primary); color: var(--text); }
+    .sample-pill:hover { border-color: var(--primary); color: var(--primary); }
 
     .controls {
       display: flex; gap: 12px; flex-wrap: wrap; align-items: center;
       font-size: 12px; color: var(--text-muted);
-      padding-top: 8px; border-top: 1px solid rgba(51, 65, 85, 0.6);
     }
-    .control-item { display: flex; align-items: center; gap: 6px; }
+    .control-item { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); }
     .select-ctl, .input-ctl {
-      background: #0B1120; color: var(--text); border: 1px solid var(--border-strong);
-      border-radius: 5px; padding: 5px 8px; font-size: 12px; font-family: var(--font-sans); outline: none;
+      background: #FFFFFF; color: var(--text); border: 1px solid var(--border-strong);
+      border-radius: 6px; padding: 6px 8px; font-size: 12px; font-family: var(--font-sans); outline: none;
     }
     .select-ctl:focus, .input-ctl:focus { border-color: var(--primary); }
     .checkbox-ctl {
@@ -165,7 +196,7 @@ UI_HTML = r"""<!DOCTYPE html>
     .checkbox-ctl input { accent-color: var(--primary); width: 14px; height: 14px; cursor: pointer; }
 
     .segmented {
-      display: inline-flex; background: #0B1120; border: 1px solid var(--border-strong);
+      display: inline-flex; background: #FFFFFF; border: 1px solid var(--border-strong);
       border-radius: 6px; padding: 2px; gap: 2px;
     }
     .seg-btn {
@@ -173,81 +204,93 @@ UI_HTML = r"""<!DOCTYPE html>
       padding: 3px 8px; font-size: 11px; font-weight: 600; cursor: pointer;
       font-family: var(--font-mono);
     }
-    .seg-btn.active { background: var(--primary); color: #081226; }
+    .seg-btn.active { background: var(--primary); color: #FFFFFF; }
 
     /* Banners */
     .banner {
-      padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; font-size: 13px;
+      padding: 8px 12px; border-radius: 8px; margin-bottom: 10px; font-size: 13px;
       display: none; align-items: center; gap: 10px; border: 1px solid;
     }
-    .banner-loading { background: rgba(56, 189, 248, 0.12); border-color: rgba(56, 189, 248, 0.4); color: var(--primary); }
-    .banner-error { background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.4); color: #FCA5A5; }
-    .banner-degraded { background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.4); color: #FCD34D; display: none; }
+    .banner-loading { background: #EFF6FF; border-color: #BFDBFE; color: #1D4ED8; }
+    .banner-error { background: #FEF2F2; border-color: #FECACA; color: #B91C1C; }
+    .banner-degraded { background: #FFFBEB; border-color: #FDE68A; color: #92400E; display: none; }
+    .banner-translation {
+      background: #EFF6FF; border-color: #BFDBFE; color: #1E40AF;
+      display: none; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+    }
     .spinner {
-      width: 15px; height: 15px; border: 2px solid var(--primary);
+      width: 14px; height: 14px; border: 2px solid var(--primary);
       border-top-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite;
     }
     @keyframes spin { to { transform: rotate(360deg); } }
 
-    /* QueryGraph & Shortlist */
+    /* QueryGraph & Shortlist & Feedback */
     .graph-panel {
-      background: var(--card); border: 1px solid var(--border);
-      border-radius: 10px; padding: 12px 16px; margin-bottom: 12px; display: none;
+      background: var(--bg-elev); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 12px; margin-bottom: 10px; display: none; font-size: 12px;
     }
     .graph-title {
-      font-size: 12px; font-weight: 600; color: var(--primary); margin-bottom: 8px;
+      font-size: 12px; font-weight: 600; color: var(--primary); margin-bottom: 6px;
       display: flex; justify-content: space-between; align-items: center;
     }
     .chip {
-      display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px;
+      display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px;
       border-radius: 12px; font-size: 11px; margin: 2px 4px 2px 0; border: 1px solid;
     }
-    .chip-entity { background: rgba(56, 189, 248, 0.12); border-color: rgba(56, 189, 248, 0.35); color: #7DD3FC; }
-    .chip-pred { background: rgba(168, 85, 247, 0.14); border-color: rgba(168, 85, 247, 0.38); color: #D8B4FE; }
-    .chip-logic { background: rgba(34, 197, 94, 0.12); border-color: rgba(34, 197, 94, 0.35); color: #86EFAC; }
+    .chip-entity { background: #EFF6FF; border-color: #BFDBFE; color: #1D4ED8; }
+    .chip-pred { background: #F5F3FF; border-color: #DDD6FE; color: #6D28D9; }
+    .chip-logic { background: #ECFDF5; border-color: #A7F3D0; color: #047857; }
     .chip-btn { cursor: pointer; }
-    .chip-btn:hover { filter: brightness(1.15); }
+    .chip-btn:hover { filter: brightness(0.95); }
 
     .shortlist-tray {
-      background: var(--bg-elev); border: 1px solid rgba(245, 158, 11, 0.38);
-      border-radius: 10px; padding: 10px 14px; margin-bottom: 12px; display: none;
+      background: #FFFBEB; border: 1px solid #FCD34D;
+      border-radius: 8px; padding: 9px 12px; margin-bottom: 10px; display: none;
     }
     .shortlist-header {
       display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
-      margin-bottom: 8px; font-size: 12px;
+      margin-bottom: 6px; font-size: 12px;
     }
     .shortlist-chips { display: flex; flex-wrap: wrap; gap: 6px; }
     .pinned-chip {
-      display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px;
-      background: var(--card); border: 1px solid var(--border-strong); border-radius: 6px;
+      display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px;
+      background: #FFFFFF; border: 1px solid var(--border-strong); border-radius: 6px;
       font-family: var(--font-mono); font-size: 11px; color: var(--text); cursor: pointer;
     }
     .pinned-chip:hover { border-color: var(--primary); }
 
+    .feedback-tray {
+      background: #EFF6FF; border: 1px solid #BFDBFE;
+      border-radius: 8px; padding: 8px 12px; margin-bottom: 10px; display: none;
+      justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12px;
+    }
+    .btn-rf-pos.active { background: #DCFCE7; border-color: #16A34A; color: #166534; }
+    .btn-rf-neg.active { background: #FEE2E2; border-color: #DC2626; color: #991B1B; }
+
     /* Meta & Live Latency Breakdown */
     .meta-bar {
       display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
-      gap: 8px; margin-bottom: 8px; font-size: 13px; color: var(--text-muted);
+      gap: 8px; margin-bottom: 8px; font-size: 12.5px; color: var(--text-muted);
     }
     .latency-bar {
       display: none; flex-wrap: wrap; align-items: center; gap: 8px;
-      margin-bottom: 14px; padding: 8px 12px; border-radius: 8px;
+      margin-bottom: 10px; padding: 6px 10px; border-radius: 7px;
       background: var(--bg-elev); border: 1px solid var(--border);
       font-family: var(--font-mono); font-size: 11px;
     }
     .lat-track {
-      flex: 1; min-width: 180px; height: 8px; border-radius: 99px;
-      background: #0B1120; overflow: hidden; display: flex;
+      flex: 1; min-width: 160px; height: 6px; border-radius: 99px;
+      background: var(--border); overflow: hidden; display: flex;
     }
     .lat-seg { height: 100%; }
     .lat-pills { display: flex; flex-wrap: wrap; gap: 8px; color: var(--text-muted); }
     .lat-pills strong { color: var(--text); }
 
-    /* Results Grid */
+    /* High-Speed Keyframe Grid */
     .grid {
       display: grid;
       grid-template-columns: repeat(var(--grid-cols), minmax(0, 1fr));
-      gap: 14px;
+      gap: 12px;
     }
     .grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .grid.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -258,147 +301,127 @@ UI_HTML = r"""<!DOCTYPE html>
     @media (max-width: 560px) { .grid, .grid.cols-2, .grid.cols-3, .grid.cols-4, .grid.cols-5 { grid-template-columns: 1fr; } }
 
     .card {
-      background: var(--card); border: 1px solid var(--border); border-radius: 10px;
-      overflow: hidden; transition: border-color 0.15s ease, transform 0.15s ease;
+      background: var(--card); border: 1px solid var(--border); border-radius: 9px;
+      overflow: hidden; transition: border-color 0.15s ease, box-shadow 0.15s ease;
       display: flex; flex-direction: column;
     }
-    .card:hover { border-color: var(--primary); transform: translateY(-2px); }
+    .card:hover { border-color: var(--primary); box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08); }
     .thumb-wrap {
-      position: relative; background: #070B14; aspect-ratio: 16 / 9; cursor: pointer; overflow: hidden;
+      position: relative; background: #0F172A; aspect-ratio: 16 / 9; cursor: pointer; overflow: hidden;
     }
     .thumb { width: 100%; height: 100%; object-fit: cover; display: block; }
     .rank-shortcut-badge {
-      position: absolute; top: 7px; left: 7px;
-      background: rgba(15, 23, 42, 0.88); border: 1px solid rgba(56, 189, 248, 0.55);
-      color: var(--primary); font-family: var(--font-mono); font-size: 11px; font-weight: 700;
-      padding: 2px 6px; border-radius: 4px;
+      position: absolute; top: 6px; left: 6px;
+      background: rgba(255, 255, 255, 0.94); border: 1px solid #CBD5E1;
+      color: #0F172A; font-family: var(--font-mono); font-size: 11px; font-weight: 700;
+      padding: 1px 6px; border-radius: 4px;
+    }
+    .thumb-frame-pill {
+      position: absolute; top: 6px; right: 6px;
+      background: rgba(15, 23, 42, 0.78); color: #FFFFFF;
+      font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+      padding: 1px 6px; border-radius: 4px;
     }
     .thumb-time-pill {
-      position: absolute; bottom: 7px; right: 7px;
-      background: rgba(15, 23, 42, 0.88); color: var(--text);
-      font-family: var(--font-mono); font-size: 11px; padding: 2px 7px;
-      border-radius: 4px; border: 1px solid rgba(255,255,255,0.16);
+      position: absolute; bottom: 6px; right: 6px;
+      background: rgba(15, 23, 42, 0.78); color: #FFFFFF;
+      font-family: var(--font-mono); font-size: 10.5px; padding: 1px 6px;
+      border-radius: 4px;
     }
-    .card-body { padding: 11px 13px; flex: 1; display: flex; flex-direction: column; gap: 6px; }
+    .card-body { padding: 8px 10px 6px; flex: 1; display: flex; flex-direction: column; gap: 5px; }
+    .card-top-meta {
+      display: flex; justify-content: space-between; align-items: center; gap: 6px;
+    }
     .vid-title {
-      font-family: var(--font-mono); font-size: 13px; font-weight: 600; color: var(--primary);
+      font-family: var(--font-mono); font-size: 12.5px; font-weight: 600; color: var(--text);
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
-    .time-info { font-family: var(--font-mono); font-size: 12px; color: var(--text); }
-    .frame-info { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
-
-    /* Card Multi-Event E1..EK Timeline Bar */
-    .card-event-timeline {
-      margin-top: 2px; display: flex; flex-direction: column; gap: 4px;
+    .score-pill {
+      font-family: var(--font-mono); font-size: 11px; font-weight: 600; color: var(--primary);
+      white-space: nowrap;
     }
+
+    /* Compact Multi-Event Timeline Bar */
+    .card-event-timeline { display: flex; flex-direction: column; gap: 3px; }
     .card-tl-track {
-      position: relative; height: 7px; border-radius: 4px; background: #0B1120;
+      position: relative; height: 5px; border-radius: 4px; background: var(--muted-surface);
       border: 1px solid var(--border); overflow: hidden;
     }
-    .card-tl-seg {
-      position: absolute; top: 0; bottom: 0; border-radius: 2px; opacity: 0.92;
-    }
+    .card-tl-seg { position: absolute; top: 0; bottom: 0; border-radius: 2px; }
     .card-tl-legend { display: flex; flex-wrap: wrap; gap: 4px; }
     .ev-mini-pill {
-      font-family: var(--font-mono); font-size: 10px; padding: 1px 5px;
-      border-radius: 4px; background: #0B1120; border: 1px solid var(--border);
-      color: var(--text); display: inline-flex; align-items: center; gap: 4px;
+      font-family: var(--font-mono); font-size: 10px; padding: 0 4px;
+      border-radius: 3px; background: var(--bg-elev); border: 1px solid var(--border);
+      color: var(--text-muted); display: inline-flex; align-items: center; gap: 3px;
     }
-    .ev-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+    .ev-dot { width: 5px; height: 5px; border-radius: 50%; flex-shrink: 0; }
 
-    .score-badge { display: flex; justify-content: space-between; align-items: center; font-size: 11px; margin-top: 2px; }
-    .evidence-badges { display: flex; flex-wrap: wrap; gap: 4px; }
     .badge {
-      padding: 2px 7px; border-radius: 4px; font-weight: 600; font-size: 10px;
-      text-transform: uppercase; letter-spacing: 0.25px;
+      padding: 1px 6px; border-radius: 4px; font-weight: 600; font-size: 10px;
+      text-transform: uppercase; letter-spacing: 0.2px;
     }
-    .badge-supported { background: rgba(34, 197, 94, 0.18); color: #4ADE80; border: 1px solid rgba(34, 197, 94, 0.35); }
-    .badge-partial { background: rgba(245, 158, 11, 0.18); color: #FBBF24; border: 1px solid rgba(245, 158, 11, 0.35); }
-    .badge-contradicted { background: rgba(239, 68, 68, 0.18); color: #F87171; border: 1px solid rgba(239, 68, 68, 0.35); }
-    .badge-unknown { background: rgba(148, 163, 184, 0.16); color: #CBD5E1; border: 1px solid rgba(148, 163, 184, 0.3); }
-    .badge-ocr { background: rgba(56, 189, 248, 0.16); color: #7DD3FC; border: 1px solid rgba(56, 189, 248, 0.35); }
-    .badge-asr { background: rgba(168, 85, 247, 0.18); color: #D8B4FE; border: 1px solid rgba(168, 85, 247, 0.35); }
-    .badge-visual { background: rgba(34, 197, 94, 0.15); color: #86EFAC; border: 1px solid rgba(34, 197, 94, 0.35); }
+    .badge-supported { background: #DCFCE7; color: #166534; border: 1px solid #BBF7D0; }
+    .badge-partial { background: #FEF3C7; color: #92400E; border: 1px solid #FDE68A; }
+    .badge-contradicted { background: #FEE2E2; color: #991B1B; border: 1px solid #FECACA; }
+    .badge-unknown { background: var(--muted-surface); color: var(--text-muted); border: 1px solid var(--border); }
+    .badge-ocr { background: #EFF6FF; color: #1D4ED8; border: 1px solid #BFDBFE; }
+    .badge-asr { background: #F5F3FF; color: #6D28D9; border: 1px solid #DDD6FE; }
+    .badge-visual { background: #ECFDF5; color: #047857; border: 1px solid #A7F3D0; }
 
     .card-footer {
-      padding: 8px 13px; border-top: 1px solid var(--border);
-      display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap;
+      padding: 6px 10px 8px; border-top: 1px solid var(--border); background: var(--bg-elev);
+      display: flex; justify-content: space-between; align-items: center; gap: 4px; flex-wrap: wrap;
     }
 
-    /* Multi-Event Keyframe Strip & Interactive Feedback */
-    .card-kf-strip {
-      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; margin-top: 4px;
-    }
-    .card-kf-tile {
-      position: relative; aspect-ratio: 16 / 9; border-radius: 4px; overflow: hidden;
-      background: #070B14; border: 1px solid var(--border); cursor: pointer;
-    }
-    .card-kf-tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
-    .card-kf-tag {
-      position: absolute; bottom: 2px; left: 2px; font-family: var(--font-mono); font-size: 9px;
-      font-weight: 700; padding: 0 4px; border-radius: 3px; background: rgba(2, 6, 23, 0.86); color: #F8FAFC;
-    }
-    .banner-translation {
-      background: rgba(56, 189, 248, 0.10); border-color: rgba(56, 189, 248, 0.35); color: #BAE6FD;
-      display: none; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
-    }
-    .feedback-tray {
-      background: rgba(15, 23, 42, 0.92); border: 1px solid rgba(56, 189, 248, 0.35);
-      border-radius: 10px; padding: 9px 14px; margin-bottom: 12px; display: none;
-      justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12px;
-    }
-    .btn-rf-pos.active { background: rgba(34, 197, 94, 0.22); border-color: #22C55E; color: #86EFAC; }
-    .btn-rf-neg.active { background: rgba(239, 68, 68, 0.22); border-color: #EF4444; color: #FCA5A5; }
-
-    /* Modal Inspector (preserving required geometry selectors) */
+    /* Modal Inspector (light-mode clean + required geometry selectors) */
     .modal-overlay {
-      position: fixed; inset: 0; background: rgba(2, 6, 23, 0.88);
+      position: fixed; inset: 0; background: rgba(15, 23, 42, 0.55); backdrop-filter: blur(3px);
       display: none; justify-content: center; align-items: center; z-index: 1000; padding: 14px;
     }
     .modal {
-      background: var(--card); border: 1px solid var(--border-strong); border-radius: 12px;
-      width: 100%; max-width: 1280px; max-height: 94vh; display: flex; flex-direction: column; overflow: hidden;
-      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+      background: #FFFFFF; border: 1px solid var(--border-strong); border-radius: 12px;
+      width: 100%; max-width: 1240px; max-height: 94vh; display: flex; flex-direction: column; overflow: hidden;
+      box-shadow: 0 20px 50px rgba(15, 23, 42, 0.22);
     }
     .modal.theater { max-width: 98vw; max-height: 97vh; }
     .modal-header {
-      padding: 12px 18px; border-bottom: 1px solid var(--border);
-      display: flex; justify-content: space-between; align-items: center; gap: 12px;
+      padding: 10px 16px; border-bottom: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
       background: var(--bg-elev); flex-wrap: wrap; flex-shrink: 0; position: relative; z-index: 10;
     }
-    .modal-header-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-    .modal-body { padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
-    .inspector-layout { display: grid; grid-template-columns: 1fr; gap: 14px; align-items: start; }
+    .modal-header-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .modal-body { padding: 14px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+    .inspector-layout { display: grid; grid-template-columns: 1fr; gap: 12px; align-items: start; }
     .inspector-layout.split-view { grid-template-columns: minmax(0, 1.85fr) minmax(300px, 1fr); }
-    .inspector-primary { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-    .inspector-sidebar { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+    .inspector-primary { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .inspector-sidebar { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
     .video-container {
       position: relative; width: 100%; flex-shrink: 0; aspect-ratio: 16 / 9;
       min-height: 360px; max-height: 74vh; background: #000; border-radius: 8px;
-      overflow: hidden; border: 1px solid var(--border);
+      overflow: hidden; border: 1px solid var(--border-strong);
     }
     .modal.theater .video-container { min-height: 460px; max-height: 78vh; }
     video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
     .player-status {
       position: absolute; top: 10px; right: 10px;
-      background: rgba(15, 23, 42, 0.85); color: var(--text);
+      background: rgba(15, 23, 42, 0.85); color: #FFFFFF;
       font-size: 11px; padding: 4px 9px; border-radius: 4px;
-      border: 1px solid rgba(255,255,255,0.18); pointer-events: none; display: none;
+      pointer-events: none; display: none;
     }
     .timeline-bar-wrap {
       background: var(--bg-elev); border: 1px solid var(--border);
-      border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
+      border-radius: 8px; padding: 8px 12px; display: flex; flex-direction: column; gap: 6px;
     }
     .timeline-meta {
       display: flex; justify-content: space-between; align-items: center;
-      font-size: 12px; color: var(--text-muted); font-family: var(--font-mono);
+      font-size: 11.5px; color: var(--text-muted); font-family: var(--font-mono);
     }
     .timeline-track {
-      position: relative; height: 12px; background: #0B1120; border-radius: 99px;
+      position: relative; height: 11px; background: var(--muted-surface); border-radius: 99px;
       border: 1px solid var(--border-strong); cursor: pointer; overflow: hidden;
     }
     .timeline-moment-window {
-      position: absolute; top: 0; bottom: 0; background: rgba(56, 189, 248, 0.34);
+      position: absolute; top: 0; bottom: 0; background: rgba(37, 99, 235, 0.25);
       border-left: 2px solid var(--primary); border-right: 2px solid var(--primary); pointer-events: none;
     }
     .timeline-event-seg {
@@ -408,21 +431,21 @@ UI_HTML = r"""<!DOCTYPE html>
       position: absolute; top: 0; bottom: 0; width: 3px; background: var(--secondary);
       border-radius: 2px; pointer-events: none; transform: translateX(-1px);
     }
-    .jump-pills { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+    .jump-pills { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
     .jump-pill {
-      background: var(--muted-surface); color: var(--text); border: 1px solid var(--border-strong);
-      border-radius: 16px; padding: 4px 11px; font-size: 12px; font-family: var(--font-mono);
+      background: #FFFFFF; color: var(--text); border: 1px solid var(--border-strong);
+      border-radius: 16px; padding: 4px 10px; font-size: 11.5px; font-family: var(--font-mono);
       cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
     }
     .jump-pill:hover { border-color: var(--primary); color: var(--primary); }
-    .jump-pill-primary { background: rgba(56, 189, 248, 0.16); border-color: rgba(56, 189, 248, 0.45); color: var(--primary); }
+    .jump-pill-primary { background: #EFF6FF; border-color: #93C5FD; color: #1D4ED8; }
 
     .inspector-controls {
-      display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
-      background: var(--bg-elev); padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border);
+      display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+      background: var(--bg-elev); padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
     }
     .inspector-card {
-      background: var(--bg-elev); border: 1px solid var(--border); border-radius: 8px; padding: 12px;
+      background: var(--bg-elev); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
     }
     .inspector-card-header {
       display: flex; justify-content: space-between; align-items: center;
@@ -430,23 +453,23 @@ UI_HTML = r"""<!DOCTYPE html>
     }
     .evidence-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
     .evidence-tab {
-      background: #0B1120; color: var(--text-muted); border: 1px solid var(--border);
+      background: #FFFFFF; color: var(--text-muted); border: 1px solid var(--border-strong);
       border-radius: 4px; padding: 3px 8px; font-size: 11px; cursor: pointer;
     }
-    .evidence-tab.active { background: var(--primary); border-color: var(--primary); color: #081226; font-weight: 600; }
+    .evidence-tab.active { background: var(--primary); border-color: var(--primary); color: #FFFFFF; font-weight: 600; }
     .frame-preview {
-      max-width: 100%; max-height: 210px; border-radius: 6px;
+      max-width: 100%; max-height: 200px; border-radius: 6px;
       border: 1px solid var(--border); background: #000; object-fit: contain;
     }
-    .filmstrip-row { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 6px; }
+    .filmstrip-row { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
     .filmstrip-item {
-      flex: 0 0 auto; width: 118px; background: #0B1120; border: 1px solid var(--border);
+      flex: 0 0 auto; width: 116px; background: #FFFFFF; border: 1px solid var(--border);
       border-radius: 6px; padding: 4px; cursor: pointer; text-align: center;
       font-size: 11px; color: var(--text-muted); font-family: var(--font-mono);
     }
     .filmstrip-item:hover { border-color: var(--primary); color: var(--text); }
-    .filmstrip-item.active { border-color: var(--secondary); background: rgba(34, 197, 94, 0.14); color: var(--text); }
-    .filmstrip-item img { width: 100%; height: 66px; object-fit: cover; border-radius: 4px; display: block; margin-bottom: 3px; }
+    .filmstrip-item.active { border-color: var(--secondary); background: #ECFDF5; color: #047857; font-weight: 600; }
+    .filmstrip-item img { width: 100%; height: 64px; object-fit: cover; border-radius: 4px; display: block; margin-bottom: 3px; }
     .shortcuts-hint { font-size: 11px; color: var(--text-muted); margin-left: auto; }
     .kbd {
       display: inline-block; padding: 1px 5px; font-size: 10px; font-family: var(--font-mono);
@@ -454,90 +477,88 @@ UI_HTML = r"""<!DOCTYPE html>
       border-radius: 4px; color: var(--text); pointer-events: none;
     }
     .toast {
-      position: fixed; bottom: 20px; right: 20px; background: #1E293B; color: var(--text);
-      padding: 10px 16px; border-radius: 8px; border: 1px solid var(--primary);
-      font-size: 13px; z-index: 2000; display: none; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+      position: fixed; bottom: 20px; right: 20px; background: #0F172A; color: #FFFFFF;
+      padding: 10px 16px; border-radius: 8px; font-size: 13px; z-index: 2000;
+      display: none; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.25);
     }
     .startup-overlay {
       position: fixed; inset: 0; z-index: 3000;
       display: none; align-items: center; justify-content: center; padding: 20px;
-      background: rgba(8, 12, 22, 0.88); backdrop-filter: blur(12px);
+      background: rgba(248, 250, 252, 0.94); backdrop-filter: blur(8px);
     }
     .startup-overlay.active { display: flex; }
     .startup-card {
-      width: 100%; max-width: 600px; background: linear-gradient(180deg, #11192D 0%, #0C1323 100%);
-      border: 1px solid rgba(99, 102, 241, 0.35); border-radius: 16px; padding: 24px;
-      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+      width: 100%; max-width: 580px; background: #FFFFFF;
+      border: 1px solid var(--border-strong); border-radius: 14px; padding: 22px;
+      box-shadow: 0 20px 50px rgba(15, 23, 42, 0.12);
     }
     .startup-head {
       display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px;
     }
     .startup-title-wrap { display: flex; align-items: center; gap: 12px; }
     .startup-spinner {
-      width: 24px; height: 24px; border-radius: 50%; flex-shrink: 0;
-      border: 2.5px solid rgba(99, 102, 241, 0.25); border-top-color: #6366F1;
+      width: 22px; height: 22px; border-radius: 50%; flex-shrink: 0;
+      border: 2.5px solid #DBEAFE; border-top-color: var(--primary);
       animation: startupSpin 0.85s linear infinite;
     }
     @keyframes startupSpin { to { transform: rotate(360deg); } }
-    .startup-title { font-size: 17px; font-weight: 700; color: #F8FAFC; letter-spacing: -0.01em; }
+    .startup-title { font-size: 16px; font-weight: 700; color: var(--text); letter-spacing: -0.01em; }
     .startup-sub { font-size: 12.5px; color: var(--text-muted); margin-top: 2px; }
     .startup-elapsed {
-      font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #A5B4FC;
-      background: rgba(99, 102, 241, 0.14); border: 1px solid rgba(99, 102, 241, 0.3);
-      padding: 4px 9px; border-radius: 999px; white-space: nowrap;
+      font-family: 'JetBrains Mono', monospace; font-size: 12px; color: var(--primary);
+      background: #EFF6FF; border: 1px solid #BFDBFE;
+      padding: 3px 9px; border-radius: 999px; white-space: nowrap;
     }
     .startup-meter-label {
-      display: flex; justify-content: space-between; font-size: 12px; color: #CBD5E1; margin-bottom: 6px;
+      display: flex; justify-content: space-between; font-size: 12px; color: var(--text-muted); margin-bottom: 6px;
       font-family: 'JetBrains Mono', monospace;
     }
     .startup-track {
-      width: 100%; height: 9px; border-radius: 999px; overflow: hidden;
-      background: rgba(148, 163, 184, 0.14); border: 1px solid rgba(148, 163, 184, 0.18);
-      margin-bottom: 14px;
+      width: 100%; height: 8px; border-radius: 999px; overflow: hidden;
+      background: var(--muted-surface); border: 1px solid var(--border);
+      margin-bottom: 12px;
     }
     .startup-fill {
       height: 100%; width: 0%; border-radius: 999px;
-      background: linear-gradient(90deg, #4F46E5 0%, #10B981 100%);
+      background: linear-gradient(90deg, #2563EB 0%, #059669 100%);
       transition: width 0.28s ease;
     }
     .startup-fill.vram {
-      background: linear-gradient(90deg, #0EA5E9 0%, #8B5CF6 100%);
+      background: linear-gradient(90deg, #0284C7 0%, #7C3AED 100%);
     }
     .startup-stages {
-      display: flex; flex-direction: column; gap: 8px; margin-top: 8px; margin-bottom: 12px;
+      display: flex; flex-direction: column; gap: 7px; margin-top: 8px; margin-bottom: 10px;
     }
     .startup-stage-row {
       display: flex; align-items: center; justify-content: space-between; gap: 10px;
-      padding: 9px 12px; border-radius: 10px;
-      background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(148, 163, 184, 0.14);
+      padding: 8px 11px; border-radius: 8px;
+      background: var(--bg-elev); border: 1px solid var(--border);
       font-size: 12.5px;
     }
-    .startup-stage-row.loading {
-      border-color: rgba(99, 102, 241, 0.55); background: rgba(79, 70, 229, 0.12);
-    }
-    .startup-stage-row.ready { border-color: rgba(16, 185, 129, 0.35); }
-    .startup-stage-row.degraded { border-color: rgba(245, 158, 11, 0.45); }
-    .startup-stage-name { color: #E2E8F0; font-weight: 500; }
+    .startup-stage-row.loading { border-color: #93C5FD; background: #EFF6FF; }
+    .startup-stage-row.ready { border-color: #A7F3D0; background: #ECFDF5; }
+    .startup-stage-row.degraded { border-color: #FDE68A; background: #FFFBEB; }
+    .startup-stage-name { color: var(--text); font-weight: 500; }
     .startup-stage-detail { color: var(--text-muted); font-size: 11.5px; margin-left: 6px; }
     .startup-stage-badge {
-      font-family: 'JetBrains Mono', monospace; font-size: 11px; padding: 2px 8px;
+      font-family: 'JetBrains Mono', monospace; font-size: 10.5px; padding: 2px 8px;
       border-radius: 999px; white-space: nowrap; text-transform: uppercase;
-      background: rgba(148, 163, 184, 0.14); color: #94A3B8;
+      background: var(--muted-surface); color: var(--text-muted);
     }
-    .startup-stage-badge.loading { background: rgba(99, 102, 241, 0.25); color: #C7D2FE; }
-    .startup-stage-badge.ready { background: rgba(16, 185, 129, 0.2); color: #6EE7B7; }
-    .startup-stage-badge.degraded { background: rgba(245, 158, 11, 0.2); color: #FCD34D; }
+    .startup-stage-badge.loading { background: #DBEAFE; color: #1D4ED8; }
+    .startup-stage-badge.ready { background: #DCFCE7; color: #166534; }
+    .startup-stage-badge.degraded { background: #FEF3C7; color: #92400E; }
     .startup-error {
       display: none; margin-top: 10px; padding: 10px 12px; border-radius: 8px;
-      background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45);
-      color: #FCA5A5; font-size: 12.5px;
+      background: #FEF2F2; border: 1px solid #FECACA;
+      color: #B91C1C; font-size: 12.5px;
     }
     @media (max-width: 960px) {
       .inspector-layout,
       .inspector-layout.split-view { grid-template-columns: 1fr; }
     }
     @media (max-width: 720px) {
-      body { padding: 12px; }
+      body { padding: 10px; }
       .modal-overlay { padding: 8px; }
       .modal-body { padding: 12px; }
       .video-container { min-height: 220px; }
@@ -576,129 +597,134 @@ UI_HTML = r"""<!DOCTYPE html>
   </div>
 
   <div class="container">
-    <header class="header">
-      <div class="brand-row">
-        <div class="brand-icon" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polygon points="23 7 16 12 23 17 23 7"></polygon>
-            <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
-          </svg>
-        </div>
-        <div>
-          <h1>VIDENTRA <span class="brand-tag">VBS/HCMC WORKSTATION</span></h1>
-          <div class="subtitle">Lean 3-Stage VPG Cascade • Adaptive 48f/128f • PTS Timeline &amp; Multi-Event Grounding</div>
-        </div>
-      </div>
-      <div class="header-actions">
-        <button id="exportAicKisBtn" class="btn btn-accent-green btn-sm" onclick="exportData('aic_kis')">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-          Export Đáp Án (video_id, frame_index)
-        </button>
-        <button id="exportTrakeBtn" class="btn btn-secondary btn-sm" onclick="exportData('aic_trake')">Export AIC TRAKE</button>
-        <button class="btn btn-secondary btn-sm" onclick="exportData('vbs_csv')">Export VBS CSV</button>
-        <button class="btn btn-secondary btn-sm" onclick="exportData('csv')">Export CSV</button>
-        <button class="btn btn-secondary btn-sm" onclick="exportData('json')">Export JSON</button>
-      </div>
-    </header>
-
-    <!-- Live System Health Telemetry Strip -->
-    <div id="healthTelemetryStrip" class="health-strip" aria-live="polite">
-      <span class="health-pill"><span id="healthStatusDot" class="health-dot"></span> <span id="healthStatusText">Checking engine...</span></span>
-      <span class="health-pill" id="healthDevicePill">Device: --</span>
-      <span class="health-pill" id="healthCorpusPill">Corpus: --</span>
-      <span class="health-pill" id="healthCascadePill">Cascade: --</span>
-      <span class="health-pill" id="healthLlmPill">LLM: --</span>
-      <span class="health-pill" id="healthVlmPill">VLM: --</span>
-      <span class="health-pill" id="healthTranslatorPill">Translator: --</span>
-      <span class="health-pill" id="healthVramPill">VRAM: --</span>
-    </div>
-
-    <div class="search-panel">
-      <div class="query-box">
-        <div class="query-input-wrap">
-          <span class="query-input-icon" aria-hidden="true">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+    <div class="top-bar">
+      <div class="command-row">
+        <div class="brand-row">
+          <div class="brand-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="23 7 16 12 23 17 23 7"></polygon>
+              <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
+            </svg>
+          </div>
+          <span class="brand-name">VIDENTRA</span>
+          <span class="status-badge-mini" title="Trạng thái hệ thống">
+            <span id="healthStatusDot" class="health-dot"></span>
+            <span id="healthStatusText">Ready</span>
           </span>
-          <input type="text" id="queryInput" class="query-input" placeholder="Nhập mô tả đa sự kiện (VD: A woman enters the room, picks up a guitar, and sits down)..." autofocus>
-          <span class="query-slash-hint">/</span>
         </div>
-        <button id="searchBtn" type="button" class="btn">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          Tìm kiếm
-        </button>
+
+        <div class="query-box">
+          <div class="query-input-wrap">
+            <span class="query-input-icon" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            </span>
+            <input type="text" id="queryInput" class="query-input" placeholder="Nhập mô tả cảnh cần tìm (Tiếng Việt hoặc English)..." autofocus>
+            <span class="query-slash-hint">/</span>
+          </div>
+          <button id="searchBtn" type="button" class="btn">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            Tìm kiếm
+          </button>
+        </div>
+
+        <div class="quick-actions">
+          <label class="control-item">Top:
+            <select id="topKSelect" class="select-ctl">
+              <option value="10">10</option>
+              <option value="20">20</option>
+              <option value="50">50</option>
+              <option value="100" selected>100 (AI Challenge)</option>
+            </select>
+          </label>
+          <button id="exportAicKisBtn" class="btn btn-accent-green btn-sm" onclick="exportData('aic_kis')">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            Export Đáp Án (video_id, frame_index)
+          </button>
+        </div>
       </div>
 
-      <div id="quickSampleRow" class="quick-samples">
-        <span class="quick-sample-label">Mẫu Multi-Event:</span>
-        <button type="button" class="sample-pill" onclick="runQuickSample(this.textContent)">A man is standing behind a couch, wearing a protective head covering. He is covering a couch with plastic, and tapes it in place. He speaks to the camera about what he did a little longer.</button>
-        <button type="button" class="sample-pill" onclick="runQuickSample(this.textContent)">People are playing soccer in an indoor soccer arena. Two of the men hug on the court. A person kicks a ball into the goal.</button>
-        <button type="button" class="sample-pill" onclick="runQuickSample(this.textContent)">A blonde woman stands by a bridge yelling. A brunette extends  purple and red yarn to the woman. The woman is hallucinating this and is then doing an interview. A group of people in a classroom cheerfully knit away and play with yarn. The blonde woman hallucinates seeing the woman who gave her the yarn, and starts laughing hysterically. The group cheerfully displays their yarn.</button>
-        <button type="button" class="sample-pill" onclick="runQuickSample(this.textContent)">A man wearing a green outfit is leading a camel. Two people are sitting on top of the camel. A man is walking next to the camel.</button>
-      </div>
+      <details id="optionsDrawer" class="options-drawer">
+        <summary class="options-summary">Tuỳ chọn tìm kiếm, lưới &amp; xuất mở rộng</summary>
+        <div class="options-panel">
+          <div id="healthTelemetryStrip" class="health-strip" aria-live="polite">
+            <span class="health-pill" id="healthDevicePill">Device: --</span>
+            <span class="health-pill" id="healthCorpusPill">Corpus: --</span>
+            <span class="health-pill" id="healthCascadePill">Grounding: --</span>
+            <span class="health-pill" id="healthLlmPill">LLM: --</span>
+            <span class="health-pill" id="healthVlmPill">VLM: --</span>
+            <span class="health-pill" id="healthTranslatorPill">Translator: --</span>
+            <span class="health-pill" id="healthVramPill">VRAM: --</span>
+          </div>
 
-      <div class="controls">
-        <label class="control-item">Top-K:
-          <select id="topKSelect" class="select-ctl">
-            <option value="5">5</option>
-            <option value="10" selected>10</option>
-            <option value="20">20</option>
-            <option value="50">50</option>
-            <option value="100">100 (AI Challenge)</option>
-          </select>
-        </label>
-        <label class="control-item">Chế độ:
-          <select id="modeSelect" class="select-ctl">
-            <option value="fast">Fast (Visual Vector)</option>
-            <option value="accurate" selected>Accurate (QueryGraph + Multimodal)</option>
-          </select>
-        </label>
-        <label class="control-item">Xếp hạng:
-          <select id="rankModeSelect" class="select-ctl">
-            <option value="moment" selected>Moment Ranking</option>
-            <option value="diverse_video">Diverse Video</option>
-          </select>
-        </label>
-        <label class="control-item">Dataset:
-          <input id="datasetInput" list="datasetPresets" class="input-ctl" type="text" placeholder="Tất cả (tuỳ chọn)" style="width:124px;">
-          <datalist id="datasetPresets">
-            <option value="msrvtt"></option>
-            <option value="avc"></option>
-            <option value="qvhighlights"></option>
-          </datalist>
-        </label>
-        <label class="control-item">Backend:
-          <select id="backendSelect" class="select-ctl">
-            <option value="auto" selected>Auto</option>
-            <option value="siglip2">SigLIP2</option>
-            <option value="clip">CLIP</option>
-          </select>
-        </label>
-        <label class="checkbox-ctl" title="Bật Lean 3-Stage VPG Cascade + Adaptive 48f/128f">
-          <input type="checkbox" id="leanVpgChk" checked>
-          <span>Lean VPG Cascade</span>
-        </label>
-        <label class="checkbox-ctl" title="Tăng đa dạng kết quả Top-10 bằng Maximal Marginal Relevance">
-          <input type="checkbox" id="mmrDiversityChk">
-          <span>MMR Diversity</span>
-        </label>
-        <label class="checkbox-ctl" title="Tự động dịch truy vấn tiếng Việt sang tiếng Anh trước khi tìm kiếm">
-          <input type="checkbox" id="translateViChk" checked>
-          <span>Dịch VI→EN</span>
-        </label>
-        <label class="checkbox-ctl">
-          <input type="checkbox" id="verifyRelationsChk">
-          <span>Verify relations</span>
-        </label>
-        <div class="control-item" style="margin-left:auto;">
-          <span>Grid:</span>
-          <div id="gridDensityControls" class="segmented">
-            <button type="button" class="seg-btn" data-cols="2">2</button>
-            <button type="button" class="seg-btn active" data-cols="3">3</button>
-            <button type="button" class="seg-btn" data-cols="4">4</button>
-            <button type="button" class="seg-btn" data-cols="5">5</button>
+          <div class="controls">
+            <label class="control-item">Chế độ:
+              <select id="modeSelect" class="select-ctl">
+                <option value="fast">Fast (Visual Vector)</option>
+                <option value="accurate" selected>Accurate (Multimodal + LGBM)</option>
+              </select>
+            </label>
+            <label class="control-item">Xếp hạng:
+              <select id="rankModeSelect" class="select-ctl">
+                <option value="moment" selected>Moment Ranking</option>
+                <option value="diverse_video">Diverse Video</option>
+              </select>
+            </label>
+            <label class="control-item">Dataset:
+              <input id="datasetInput" list="datasetPresets" class="input-ctl" type="text" placeholder="Tất cả" style="width:110px;">
+              <datalist id="datasetPresets">
+                <option value="msrvtt"></option>
+                <option value="avc"></option>
+                <option value="qvhighlights"></option>
+              </datalist>
+            </label>
+            <label class="control-item">Backend:
+              <select id="backendSelect" class="select-ctl">
+                <option value="auto" selected>Auto</option>
+                <option value="siglip2">SigLIP2</option>
+                <option value="clip">CLIP</option>
+              </select>
+            </label>
+            <label class="checkbox-ctl" title="Bật Lean 3-Stage VPG Cascade">
+              <input type="checkbox" id="leanVpgChk" checked>
+              <span>Lean VPG</span>
+            </label>
+            <label class="checkbox-ctl" title="Tăng đa dạng kết quả bằng MMR">
+              <input type="checkbox" id="mmrDiversityChk">
+              <span>MMR</span>
+            </label>
+            <label class="checkbox-ctl" title="Tự động dịch truy vấn tiếng Việt sang tiếng Anh">
+              <input type="checkbox" id="translateViChk" checked>
+              <span>Dịch VI→EN</span>
+            </label>
+            <label class="checkbox-ctl">
+              <input type="checkbox" id="verifyRelationsChk">
+              <span>Verify relations</span>
+            </label>
+            <div class="control-item">
+              <span>Grid:</span>
+              <div id="gridDensityControls" class="segmented">
+                <button type="button" class="seg-btn" data-cols="2">2</button>
+                <button type="button" class="seg-btn" data-cols="3">3</button>
+                <button type="button" class="seg-btn active" data-cols="4">4</button>
+                <button type="button" class="seg-btn" data-cols="5">5</button>
+              </div>
+            </div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap; margin-left:auto;">
+              <button id="exportTrakeBtn" class="btn btn-secondary btn-sm" onclick="exportData('aic_trake')">Export AIC TRAKE</button>
+              <button class="btn btn-secondary btn-sm" onclick="exportData('vbs_csv')">VBS CSV</button>
+              <button class="btn btn-secondary btn-sm" onclick="exportData('csv')">Full CSV</button>
+              <button class="btn btn-secondary btn-sm" onclick="exportData('json')">JSON</button>
+            </div>
+          </div>
+
+          <div id="quickSampleRow" class="quick-samples">
+            <span class="quick-sample-label">Mẫu nhanh:</span>
+            <button type="button" class="sample-pill" onclick="runQuickSample(this.textContent)">A man is standing behind a couch, wearing a protective head covering. He is covering a couch with plastic, and tapes it in place.</button>
+            <button type="button" class="sample-pill" onclick="runQuickSample(this.textContent)">People are playing soccer in an indoor soccer arena. Two of the men hug on the court. A person kicks a ball into the goal.</button>
+            <button type="button" class="sample-pill" onclick="runQuickSample(this.textContent)">A man wearing a green outfit is leading a camel. Two people are sitting on top of the camel.</button>
           </div>
         </div>
-      </div>
+      </details>
     </div>
 
     <div id="loadingBar" class="banner banner-loading">
@@ -1720,28 +1746,25 @@ UI_HTML = r"""<!DOCTYPE html>
           <div class="thumb-wrap" onclick="openInspector(${idx})">
             <img src="${thumbUrl}" class="thumb" alt="Thumbnail ${escapeHtml(item.video_id)}" loading="lazy" onerror="this.removeAttribute('src'); this.alt='Không có thumbnail';">
             ${rankShortcutHtml}
-            <span class="thumb-time-pill">${startSec}s – ${endSec}s</span>
+            <span class="thumb-frame-pill">F:${repOrd}</span>
+            <span class="thumb-time-pill">${startSec}s–${endSec}s</span>
           </div>
           <div class="card-body">
-            <div class="vid-title" title="${escapeHtml(item.video_id)}">${escapeHtml(item.video_id)}</div>
-            <div class="time-info">${startSec}s → ${endSec}s (${durSec}s)</div>
-            <div class="frame-info">Frame ordinal: ${item.start_original_frame_index ?? 0} → ${item.end_original_frame_index ?? 0} (rep: ${repOrd})</div>
-            ${kfStripHtml}
-            ${eventTimelineHtml}
-            <div class="score-badge">
-              <span class="badge ${badgeClass}">${escapeHtml(item.match_status || "unknown")}</span>
-              <span style="color:var(--text-muted); font-family:var(--font-mono);">Score: <strong>${score}</strong></span>
+            <div class="card-top-meta">
+              <div class="vid-title" title="${escapeHtml(item.video_id)}">${escapeHtml(item.video_id)}</div>
+              <span class="score-pill">${score}</span>
             </div>
-            ${evidenceBadges ? `<div class="evidence-badges">${evidenceBadges}</div>` : ""}
+            ${eventTimelineHtml}
             ${unresolvedWarn}
           </div>
           <div class="card-footer">
-            <button class="btn btn-sm" onclick="openInspector(${idx})">Mở Inspector</button>
-            <button class="btn btn-secondary btn-sm btn-pin ${isPinned ? "pinned" : ""}" onclick="togglePin(${idx})">${isPinned ? "Đã ghim" : "Ghim"}</button>
-            <button type="button" class="btn btn-secondary btn-sm btn-rf-pos ${isPos ? "active" : ""}" onclick='toggleFeedbackMark(${JSON.stringify(item.video_id)}, "pos")'>+ Giống</button>
-            <button type="button" class="btn btn-secondary btn-sm btn-rf-neg ${isNeg ? "active" : ""}" onclick='toggleFeedbackMark(${JSON.stringify(item.video_id)}, "neg")'>− Loại</button>
-            <button class="btn btn-secondary btn-sm" onclick='searchSimilar(${JSON.stringify(item.video_id)}, ${startVal}, ${repOrd})'>Tương tự</button>
-            <button class="btn btn-secondary btn-sm" onclick='copySingle(${JSON.stringify(item.video_id)}, ${repOrd})'>Copy ID</button>
+            <button class="btn btn-xs" onclick="openInspector(${idx})">Xem clip</button>
+            <div style="display:flex; gap:4px; flex-wrap:wrap;">
+              <button class="btn btn-secondary btn-xs btn-pin ${isPinned ? "pinned" : ""}" title="Ghim vào Shortlist (P)" onclick="togglePin(${idx})">${isPinned ? "Đã ghim" : "Ghim"}</button>
+              <button type="button" class="btn btn-secondary btn-xs btn-rf-pos ${isPos ? "active" : ""}" title="Đánh dấu đúng để tái xếp hạng tức thì" onclick='toggleFeedbackMark(${JSON.stringify(item.video_id)}, "pos")'>+</button>
+              <button type="button" class="btn btn-secondary btn-xs btn-rf-neg ${isNeg ? "active" : ""}" title="Loại bỏ kết quả sai" onclick='toggleFeedbackMark(${JSON.stringify(item.video_id)}, "neg")'>−</button>
+              <button class="btn btn-secondary btn-xs" title="Tìm cảnh tương tự" onclick='searchSimilar(${JSON.stringify(item.video_id)}, ${startVal}, ${repOrd})'>≈</button>
+            </div>
           </div>
         `;
         grid.appendChild(card);
@@ -2150,7 +2173,7 @@ UI_HTML = r"""<!DOCTYPE html>
 
     document.addEventListener("DOMContentLoaded", () => {
       pollStartupHealth();
-      setGridDensity(3);
+      setGridDensity(4);
       const searchBtnEl = document.getElementById("searchBtn");
       if (searchBtnEl) {
         searchBtnEl.addEventListener("click", (ev) => {

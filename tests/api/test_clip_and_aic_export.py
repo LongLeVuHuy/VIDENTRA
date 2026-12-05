@@ -147,3 +147,37 @@ def test_ui_promotes_strict_answer_export_as_primary_button() -> None:
     assert "Export Đáp Án (video_id, frame_index)" in html
     assert 'id="exportTrakeBtn" class="btn btn-secondary btn-sm" onclick="exportData(\'aic_trake\')"' in html
     assert "Export Đáp Án Đã Ghim (video_id, frame_index)" in html
+
+
+def test_default_grounder_dir_prioritizes_vpg_sota_v4_rl(tmp_path: Path) -> None:
+    from videntra.cli import _resolve_default_grounder_dir
+
+    # Empty -> None
+    assert _resolve_default_grounder_dir(tmp_path) is None
+
+    # Only legacy -> picks vpg_sota_v3
+    (tmp_path / "vpg_sota_v3").mkdir()
+    assert _resolve_default_grounder_dir(tmp_path) == tmp_path / "vpg_sota_v3"
+
+    # Both v3_span2d and v3 -> picks vpg_sota_v3_span2d
+    (tmp_path / "vpg_sota_v3_span2d").mkdir()
+    assert _resolve_default_grounder_dir(tmp_path) == tmp_path / "vpg_sota_v3_span2d"
+
+    # When vpg_sota_v4/rl exists -> prioritizes highest-accuracy vpg_sota_v4/rl (with span2d off)
+    v4_rl = tmp_path / "vpg_sota_v4" / "rl"
+    v4_rl.mkdir(parents=True)
+    resolved = _resolve_default_grounder_dir(tmp_path)
+    assert resolved == v4_rl
+    assert "span2d" not in str(resolved).lower()
+
+
+def test_ui_uses_crisp_white_light_theme_and_collapsible_options() -> None:
+    from videntra.api.ui_html import render_ui_html
+
+    html = render_ui_html()
+    assert "--bg: #FFFFFF;" in html
+    assert "--card: #FFFFFF;" in html
+    assert "--text: #0F172A;" in html
+    assert "#0F172A;" not in html.split("--text:")[0]
+    assert '<details id="optionsDrawer" class="options-drawer">' in html
+    assert "setGridDensity(4);" in html

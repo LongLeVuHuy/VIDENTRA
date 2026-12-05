@@ -448,6 +448,20 @@ def _resolve_unified_serve_runtime(args, resolved_device: str) -> dict[str, obje
     }
 
 
+def _resolve_default_grounder_dir(
+    base_dir: Path = Path("work/activitynet_videocomp_20261124"),
+) -> Path | None:
+    """Resolve the default VPG grounder directory, preferring vpg_sota_v4/rl for highest accuracy."""
+    for candidate in (
+        base_dir / "vpg_sota_v4" / "rl",
+        base_dir / "vpg_sota_v3_span2d",
+        base_dir / "vpg_sota_v3",
+    ):
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
 def _build_unified_serve_pipeline(args, resolved_device: str, rt: dict[str, object]):
     """Construct UnifiedMultimodalSearchPipeline and online encoder for unified serving."""
     from .encoders.multibackbone_text import OnlineMultiBackboneTextEncoder, resolve_local_sig400_dir
@@ -460,12 +474,10 @@ def _build_unified_serve_pipeline(args, resolved_device: str, rt: dict[str, obje
     faiss_path = resolve_env_faiss_path(args.faiss_path)
     model_path = args.model_path or os.environ.get("VIDENTRA_MODEL_DIR") or "models/siglip2"
 
-    default_gdir_s2d = Path("work/activitynet_videocomp_20261124/vpg_sota_v3_span2d")
-    default_gdir_legacy = Path("work/activitynet_videocomp_20261124/vpg_sota_v3")
-    default_gdir = default_gdir_s2d if default_gdir_s2d.is_dir() else default_gdir_legacy
+    default_gdir = _resolve_default_grounder_dir()
     default_mb48 = Path("work/activitynet_videocomp_20261124/features/tune")
     default_mb128 = Path("work/activitynet_videocomp_20261124/features/tune_dense128")
-    grounder_dir = args.grounder_dir if getattr(args, "grounder_dir", None) is not None else (default_gdir if default_gdir.is_dir() else None)
+    grounder_dir = args.grounder_dir if getattr(args, "grounder_dir", None) is not None else default_gdir
     mb48_dir = args.multibackbone_features_dir if getattr(args, "multibackbone_features_dir", None) is not None else (default_mb48 if default_mb48.is_dir() else None)
     mb128_dir = args.multibackbone_dense128_dir if getattr(args, "multibackbone_dense128_dir", None) is not None else (default_mb128 if default_mb128.is_dir() else None)
     lean_arg = getattr(args, "lean_vpg_cascade", None)
