@@ -19,6 +19,13 @@ Thư mục `scripts/` phân theo 5 nhóm chức năng chính. Các tệp `.py` g
 | :--- | :--- |
 | [`diagnose_v3_abcd.py`](diagnose_v3_abcd.py) | Phân loại lỗi A / B1 / B2 / C / D trên các truy vấn đúng video nhưng trượt chuỗi |
 | [`diagnose_full_chain_upgrade.py`](diagnose_full_chain_upgrade.py) | Chẩn đoán đa điểm nghẽn (§1–§5: capture, 1bb vs 3bb, lưới 48/128, fusion, Rules vs LLM) |
+| [`train_vpg_transformer.py`](train_vpg_transformer.py) | Huấn luyện `CrossModalVPGTransformer` (`vpg_sota_v3`, `vpg_sota_v3_span2d`, `vpg_sota_v4/rl` + Motion + C2F + RL) |
+| [`train_fast_rerankers.py`](train_fast_rerankers.py) | Huấn luyện `LightGBM LambdaRank` (31 đặc trưng) & `CrossVideoSetReranker` trên `train_clean` (`0` overlap) |
+| [`build_offline_vlm_narrations.py`](build_offline_vlm_narrations.py) | Tạo chỉ mục mô tả VLM ngoại tuyến batched `Qwen2.5-VL-3B NF4` (`1.07s/video`) |
+| [`benchmark_vlm_free_reranking.py`](benchmark_vlm_free_reranking.py) | Benchmark đối chứng VLM-free reranking & Rocchio/MMR trên `Tune` và `Valid-Confirm` |
+| [`benchmark_vi_translation.py`](benchmark_vi_translation.py) | Benchmark dịch truy vấn `VI→EN` (`Opus-MT`, `Qwen2.5-1.5B NF4`, `VinAI v2`) trên RTX 3060 6GB |
+| [`eval_live_query_gap.py`](eval_live_query_gap.py) | Đo khoảng cách benchmark A/B/C giữa cached embeddings và truy vấn live open-vocab |
+| [`eval_full_groundtruth_comparison.py`](eval_full_groundtruth_comparison.py) | Đánh giá read-only toàn bộ `1,199q / 4,877` events (`SHA-256` verified) & đối chứng SOTA |
 | [`train_grounder_v3_local.py`](train_grounder_v3_local.py) | Huấn luyện `Grounder v3` (`use_span_2d_conv=True`) cục bộ trên RTX 3060 |
 | [`train_grounder_v4_rank.py`](train_grounder_v4_rank.py) | Huấn luyện `Grounder v4` với differentiable chain-margin ranking loss và sweep `Tune` / `Valid-Confirm` |
 | [`run_v4_tune_ablations.py`](run_v4_tune_ablations.py) | Chạy ablation cố định rank trên `Tune` cho các biến thể Grounder v4 & lưới `M=128` |

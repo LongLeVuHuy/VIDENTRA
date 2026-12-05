@@ -38,6 +38,7 @@
     - `Valid-Confirm 400q` (`400` / `1,078` gal): **`R@1 = 91.75%`** / `88.25%` (`R@5 = 99.50%`), `GV R1@0.5 = 60.16%`, `GV mIoU = 55.37%`.
     - `Test 399q` (`200` / `530` gal): **`R@1 = 92.23%`** / `86.22%`, `GV R1@0.5 = 65.45%`, `GV R1@0.7 = 43.57%`, **`GV mIoU = 59.24%`**, `FC@1 = 35.59%`.
     - `Toàn bộ 3 tập gộp 1,199q / 4,877 events`: trên `1,000` GT videos đạt **`R@1 = 84.65%`, `R@5 = 97.16%`, `MedR = 1.0`** (`220.1 ms`); trên `2,674` videos đạt **`R@1 = 79.65%`, `R@5 = 96.16%`, `MedR = 1.0`** (`374.18 ms`), **`GV R1@0.5 = 63.38%`, `GV mIoU = 57.62%`**.
+- **Đồng bộ Tài liệu `.md` & `docs/`:** Cập nhật đồng bộ [`README.md`](../README.md), [`PROJECT.md`](../PROJECT.md), [`benchmark/README.md`](../benchmark/README.md), [`scripts/README.md`](../scripts/README.md), [`docs/README.md`](README.md), [`docs/architecture/repository_layout_guide.md`](architecture/repository_layout_guide.md) và [`docs/FULL_CHAIN_UPGRADE_REPORT.md`](FULL_CHAIN_UPGRADE_REPORT.md) với kiến trúc chốt `vpg_sota_v4/rl + LightGBM LambdaRank`, UI trắng tối giản và số liệu full ground-truth trước khi push lên GitHub.
 
 ## 03/12/2026 — Hoàn tất sửa regression Event Routing / SSE và 3 thử nghiệm Grounding trên Tune
 

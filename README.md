@@ -17,10 +17,10 @@
 
 ---
 
-> **Điểm nhấn VIDENTRA (Kiến trúc Production Chốt — VLM-Free Fast Reranker + Dịch VI→EN + Interactive Feedback):**
-> - **VLM-Free Champion (`LightGBM LambdaRank` 31 đặc trưng + Query Bank Hubness `CSLS/DIS` + Temporal DP/Sinkhorn OT + Tắt VLM mặc định):** Đạt **`92.50%` Video Hit@1 (`185/200`, `93.00%` trên pool 24)**, **`99.00%` Hit@5**, **`0.9553` MRR@20**, **`29.00%` Full-Chain Hit@1** trên E2E `Tune 200q` RTX 3060 6GB với độ trễ **trung vị `358.95 ms` (`p99 = 437.26 ms`, nhanh gấp ~7.8× so với VLM `p99`)** và chỉ **`851.02 MiB` VRAM** (`vlm_rerank=False`). Trên **Single-Shot `Valid-Confirm 400q`**, đạt **`85.50%` Hit@1 (`+4.25%` so với baseline `81.25%`, 95% CI `[+1.50%, +7.00%]`)** và **`99.00%` Hit@5**.
-> - **Dịch Thuật `VI→EN` (`Helsinki-NLP/opus-mt-vi-en`, `Apache-2.0`) & Phản Hồi Tức Thì (`< 2 ms`):** Tự động nhận diện & dịch truy vấn tiếng Việt sang tiếng Anh (`88.89%` Hit@1 trên `VI 18q`, `151.49 MiB` VRAM, bypass `0 ms` cho tiếng Anh, LRU cache 512 câu), kết hợp **Rocchio/Bayesian Relevance Feedback (`1.4 ms` trên UI, cứu `73.68%` chỉ-loại / `100%` pos+neg ca hạng 2–5)** và **MMR Diversity** trên Web Workstation.
-> - **Định vị Chuỗi Sự kiện (`CrossModalVPGTransformer`):** Bản 3-BB (`9.2K` + PR-DETR + Frozen-Grid 2D-IoU-Gated `g=0.20`) đạt **`34.00%` Full-Chain Hit@1 (`136/400`)** trên `Tune 400q` và **`31.00%` (`124/400`)** trên `Valid-Confirm 400q`; bản **Sealed `Test` & `fresh_test`** được niêm phong tuyệt đối theo quy tắc Zero Leakage `40/40/20`.
+> **Điểm nhấn VIDENTRA (Kiến trúc Production Chốt — `Grounder v4 RL` + `LightGBM LambdaRank` + `Opus-MT VI→EN`, VLM tắt mặc định):**
+> - **VLM-Free Champion Mặc Định (`SigLIP2 + Multi-Backbone + LightGBM LambdaRank + Grounder vpg_sota_v4/rl`, `span2d=off`, VLM tắt):** Đạt **`92.50%` Video Hit@1 (`185/200`)**, **`99.00%` Hit@5**, **`0.9553` MRR@20**, **`0.9654` nDCG@10**, **`52.66%` E2E mIoU**, **`29.00%` Full-Chain Hit@1** (`56.73%` Per-Event `tIoU ≥ 0.5`) trên E2E `Tune 200q` RTX 3060 6GB với độ trễ **trung vị `385.99 ms` (`p95 = 422.68 ms`, `p99 = 452.90 ms`)** và chỉ **`851.02 MiB` VRAM** (vượt cả tốc độ lẫn độ chính xác so với `v3_span2d`: `90.50%` Hit@1, `437.02 ms`).
+> - **Đánh Giá Toàn Bộ Ground Truth (Read-Only, `1,199` queries / `4,877` events, kiểm chứng `SHA-256` 100%):** Trên **`Valid-Confirm 400q` Độc lập** đạt **`91.75%` R@1** (`99.50%` R@5, `55.37%` GV mIoU, `60.16%` GV R1@0.5); trên **`Test 399q` Niêm phong** đạt **`92.23%` R@1** (`65.45%` GV R1@0.5, `43.57%` GV R1@0.7, **`59.24%` GV mIoU**); khi gộp **toàn bộ 3 tập `1,199q`** đạt **`84.65%` R@1 / `97.16%` R@5 / `MedR = 1.0`** trên kho `1,000` GT videos (`220.1 ms`) và **`79.65%` R@1 / `96.16%` R@5** trên kho mở rộng `2,674` videos (`63.38%` GV R1@0.5, `57.62%` mIoU).
+> - **Dịch Thuật `VI→EN`, Phản Hồi Tức Thì (`< 2 ms`), Clip-Only Playback & Export Đáp Án Chuẩn:** Dịch Việt→Anh bằng `Helsinki-NLP/opus-mt-vi-en` (`Apache-2.0`, `88.89%` trên `VI 18q`, `151.5 MiB`), **Rocchio/Bayesian Feedback (`1.4 ms` trên UI)** + **MMR Diversity**, giao diện **nền trắng tối giản 4 cột**, phát chỉ đoạn clip H.264 (`/v1/media/{video_id}/clip`), chọn keyframe đỉnh điểm cao nhất và xuất CSV đúng chuẩn 2 cột **`video_id,frame_index`** (khử trùng 100 dòng, bảo toàn ID bắt đầu bằng `-`).
 
 ---
 
@@ -51,8 +51,9 @@
      - **Stage 3 (Margin-Gated Weakest-Event VLM Storyboard & Boundary Refinement):** Chỉ kích hoạt `Qwen2.5-VL-3B-Instruct` 4-bit **NF4** ở ca có biên độ margin nhỏ (`~30–35%` truy vấn), dựng storyboard tập trung nhiều tile hơn cho **sự kiện yếu nhất** (`focus_weights`) để vừa tái xếp hạng video (`94.00%` Hit@1), vừa hỗ trợ tinh chỉnh biên `[start_sec, end_sec]` (`refine_event_chain_boundaries`) khi bật `--vlm-refine-weakest`.
 4. **Chấm điểm cấu trúc hành động 3 trục cho VideoComp (`3-Axis Compositional Scorer`):**
    - Hợp nhất **Semi-Markov Order Margin + Center-of-Mass + Min-Clause + Coverage** để phân biệt các cặp phản chứng *Temporal Reordering*, *Action Replacement* và *Segment Mismatch*.
-5. **Dual-Mode Workstation UI Chuẩn Thi Đấu VBS / AI Challenge HCMC:**
-   - Giao diện Dark Slate OLED ([`src/videntra/api/ui_html.py`](src/videntra/api/ui_html.py)) hiển thị trực quan chuỗi phân đoạn màu `E1..EK` trên từng thẻ video, Modal Inspector cho phép nhảy thẳng tới đúng mốc thời gian từng sự kiện, chọn lưới `2×N`–`5×N`, ghim Shortlist và xuất CSV chuẩn **`AIC TRAKE`** / **`VBS CSV`**.
+5. **Web Workstation Nền Trắng Tối Giản Chuẩn Thi Đấu VBS / AI Challenge HCMC (`Clip-Only + Peak Keyframe + Top-100`):**
+   - Giao diện nền trắng sạch `#FFFFFF` / `#F8FAFC` ([`src/videntra/api/ui_html.py`](src/videntra/api/ui_html.py)) gom toàn bộ thao tác thi đấu vào 1 thanh lệnh sticky (`Tìm kiếm`, `Top: 100`, nút chính xanh lá **`Export Đáp Án (video_id, frame_index)`**) và thu gọn cấu hình phụ vào drawer `Tuỳ chọn`.
+   - Hiển thị lưới keyframe `4` cột mặc định kèm thanh timeline `E1..EK`, phát mượt **chỉ đoạn video yêu cầu** chuẩn H.264 (`/v1/media/{video_id}/clip`, HTTP `206` Range), chọn **keyframe điểm cao nhất** làm đại diện xuất, và xuất file CSV đúng 2 cột `video_id,frame_index` tối đa 100 video duy nhất (bảo toàn YouTube ID bắt đầu bằng `-`).
 
 ---
 
@@ -70,19 +71,17 @@ flowchart TB
         MM --> STORE
     end
 
-    subgraph ONLINE["Giai doan Online — Lean 3-Stage VPG Cascade + Open-Vocab (RTX 3060 6GB < 1.5s)"]
-        Q["Open-Vocab Multi-Event Query"] --> PARSE["decompose_query_event_chain<br/>+ AdaptiveQueryDecomposer (CUDA/Rule)"]
+    subgraph ONLINE["Giai doan Online — VLM-Free Champion v4 RL + LightGBM LambdaRank + Open-Vocab (RTX 3060 6GB ~386 ms)"]
+        Q["Open-Vocab Multi-Event Query (VI/EN)"] --> TR["Opus-MT VI->EN (Apache-2.0)<br/>Bypass 0 ms cho tieng Anh"]
+        TR --> PARSE["decompose_query_event_chain<br/>+ AdaptiveQueryDecomposer"]
         PARSE --> ENC{"Clause Text Cache<br/>hay Open-Vocab?"}
         ENC -- "Co san trong Store" --> MB["3-Backbone Embeddings<br/>(PE-bigG + PE-L + Sig400)"]
         ENC -- "Truy van Moi / Unseen" --> OENC["OnlineMultiBackboneTextEncoder<br/>(SigLIP2-SO400M 1152-d CUDA FP16)"]
         MB --> S1["Stage 1: Vectorized Frame-Clause Cosine Shortlist<br/>Top-24 + FAISS 864d Safety Net (~2 ms)"]
         OENC --> S1
-        S1 --> VPG1["Stage 2a: Batch CrossModalVPGTransformer 48f<br/>(+ Motion Tokens, PR-DETR Prior, PAVA)"]
-        VPG1 --> C2F["Stage 2b: Coarse-to-Fine Top-5 -> dense128"]
-        C2F --> GATE{"Margin &lt; Gate?"}
-        GATE -- "Margin du lon (~65% ca de)" --> OUT["Tra ket qua &lt; 340 ms<br/>Videos + Spans E1..EK"]
-        GATE -- "Margin nho (~35% ca kho)" --> VLM["Stage 3: Qwen2.5-VL-3B NF4 Rerank<br/>Weakest-Event Storyboard + Boundary Refine"]
-        VLM --> OUT
+        S1 --> VPG1["Stage 2: CrossModalVPGTransformer vpg_sota_v4/rl<br/>48f + C2F dense128 Top-5 + Peak Keyframe Selection"]
+        VPG1 --> LGBM["Stage 3 (0 ms GPU): LightGBM LambdaRank (31 features)<br/>Hubness CSLS/DIS + Temporal DP + Sinkhorn OT"]
+        LGBM --> OUT["Tra ket qua ~386 ms (p99=453 ms)<br/>Top-100 Videos + Clip-Only H.264 + CSV video_id,frame_index"]
     end
 ```
 
@@ -119,14 +118,14 @@ VIDENTRA/
 ├── docs/                                # Kiến trúc, PROGRESS.md, FULL_CHAIN_UPGRADE_REPORT.md & nghiên cứu SOTA (`docs/research/`)
 ├── src/videntra/
 │   ├── encoders/                        # siglip2.py (768d) & multibackbone_text.py (Online SigLIP2-SO400M 1152d)
-│   ├── query/                           # decompose_query_event_chain, AdaptiveQueryDecomposer (llm.py, rules.py)
+│   ├── query/                           # decompose_query_event_chain, translator.py (Opus-MT VI->EN), AdaptiveQueryDecomposer
 │   ├── sampling/ & timeline/            # HybridAdaptiveSampler (5 strategies), 0-based PTS ledger
-│   ├── indexing/ & retrieval/           # Augmented 864d, unified_pipeline.py (Lean VPG Cascade), alignment.py (Semi-Markov/Soft DP)
-│   ├── localization/                    # refine.py, span_grounder.py, vpg_transformer.py (CrossModalVPGTransformer + Motion/C2F)
-│   ├── ranking/                         # vlm_reranker.py (3B NF4 + Weakest-Event Refinement), learned_ranker.py
+│   ├── indexing/ & retrieval/           # Augmented 864d, unified_pipeline.py (V4-RL Cascade + Peak Keyframe), alignment.py
+│   ├── localization/                    # refine.py, span_grounder.py, vpg_transformer.py (CrossModalVPGTransformer v4/rl + C2F)
+│   ├── ranking/                         # fast_reranker.py (LightGBM LambdaRank/Hubness/OT), relevance_feedback.py (Rocchio/MMR), vlm_reranker.py
 │   ├── registry/ & evaluation/          # DatasetRegistryManager, MediaResolver, multievent_evaluator.py
-│   └── api/ & cli.py                    # FastAPI REST (`/v1/search`, `/v1/exports` AIC TRAKE), Web Workstation UI & `videntra` CLI
-├── scripts/                             # Train VPG (`train_vpg_transformer.py`), Benchmark E2E (`benchmark_local_unified.py`), Modal worker
+│   └── api/ & cli.py                    # FastAPI REST (`/v1/search`, `/v1/media/.../clip`, `/v1/exports`), White UI & `videntra` CLI
+├── scripts/                             # Train VPG/LGBM, Benchmark E2E, `eval_full_groundtruth_comparison.py`, Modal worker
 └── tests/                               # Bộ kiểm thử unit/integration cô lập khỏi Ground Truth
 ```
 
@@ -217,6 +216,19 @@ Loại bỏ bước VLM trực tuyến giúp giữ độ trễ ổn định dư�
 | **Dịch Truy vấn Tiếng Việt `VinAI Translate v2` (Tùy chọn)** | `Tune VI` (`18q`) | 83.33% | 94.44% | 0.8968 | 5.56% | 817.4 ms | `834.3 MiB` VRAM (`AGPL-3.0`) |
 | **Phản Hồi Tương Tác Rocchio/Bayesian (`+ Giống` / `− Loại`) & MMR** | `Tune` (`19` ca Hạng 2–5) | **100.0%** *(pos+neg)* / **73.7%** *(chỉ loại)* | — | — | — | **1.03–1.4 ms** | Tái xếp hạng tức thì trên CPU |
 
+#### B. Đo Lại E2E Sau Sửa Export/Clip Playback & Đánh Giá Toàn Bộ 1,199 Queries Ground Truth (Read-Only, `05/12/2026`)
+
+Đo trực tiếp trên **RTX 3060 Laptop GPU (6 GB VRAM)** với kiểm chứng `SHA-256` cả 5 split manifests trước và sau giữ nguyên 100% ([`e2e_latency_accuracy_tiou_20261205.md`](benchmark/e2e_latency_accuracy_tiou_20261205.md) · [`full_groundtruth_and_sota_comparison_20261205.md`](benchmark/full_groundtruth_and_sota_comparison_20261205.md)):
+
+| Phương pháp | Phân vùng / Kho | Video R@1 | Video R@5 | MedR | E2E mIoU | Given-Video mIoU | GV R1@0.5 | GV R1@0.7 | Full-Chain Hit@1 | Latency Median (`p95`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **SigLIP2 + 3-BB + LightGBM LambdaRank + Grounder v3 Span2D** | `Tune` (`200q` E2E, `220` videos) | 90.50% | 98.50% | 1.0 | 52.22% | **57.00%** | 61.80% | 42.23% | 27.00% | 437.02 (`491.45`) ms |
+| **SigLIP2 + 3-BB + LightGBM LambdaRank + Grounder v4 RL (Mặc định Serve)** | `Tune` (`200q` E2E, `220` videos) | **92.50%** | **99.00%** | 1.0 | **52.66%** | 56.55% | 60.99% | 40.51% | **29.00%** | **385.99** (`422.68`) ms |
+| **VIDENTRA Champion (`v4/rl` + LightGBM LambdaRank)** | `Tune` (`400q` / `1,066` gal) | 89.50% / 87.00% | 99.50% / 98.75% | 1.0 | 53.10% / 51.38% | 58.43% | 64.78% | 42.94% | 32.50% / 33.00% | 164.00 / 222.74 ms |
+| **VIDENTRA Champion (`v4/rl` + LightGBM LambdaRank)** | `Valid-Confirm Độc lập` (`400q` / `1,078` gal) | **91.75%** / 88.25% | **99.50%** / 98.75% | 1.0 | 51.39% / 49.38% | 55.37% | 60.16% | 39.01% | 31.25% / 30.50% | 168.75 / 222.43 ms |
+| **VIDENTRA Champion (`v4/rl` + LightGBM LambdaRank)** | `Test Niêm phong` (`399q` / `530` gal) | **92.23%** / 86.22% | **99.50%** / 99.25% | 1.0 | **55.70%** / 52.44% | **59.24%** | **65.45%** | **43.57%** | **35.59%** / 33.58% | 154.12 / 181.21 ms |
+| **VIDENTRA Champion — Toàn Bộ 3 Tập Gộp (`1,199q` / `4,877` events)** | Kho `1,000` GT / `2,674` videos | **84.65%** / **79.65%** | **97.16%** / **96.16%** | **1.0** | 49.93% / 47.10% | **57.62%** | **63.38%** | **41.77%** | 29.77% / 28.52% | 220.10 / 374.18 ms |
+
 ### 5.4. ActivityNet Captions & VideoComp — Sealed Test (`Zero Leakage`, `seed = 20261124`)
 
 Chi tiết lưu tại [benchmark/activitynet_videocomp_benchmark_results.md](benchmark/activitynet_videocomp_benchmark_results.md) và [`.json`](benchmark/activitynet_videocomp_benchmark_results.json):
@@ -268,13 +280,35 @@ NII-UIT thắng chung cuộc VBS 2025. VBS chấm kết quả của người dù
 
 ### 7.1. Trên Tập Dữ Liệu ActivityNet Captions
 
-Một truy vấn VIDENTRA được 1 điểm **Full-Chain Hit@1** khi video đứng đầu đúng, mỗi mệnh đề có span tương ứng đạt `tIoU ≥ 0.5`, và các cặp sự kiện có ràng buộc thời gian giữ đúng thứ tự. Sai một mệnh đề làm cả truy vấn được 0 điểm. **Per-Event** đếm từng mệnh đề đúng trên tổng số sự kiện, tính cả các truy vấn tìm nhầm video. Không thể suy ra tỉ lệ đúng cả chuỗi bằng cách nhân các tỉ lệ biên vì các lỗi trong cùng video có thể phụ thuộc nhau. [Evaluator](src/videntra/evaluation/multievent_evaluator.py)
+Một truy vấn VIDENTRA được 1 điểm **Full-Chain Hit@1** khi video đứng đầu đúng, mỗi mệnh đề có span tương ứng đạt `tIoU ≥ 0.5`, và các cặp sự kiện có ràng buộc thời gian giữ đúng thứ tự. Các bài báo VPG chuẩn chấm theo **Given-Video** từng câu trên `val_2`, còn các mô hình Retrieval chấm trên `val_1` (~4,917 video). Báo cáo đầy đủ kèm giải thích khác biệt kích thước kho và backbone nằm tại [`benchmark/full_groundtruth_and_sota_comparison_20261205.md`](benchmark/full_groundtruth_and_sota_comparison_20261205.md):
 
-| Phương pháp | Đầu vào và tập chấm | Đơn vị tính điểm |
-| --- | --- | --- |
-| VIDENTRA, v4 E2E | Đoạn văn, 200 truy vấn Tune, 220 video ứng viên | 61/200 truy vấn đúng cả chuỗi ở top-1. [Receipt](benchmark/vpg_sota_v4_upgrade_results.json) |
-| HSCNet | Đoạn văn và video đã cho, ActivityNet Captions theo split của tác giả | HSCNet cùng lúc dùng ngữ cảnh nhiều câu. Bài báo chấm recall của từng câu, đạt 66.57% ở ngưỡng IoU 0.5. [HSCNet, Bảng 1](https://openaccess.thecvf.com/content/CVPR2023/papers/Tan_Hierarchical_Semantic_Correspondence_Networks_for_Video_Paragraph_Grounding_CVPR_2023_paper.pdf) |
-| DMR-JRG | Tìm video bằng đoạn văn và định vị các sự kiện. Tác giả dùng ActivityNet Captions val2 để kiểm tra | Chấm từng câu ở top-10 và top-100 video. Đây là đối chứng gần về tác vụ. Để so độ chính xác toàn chuỗi, cần chấm dự đoán hai hệ trên cùng truy vấn, corpus và evaluator. [DMR-JRG, mục IV-A](https://arxiv.org/html/2411.17481v1) |
+#### A. Video Paragraph Grounding (ActivityNet Captions — Given-Video)
+
+| Phương pháp | Tập chấm & Điều kiện | Đặc trưng hình ảnh | R1@0.3 | R1@0.5 | R1@0.7 | mIoU |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| **3D-TPN** *(Baseline)* | `val_2` (Fully-Supervised) | C3D | 67.56% | 51.49% | 30.92% | — |
+| **DepNet** *(AAAI 2021)* | `val_2` (Fully-Supervised) | C3D | 72.81% | 55.91% | 33.46% | — |
+| **PRVG** *(CVPR 2022)* | `val_2` (Fully-Supervised) | C3D | 78.27% | 61.15% | 37.83% | 55.62% |
+| **SVPTR** *(CVPR 2023)* | `val_2` (Fully-Supervised) | C3D | 78.07% | 61.70% | 38.36% | 55.91% |
+| **HSCNet** *(CVPR 2023/2024)* | `val_2` (Fully-Supervised) | C3D + I3D | 81.89% | 66.57% | 44.03% | 59.71% |
+| **DMR-JRG** *(tái hiện sạch `9.207` videos)* | `Valid-Confirm` (`400q`) | C3D + GloVe | — | 12.46% | — | — |
+| **VIDENTRA Champion (`Valid-Confirm 400q`)** | `400q` / `1,702` events | SigLIP2 + PE-bigG + PE-L | 75.91% | 60.16% | 39.01% | 55.37% |
+| **VIDENTRA Champion (`Test 399q`)** | `399q` / `1,531` events | SigLIP2 + PE-bigG + PE-L | **80.99%** | **65.45%** | **43.57%** | **59.24%** |
+| **VIDENTRA Champion (`Full 1,199q` gộp)** | `1,199q` / `4,877` events | SigLIP2 + PE-bigG + PE-L | 78.90% | 63.38% | 41.77% | 57.62% |
+
+#### B. Paragraph-to-Video Retrieval (ActivityNet Captions)
+
+| Phương pháp | Kiến trúc / Quy mô | Gallery | R@1 | R@5 | R@10 | MedR |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| **CLIP4Clip** *(mean / seqTransf, Fine-tuned)* | CLIP ViT-B/32 | `val_1` (~4,917 videos) | 40.5% – 43.1% | 70.5% – 73.4% | 81.2% | 2.0 |
+| **UMT-L** *(Zero-shot 25M / Fine-tuned)* | ViT-L/16 | `val_1` (~4,917 videos) | 41.9% / 66.8% | — | — | — |
+| **InternVideo2-1B** *(Zero-shot)* | 1.0B Video Encoder | `val_1` (~4,917 videos) | 60.4% | 83.9% | 90.8% | — |
+| **InternVideo2-6B** *(Zero-shot)* | 6.0B Video Encoder | `val_1` (~4,917 videos) | 63.2% | 85.6% | 92.5% | — |
+| **DMR-JRG** *(tái hiện sạch `9.207` videos)* | C3D + GloVe | `Valid-Confirm` (400 videos) | 0.50% | 2.00% | — | — |
+| **VIDENTRA Champion (`Valid-Confirm 400q`)** | SigLIP2+PE-bigG+PE-L + LGBM LambdaRank | 400 videos | **91.75%** | **99.50%** | **99.50%** | **1.0** |
+| **VIDENTRA Champion (`Test 399q`)** | SigLIP2+PE-bigG+PE-L + LGBM LambdaRank | 200 videos | **92.23%** | **99.50%** | **99.75%** | **1.0** |
+| **VIDENTRA Champion (`Full 1,199q` / 1,000 GT)** | SigLIP2+PE-bigG+PE-L + LGBM LambdaRank | 1,000 videos | **84.65%** | **97.16%** | **98.50%** | **1.0** |
+| **VIDENTRA Champion (`Full 1,199q` / 2,674)** | SigLIP2+PE-bigG+PE-L + LGBM LambdaRank | 2,674 videos | **79.65%** | **96.16%** | **97.83%** | **1.0** |
 
 ### 7.2. Trên Tập Dữ Liệu VideoComp
 

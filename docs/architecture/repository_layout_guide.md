@@ -27,14 +27,14 @@ VIDENTRA/
 │   ├── asr/                         # Silero VAD, Faster-Whisper / PhoWhisper & timeline alignment
 │   ├── evidence/                    # Chuẩn hóa NFC / unaccented text & evidence store
 │   ├── indexing/                    # Augmented 864d vectors (SigLIP2+YOLO NMS), FAISS, FTS5, snapshots
-│   ├── query/                       # QueryComplexityGate, RuleBasedParser (<1ms), Qwen2.5-1.5B + 5-step validator
-│   ├── retrieval/                   # unified_pipeline.py (SSOT), videoprism_branch.py, alignment.py (Semi-Markov/Soft-Overlap DP)
+│   ├── query/                       # QueryComplexityGate, RuleBasedParser (<1ms), Qwen2.5-1.5B, translator.py (`Opus-MT VI->EN`)
+│   ├── retrieval/                   # unified_pipeline.py (SSOT V4-RL Cascade + Peak Keyframe), videoprism_branch.py, alignment.py
 │   ├── relations/                   # SpatialActionVerifier (2D bbox + DP) & three-valued relation matching
-│   ├── localization/                # Temporal proposal, boundary contrast refinement, Soft-NMS & span_grounder.py
-│   ├── ranking/                     # vlm_reranker.py (`Qwen2.5-VL-3B` NF4), learned_ranker.py (32d LTR), vedje_reranker.py, cross_modal_adapter.py
+│   ├── localization/                # Temporal proposal, boundary contrast refinement, Soft-NMS, span_grounder.py, vpg_transformer.py (`vpg_sota_v4/rl`)
+│   ├── ranking/                     # fast_reranker.py (`LightGBM LambdaRank` + Hubness + Sinkhorn OT), relevance_feedback.py (Rocchio/MMR), vlm_reranker.py (tùy chọn), learned_ranker.py
 │   ├── runtime/                     # AdmissionController & DeadlineBudget (bảo toàn 6GB VRAM)
 │   ├── storage/                     # SQLite WAL + FTS5 OfflineMetadataStore (`database.py`)
-│   ├── api/                         # FastAPI (`search`, `media` Range 206, `frames`, `exports`, Web Inspector UI)
+│   ├── api/                         # FastAPI (`search`, `media` Range 206 + H.264 clip-only, `frames`, `exports` strict `video_id,frame_index`, White Minimalist VBS UI)
 │   └── evaluation/                  # Evaluator độc lập (`multievent_evaluator.py`), provenance SHA-256, OOF GroupKFold, split lock (cô lập khỏi runtime)
 │
 ├── scripts/                         # Xem `scripts/README.md` (benchmark, chẩn đoán/huấn luyện Grounder, ingest, cloud workers, kiểm toán)

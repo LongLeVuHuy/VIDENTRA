@@ -94,3 +94,14 @@ Báo cáo tổng hợp kết quả thực thi [implementation_roadmap.md](plans/
 - **Benchmark End-to-End Local RTX 3060 6GB (`benchmark/vpg_sota_v4_upgrade_results.{json,md}`, `Tune 200q`, live uncached VLM `margin_gate=0.32`, `--coarse-to-fine-top-k 5 --vlm-refine-weakest`):**
   - **Stage-1+2 (Trước VLM):** `Video Hit@1 = 88.50%`, `Recall@20 = 99.50%`, **`Full-Chain Hit@1 = 29.50% (59/200)`**, `K=3 = 47.67%`, **`K>=4 = 15.93%`**, `Given-Video = 33.00%`, median **`323.19 ms`** (`p95 = 347.07 ms`, `p99 = 371.27 ms`).
   - **Sau VLM + Weakest-Event Boundary Refinement (End-to-End):** **`Video Hit@1 = 94.00% (188/200)`**, **`MRR@20 = 0.9632`**, **`nDCG@10 = 0.9712`**, **`Full-Chain Hit@1 = 30.50% (61/200)`** (`+3.00 pp` so với Lean Cascade trước nâng cấp), **`K=3 = 50.00%` (`Per-Event = 70.16%`)**, **`K>=4 = 15.93%`**, **`Per-Event = 58.34%`** (`+3.10 pp`), E2E median **`336.43 ms`**, mean **`1,338.97 ms`**, **`p95 = 2,866.04 ms`**, **`p99 = 3,885.86 ms`** (`< 5s`), peak VRAM **`3,053.7 MiB` alloc**.
+
+---
+
+## Phụ Lục Cập Nhật 05/12/2026 — Chốt Production VLM-Free (`vpg_sota_v4/rl` + `LightGBM LambdaRank`) & Đánh Giá Full Ground Truth (`1,199q / 4,877 events`)
+
+- **Chốt kiến trúc phục vụ mặc định (`videntra serve --backend unified`):** Tắt VLM trực tuyến mặc định (`enable_vlm=False`), ưu tiên **`vpg_sota_v4/rl`** (`span2d=off`) + **`LightGBM LambdaRank`** (31 đặc trưng, huấn luyện Zero Leakage trên `train_clean`) + **`Opus-MT VI→EN` (`Apache-2.0`)**, phát H.264 clip-only (`/v1/media/{video_id}/clip`), chọn keyframe đỉnh và xuất CSV đúng 2 cột `video_id,frame_index` (khử trùng 100 dòng, giữ nguyên ID bắt đầu bằng `-`) trên Web UI nền trắng tối giản.
+- **Đo E2E mới nhất trên RTX 3060 6GB (`benchmark/e2e_latency_accuracy_tiou_20261205.md`):** `Tune 200q` đạt **`92.50%` Video Hit@1**, **`99.00%` Hit@5**, **`0.9553` MRR@20**, **`52.66%` E2E mIoU**, **`29.00%` Full-Chain Hit@1** (`56.73%` Per-Event `tIoU ≥ 0.5`), độ trễ trung vị **`385.99 ms`** (`p99 = 452.90 ms`), peak VRAM **`851.02 MiB`**.
+- **Đánh giá toàn bộ Ground Truth (`benchmark/full_groundtruth_and_sota_comparison_20261205.md`, `SHA-256` trước/sau khớp 100%):**
+  - `Valid-Confirm 400q` (độc lập): **`91.75%` R@1**, `99.50%` R@5, `55.37%` GV mIoU, `60.16%` GV R1@0.5.
+  - `Test 399q` (niêm phong): **`92.23%` R@1**, **`59.24%` GV mIoU**, **`65.45%` GV R1@0.5**, **`43.57%` GV R1@0.7**, `35.59%` E2E FC@1.
+  - `Full 1,199q` gộp cả 3 tập (`4,877` events): **`84.65%` R@1** (`MedR = 1.0`, `220.1 ms`) trên `1,000` GT videos và **`79.65%` R@1** (`96.16%` R@5, `63.38%` GV R1@0.5, `57.62%` mIoU, `374.18 ms`) trên `2,674` videos.

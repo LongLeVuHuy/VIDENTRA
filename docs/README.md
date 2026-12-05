@@ -23,12 +23,17 @@ Thư mục `docs/` được tổ chức theo vai trò và mức độ ưu tiên 
 | [`architecture/data_contracts_and_timestamps.md`](architecture/data_contracts_and_timestamps.md) | `[Hợp đồng dữ liệu]` | Định danh bất biến, hệ quy chiếu thời gian VFR (`0-based presentation-order`, `PTS × time_base`) và schema evidence |
 | [`architecture/pipeline_architecture.md`](architecture/pipeline_architecture.md) | `[Tham chiếu sâu]` | Đặc tả chi tiết toàn bộ luồng Offline (`O01–O08`), Online Retrieval, hợp đồng lỗi và ngân sách 6GB VRAM |
 
-### 2. Kế hoạch Nghiên cứu & Lộ trình (`docs/plans/`)
+### 2. Kế hoạch Nghiên cứu, Đánh giá & Báo cáo (`docs/`)
 
 | Tệp | Mức độ | Nội dung |
 | :--- | :--- | :--- |
+| [`FULL_CHAIN_UPGRADE_REPORT.md`](FULL_CHAIN_UPGRADE_REPORT.md) | `[Báo cáo Chốt]` | Tổng kết nâng cấp toàn chuỗi `CrossModalVPGTransformer` và cấu hình Champion VLM-free `v4/rl + LightGBM LambdaRank` |
+| [`research/vpg_sota_full_chain_methods.md`](research/vpg_sota_full_chain_methods.md) | `[Nghiên cứu SOTA]` | Tổng hợp 14 bài báo VPG/Temporal Grounding (`HSCNet`, `PR-DETR`, `GIRL-DETR`, `ABRR`, `CCL`, ...) & BibTeX |
+| [`plans/antigravity_event_routing_and_grounding.md`](plans/antigravity_event_routing_and_grounding.md) | `[Hoàn tất 03/12]` | Kế hoạch sửa 4 regression routing/SSE & 3 thử nghiệm grounding trên `Tune` |
+| [`plans/antigravity_videntra_review_followup.md`](plans/antigravity_videntra_review_followup.md) | `[Hoàn tất 03/12]` | Kế hoạch khắc phục khoảng cách live query & hàng đợi SSE hữu hạn |
 | [`plans/full_chain_hit1_improvement_plan.md`](plans/full_chain_hit1_improvement_plan.md) | `[Đang triển khai]` | Kế hoạch chẩn đoán A/B1/B2/C/D cho 115 ca trượt của Grounder v4 + 6 đề xuất kỹ thuật đẩy Full-Chain Hit@1 lên 50% |
 | [`plans/implementation_roadmap.md`](plans/implementation_roadmap.md) | `[Tham chiếu]` | Lộ trình các cột mốc M0–M9, điều kiện Go/No-Go và tiêu chuẩn kiểm định |
+| [`PROGRESS.md`](PROGRESS.md) | `[Nhật ký]` | Lịch sử tiến độ, benchmark E2E mới nhất (`benchmark/e2e_latency_accuracy_tiou_20261205.md`) & đối chứng full GT (`benchmark/full_groundtruth_and_sota_comparison_20261205.md`) |
 
 ### 3. JSON Schemas & Fixtures (`docs/schemas/`)
 
