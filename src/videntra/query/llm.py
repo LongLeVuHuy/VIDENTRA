@@ -397,6 +397,84 @@ def _sanitize_id(raw_id: Any, prefix: str = "e") -> str:
     return text
 
 
+_RECONCILE_AFTER_RE = re.compile(r"\b(?:after|sau\s+khi)\b", flags=re.IGNORECASE)
+_RECONCILE_AFTER_FORWARD_RE = re.compile(
+    r"\b(?:after\s+that|afterwards?|sau\s+đó|sau\s+nay)\b",
+    flags=re.IGNORECASE,
+)
+_RECONCILE_WHILE_RE = re.compile(
+    r"\b(?:while|meanwhile|trong\s+lúc|trong\s+khi|khi\s+đang)\b",
+    flags=re.IGNORECASE,
+)
+_RECONCILE_SEQ_CUE_RE = re.compile(
+    r"\b(?:then|and\s+then|next|finally|sau\s+đó|rồi|cuối\s+cùng)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _locate_chunk_span_in_query(
+    chunk: str,
+    q_low: str,
+    *,
+    shared_stems: set[str] | None = None,
+) -> tuple[int, int] | None:
+    """Locate approximate `(start_char, end_char)` span of `chunk` inside `q_low`."""
+    toks = [t for t in _meaningful_grounding_tokens(chunk) if len(t) >= 3]
+    if not toks:
+        return None
+    unique_toks = [t for t in toks if not shared_stems or t[:4] not in shared_stems]
+    cand_toks = unique_toks if unique_toks else toks
+    hits: list[tuple[int, int]] = []
+    for tok in cand_toks:
+        m = re.search(rf"\b{re.escape(tok[:4])}\w*", q_low)
+        if m:
+            hits.append((m.start(), m.end()))
+    if not hits:
+        return None
+    starts = sorted(h[0] for h in hits)
+    ends = sorted(h[1] for h in hits)
+    return int(starts[0]), int(ends[-1])
+
+
+def _reconcile_llm_chunk_order_and_relations(
+    chunks: list[str],
+    norm_query: str,
+) -> tuple[list[str], list[str]]:
+    """Reconcile surface-order 'B after A' inversions and preserve 'while' simultaneous relations."""
+    if len(chunks) <= 1:
+        return list(chunks), []
+    q_low = unicodedata.normalize("NFC", str(norm_query or "")).lower()
+    ordered = list(chunks)
+    stem_counts: dict[str, int] = {}
+    for ch in ordered:
+        for st in {t[:4] for t in _meaningful_grounding_tokens(ch) if len(t) >= 3}:
+            stem_counts[st] = stem_counts.get(st, 0) + 1
+    shared_stems = {st for st, cnt in stem_counts.items() if cnt > 1}
+    spans = [_locate_chunk_span_in_query(ch, q_low, shared_stems=shared_stems) for ch in ordered]
+    ops = ["before"] * (len(ordered) - 1)
+
+    for i in range(len(ordered) - 1):
+        sp_a, sp_b = spans[i], spans[i + 1]
+        if sp_a is None or sp_b is None:
+            continue
+        # Only inspect pairs that still follow surface query order (avoid double-swapping already inverted pairs)
+        med_a = 0.5 * (sp_a[0] + sp_a[1])
+        med_b = 0.5 * (sp_b[0] + sp_b[1])
+        if med_a >= med_b:
+            continue
+        gap_s = min(sp_a[1], sp_b[0])
+        gap_e = max(sp_a[1], sp_b[0])
+        between = q_low[gap_s:gap_e] if gap_e > gap_s else q_low[sp_a[0] : sp_b[1]]
+        if _RECONCILE_AFTER_RE.search(between) and not _RECONCILE_AFTER_FORWARD_RE.search(between):
+            ordered[i], ordered[i + 1] = ordered[i + 1], ordered[i]
+            spans[i], spans[i + 1] = spans[i + 1], spans[i]
+            ops[i] = "before"
+        elif _RECONCILE_WHILE_RE.search(between) and not _RECONCILE_SEQ_CUE_RE.search(between):
+            ops[i] = "simultaneous"
+
+    return ordered, ops
+
+
 def _extract_json_block(raw_response: str) -> str:
     text = raw_response.strip()
     if "```json" in text:
@@ -2055,8 +2133,16 @@ class AdaptiveQueryDecomposer:
             vis = [
                 p.value or p.source_span
                 for p in graph.predicates
-                if p.kind in ("action", "attribute", "spatial") and (p.value or p.source_span)
+                if p.kind in ("action", "attribute") and (p.value or p.source_span)
             ]
+            if len(vis) == 1:
+                v_tokens = _meaningful_grounding_tokens(vis[0])
+                q_tokens_rule = _meaningful_grounding_tokens(original_query)
+                if len(v_tokens) < 2 or (
+                    len(q_tokens_rule) >= 4
+                    and (len(v_tokens & q_tokens_rule) / float(len(q_tokens_rule))) < 0.50
+                ):
+                    vis = []
             visual_clauses = tuple(dict.fromkeys(vis)) if vis else (original_query,)
             has_ocr = bool(ocr_phrases)
             has_asr = bool(asr_phrases)
@@ -2243,13 +2329,21 @@ class AdaptiveQueryDecomposer:
         validate("query_graph", fb_graph.to_dict())
         latency_ms = (time.perf_counter() - t0) * 1000.0
         self._stats["fallback_count"] += 1
-        return self._build_plan_from_rule_graph(
+        fb_plan = self._build_plan_from_rule_graph(
             fb_graph,
             original_query=norm_query,
             tier=decision.tier,
             routing_mode="fallback",
             latency_ms=latency_ms,
         )
+        if cache_key is not None:
+            if len(self._ram_cache) >= 2048:
+                try:
+                    self._ram_cache.pop(next(iter(self._ram_cache)))
+                except StopIteration:
+                    pass
+            self._ram_cache[cache_key] = fb_plan
+        return fb_plan
 
     def _prepare_llm_prompt(self, norm_query: str) -> tuple[str, str | None, int]:
         """Build `(user_prompt, system_prompt, expected_k)` for configured `prompt_version`."""
@@ -2290,7 +2384,7 @@ class AdaptiveQueryDecomposer:
                 if (
                     len(chunks) >= 2
                     and expected_k == 0
-                    and len(norm_query.split()) <= 14
+                    and len(norm_query.split()) <= 22
                     and len(split_query_sentences(norm_query)) <= 1
                     and not _TEMPORAL_CLAUSE_RE.search(norm_query)
                     and "," not in norm_query
@@ -2302,6 +2396,11 @@ class AdaptiveQueryDecomposer:
                     )
                 ):
                     chunks = [norm_query]
+                if len(norm_query.split()) >= 5 and any(
+                    len(_meaningful_grounding_tokens(ch)) == 0 or len(ch.split()) < 2
+                    for ch in chunks
+                ):
+                    raise ValueError("Degenerate single-word or stopword-only LLM chunk")
                 q_tokens = _meaningful_grounding_tokens(norm_query)
                 if len(q_tokens) >= 6:
                     c_tokens: set[str] = set()
@@ -2320,6 +2419,7 @@ class AdaptiveQueryDecomposer:
                         )
                 if expected_k >= 2 and len(chunks) != expected_k:
                     raise ValueError(f"Expected {expected_k} aligned events, got {len(chunks)}")
+                chunks, temporal_ops = _reconcile_llm_chunk_order_and_relations(chunks, norm_query)
                 data = {
                     "lang": "vi" if has_vietnamese_diacritics(norm_query) else "en",
                     "events": [
@@ -2328,7 +2428,11 @@ class AdaptiveQueryDecomposer:
                     ],
                     "spatial": [],
                     "temporal": [
-                        {"first": f"e{idx}", "op": "before", "second": f"e{idx + 1}"}
+                        {
+                            "first": f"e{idx}",
+                            "op": temporal_ops[idx - 1] if (idx - 1) < len(temporal_ops) else "before",
+                            "second": f"e{idx + 1}",
+                        }
                         for idx in range(1, len(chunks))
                     ],
                 }
@@ -2649,13 +2753,21 @@ class AdaptiveQueryDecomposer:
         validate("query_graph", fb_graph.to_dict())
         latency_ms = (time.perf_counter() - t0) * 1000.0
         self._stats["fallback_count"] += 1
-        return self._build_plan_from_rule_graph(
+        fb_plan = self._build_plan_from_rule_graph(
             fb_graph,
             original_query=norm_query,
             tier=decision.tier,
             routing_mode="fallback",
             latency_ms=latency_ms,
         )
+        if cache_key is not None:
+            if len(self._ram_cache) >= 2048:
+                try:
+                    self._ram_cache.pop(next(iter(self._ram_cache)))
+                except StopIteration:
+                    pass
+            self._ram_cache[cache_key] = fb_plan
+        return fb_plan
 
     def parse(self, query: str) -> QueryGraph:
         """Convenience wrapper returning QueryGraph directly."""

@@ -1730,6 +1730,13 @@ class UnifiedMultimodalSearchPipeline:
             diagnostics["ranked_videos"] = ranked_videos
             if self.last_diagnostics:
                 diagnostics["ranked_video_ids"] = [m.video_id for m in ranked_videos]
+            routing_plan = getattr(self, "last_routing_plan", None)
+            qg_obj = getattr(routing_plan, "query_graph", None) if routing_plan is not None else None
+            parser_status = str(
+                diagnostics.get("parser_status")
+                or getattr(getattr(qg_obj, "parser", None), "status", None)
+                or "validated"
+            )
             return {
                 "snapshot_id": snapshot_id,
                 "moments": moments,
@@ -1737,6 +1744,8 @@ class UnifiedMultimodalSearchPipeline:
                 "ranked_videos": ranked_videos,
                 "timings": timings,
                 "diagnostics": diagnostics,
+                "query_graph": qg_obj.to_dict() if qg_obj is not None else None,
+                "parser_status": parser_status,
                 "relation_assessments": relation_assessments,
             }
 
@@ -3005,7 +3014,10 @@ class UnifiedMultimodalSearchPipeline:
         ):
             raw_clauses = [str(c).strip() for c in routing_plan.visual_clauses if str(c).strip()][:24]
             source = f"routing_plan:{routing_plan.routing_mode}"
-            if len(raw_clauses) == 1 and is_redundant_visual_clause(raw_clauses[0], query):
+            if len(raw_clauses) == 1 and (
+                is_redundant_visual_clause(raw_clauses[0], query)
+                or (len(raw_clauses[0].split()) <= 2 and len(query.split()) >= 5)
+            ):
                 return [], [], source
 
             qg = getattr(routing_plan, "query_graph", None)
@@ -3426,23 +3438,16 @@ class UnifiedMultimodalSearchPipeline:
                             start_sec = max(0.0, float(min(d["start_sec"] for d in ev_spans_tuple)))
                             end_sec = min(v_dur, max(start_sec + 0.25, float(max(d["end_sec"] for d in ev_spans_tuple))))
                 if len(sub_clauses) == 1 and mb_pts_v is not None and mb_fscores_v is not None and len(mb_fscores_v) >= 4:
-                    mu_k = float(np.mean(mb_fscores_v))
-                    sd_k = float(np.std(mb_fscores_v))
-                    mx_k = float(np.max(mb_fscores_v))
-                    med_k = float(np.median(mb_fscores_v))
-                    if (mu_k > 0.0 and (sd_k / mu_k) > 0.15) or ((mx_k - med_k) > 0.05):
-                        pk_k = int(np.argmax(mb_fscores_v))
-                        st_k, en_k = expand_boundary_contrast(
-                            mb_pts_v, mb_fscores_v, v_dur, anchor_idx=pk_k, c_thresh=0.50, max_dur_ratio=0.45
-                        )
-                        if en_k > st_k:
-                            start_sec = max(0.0, min(v_dur, float(st_k)))
-                            end_sec = max(start_sec + 0.25, min(v_dur, float(en_k)))
-                            if ev_spans_tuple and isinstance(ev_spans_tuple[0], dict):
-                                sp0 = dict(ev_spans_tuple[0])
-                                sp0["start_sec"] = round(start_sec, 2)
-                                sp0["end_sec"] = round(end_sec, 2)
-                                ev_spans_tuple = (sp0,)
+                    from videntra.localization.refine import refine_single_event_vpg_span
+
+                    start_sec, end_sec = refine_single_event_vpg_span(
+                        start_sec, end_sec, mb_pts_v, mb_fscores_v, v_dur
+                    )
+                    if ev_spans_tuple and isinstance(ev_spans_tuple[0], dict):
+                        sp0 = dict(ev_spans_tuple[0])
+                        sp0["start_sec"] = round(start_sec, 2)
+                        sp0["end_sec"] = round(end_sec, 2)
+                        ev_spans_tuple = (sp0,)
             else:
                 rep_fallback = float(kf_list[0]["pts_time"]) if kf_list else 0.5 * v_dur
                 start_sec = max(0.0, rep_fallback - 4.0)
@@ -3718,8 +3723,16 @@ class UnifiedMultimodalSearchPipeline:
             interim_diag = {
                 "stage2_retrieval_path": "lean_vpg_cascade_dense128" if (use_dense128 and mb128 is not None) else "lean_vpg_cascade_48f",
                 "lean_vpg_cascade_used": True,
+                "coarse_to_fine_applied": bool(c2f_applied),
+                "adaptive_density_mode": (
+                    "dense128"
+                    if (use_dense128 and mb128 is not None)
+                    else ("c2f_48f_to_128f" if c2f_applied else "48f")
+                ),
                 "vlm_pending": bool(self.vlm_reranker is not None and self.vlm_reranker.enabled),
             }
+            qg_p = getattr(routing_plan, "query_graph", None) if routing_plan is not None else None
+            p_status_p = str(getattr(getattr(qg_p, "parser", None), "status", None) or "validated")
             try:
                 stage_callback(
                     "stage1_vpg",
@@ -3727,6 +3740,8 @@ class UnifiedMultimodalSearchPipeline:
                         "moments": list(final_results[:top_k]),
                         "timings": interim_timings,
                         "diagnostics": interim_diag,
+                        "query_graph": qg_p.to_dict() if qg_p is not None else None,
+                        "parser_status": p_status_p,
                     },
                 )
             except Exception:
@@ -3782,7 +3797,11 @@ class UnifiedMultimodalSearchPipeline:
             "parser_status": parser_status,
             "fallback_reason": None,
             "coarse_to_fine_applied": bool(c2f_applied),
-            "adaptive_density_mode": "dense128" if (use_dense128 and mb128 is not None) else "48f",
+            "adaptive_density_mode": (
+                "dense128"
+                if (use_dense128 and mb128 is not None)
+                else ("c2f_48f_to_128f" if c2f_applied else "48f")
+            ),
             "visual_candidate_ids": cand_vids,
             "union_candidate_ids": cand_vids,
             "union_dedup_vids": cand_vids,

@@ -24,6 +24,7 @@ Thư mục `scripts/` phân theo 5 nhóm chức năng chính. Các tệp `.py` g
 | [`train_cross_space_text_projector.py`](train_cross_space_text_projector.py) | Huấn luyện MLP `CrossSpaceTextProjector` chiếu truy vấn `Sig400` sang không gian `PE-bigG` / `PE-L` (opt-in) |
 | [`build_offline_vlm_narrations.py`](build_offline_vlm_narrations.py) | Tạo chỉ mục mô tả VLM ngoại tuyến batched `Qwen2.5-VL-3B NF4` (`2×2` + điểm `faithfulness`) |
 | [`backfill_local_asr.py`](backfill_local_asr.py) | Kiểm tra & chạy lại `Faster-Whisper` cho video bị lệch script (non-Latin drift) hoặc thiếu `ASR` |
+| [`backfill_local_dense128.py`](backfill_local_dense128.py) | Trích xuất bổ sung đặc trưng `dense128` 3-backbone cục bộ trên RTX 3060 6GB cho các video DB còn thiếu (Zero Leakage) |
 | [`benchmark_vlm_free_reranking.py`](benchmark_vlm_free_reranking.py) | Benchmark đối chứng VLM-free reranking & Rocchio/MMR trên `Tune` và `Valid-Confirm` |
 | [`benchmark_vi_translation.py`](benchmark_vi_translation.py) | Benchmark dịch truy vấn `VI→EN` (`Opus-MT`, `Qwen2.5-1.5B NF4`, `VinAI v2`) trên RTX 3060 6GB |
 | [`eval_live_query_gap.py`](eval_live_query_gap.py) | Đo khoảng cách benchmark A/B/C giữa cached embeddings và truy vấn live open-vocab |

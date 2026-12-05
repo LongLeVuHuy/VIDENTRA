@@ -183,3 +183,82 @@ def test_unaccented_vietnamese_uses_diacritic_restorer_then_opus_mt() -> None:
     res_fail = tr_fail.translate_query(raw)
     assert res_fail.applied is False
     assert res_fail.translated_text == raw
+
+
+def test_detect_query_language_handles_diverse_unaccented_vi_and_no_en_false_positives() -> None:
+    """Issue #3: NQ19 and diverse unaccented Vietnamese queries must detect as 'vi' without false-positiving English."""
+    vi_unaccented_cases = [
+        "cac van dong vien cu ta nang thanh ta banh mau xanh la va xanh duong qua dau trong phong tap",
+        "nhao bot bang tay trong bat inox, roi dung cay lan go can mong vien bot truoc khi nuong banh tren chao den",
+        "mot nhom nguoi choi bong chuyen tren bai bien",
+        "van dong vien nhay sao qua xa ngang trong phong tap",
+        "hai nguoi phu nu dung noi chuyen ngoai cong vien",
+    ]
+    for q in vi_unaccented_cases:
+        assert detect_query_language(q) == "vi", f"Expected vi for: {q}"
+
+    en_cases = [
+        "a man in a gray hoodie raking dry autumn leaves while small dogs play",
+        "a surfer jumps off the surfboard high into the air",
+        "weightlifters perform barbell snatches in a gym",
+        "a van drives down the road with a cat and a bat",
+        "people can do yoga on a mat",
+    ]
+    for q in en_cases:
+        assert detect_query_language(q) == "en", f"Expected en for: {q}"
+
+
+def test_qwen_llm_translator_reuses_shared_backend_and_vit5_for_unaccented() -> None:
+    """Issue #6: qwen_llm translator must reuse shared_llm_backend (0 extra VRAM) and apply ViT5 for unaccented VI."""
+    llm_prompts: list[str] = []
+    restorer_calls: list[str] = []
+
+    class _FakeSharedLLM:
+        enabled = True
+        is_loaded = True
+
+        def preload(self) -> bool:
+            return True
+
+        def generate(self, prompt: str, deadline_ms: int | None = None, system_prompt: str | None = None) -> str:
+            llm_prompts.append(prompt)
+            if "thái cực quyền" in prompt:
+                return "A large group of elderly women in white clothes practice Tai Chi in a park."
+            return "The weightlifters lift a barbell in the gym."
+
+    class _FakeRestorer:
+        def is_available(self) -> bool:
+            return True
+
+        def restore(self, text: str) -> str:
+            restorer_calls.append(text)
+            return "các vận động viên cử tạ nâng thanh tạ trong phòng tập"
+
+    tr = VietnameseToEnglishTranslator(
+        backend="qwen_llm",
+        shared_llm_backend=_FakeSharedLLM(),
+        diacritic_restorer=_FakeRestorer(),
+        cache_size=32,
+    )
+    assert tr.is_loaded is True
+    assert tr.preload() is True
+
+    r_acc = tr.translate_query("một nhóm phụ nữ tập thái cực quyền trong công viên")
+    assert r_acc.applied is True
+    assert r_acc.backend == "qwen_llm"
+    assert "Tai Chi" in r_acc.translated_text
+    assert restorer_calls == []
+
+    q_unacc = "cac van dong vien cu ta nang thanh ta trong phong tap"
+    r_unacc = tr.translate_query(q_unacc)
+    assert r_unacc.applied is True
+    assert r_unacc.backend == "vit5_diacritics+qwen_llm"
+    assert restorer_calls == [q_unacc]
+    assert "các vận động viên" in llm_prompts[-1]
+    assert "weightlifters" in r_unacc.translated_text
+
+    # Unload must not break shared backend reference
+    tr.unload()
+    assert tr.is_loaded is True
+
+

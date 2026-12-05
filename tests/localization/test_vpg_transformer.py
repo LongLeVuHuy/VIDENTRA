@@ -1267,3 +1267,37 @@ def test_calibrate_overlength_spans_with_peak_support_preserves_order_and_short_
     )
     assert short_meta["applied"] is False
     assert np.allclose(short_out, [[2.0, 12.0], [10.0, 42.0], [45.0, 58.0]])
+
+
+def test_refine_single_event_vpg_span_handles_needle_intro_spike_and_sustained_action() -> None:
+    """Issue #5: K=1 refinement must snap sharp short needles (NQ04) without clipping sustained actions (NQ14, NQ17)."""
+    from videntra.localization.refine import refine_single_event_vpg_span
+
+    # 1. NQ14-like: Sustained weightlifting plateau [12s, 175s] + single intro logo spike at 5s
+    dur14 = 198.0
+    ts14 = np.linspace(0.0, dur14, 128, dtype=np.float64)
+    sc14 = np.full(128, 0.14, dtype=np.float64)
+    sc14[(ts14 >= 12.0) & (ts14 <= 175.0)] = 0.24
+    sc14[np.argmin(np.abs(ts14 - 5.0))] = 0.31  # intro logo spike
+    s14, e14 = refine_single_event_vpg_span(5.0, 180.0, ts14, sc14, dur14)
+    inter14 = max(0.0, min(e14, 175.0) - max(s14, 12.0))
+    union14 = max(e14, 175.0) - min(s14, 12.0)
+    assert (inter14 / union14) >= 0.65, f"Sustained action clipped by intro spike: ({s14}, {e14})"
+
+    # 2. NQ04-like: Uniform surfing video [0, 115s] with sharp 4s aerial jump peak at 68.7s
+    dur04 = 115.3
+    ts04 = np.linspace(0.0, dur04, 128, dtype=np.float64)
+    sc04 = np.full(128, 0.18, dtype=np.float64)
+    sc04[(ts04 >= 66.5) & (ts04 <= 71.0)] = 0.255  # sharp localized peak
+    s04, e04 = refine_single_event_vpg_span(0.0, 115.0, ts04, sc04, dur04)
+    assert (e04 - s04) <= 30.0, f"Short needle stayed hedged: ({s04}, {e04})"
+    assert s04 <= 69.0 <= e04
+
+    # 3. NQ17-like: Broad sustained Tai Chi [34s, 218s] in 227.7s video (~80% duration) -> must NOT cap at 0.45*dur
+    dur17 = 227.7
+    ts17 = np.linspace(0.0, dur17, 128, dtype=np.float64)
+    sc17 = np.full(128, 0.10, dtype=np.float64)
+    sc17[(ts17 >= 34.0) & (ts17 <= 218.0)] = 0.25
+    s17, e17 = refine_single_event_vpg_span(30.0, 215.0, ts17, sc17, dur17)
+    assert (e17 - s17) >= 130.0, f"Sustained Tai Chi truncated by 0.45 cap: ({s17}, {e17})"
+

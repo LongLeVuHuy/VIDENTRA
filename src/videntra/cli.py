@@ -428,6 +428,8 @@ def _resolve_unified_serve_runtime(args, resolved_device: str) -> dict[str, obje
 
     if tr_arg is not None:
         translator_backend = str(tr_arg).strip().lower()
+    elif enable_llm:
+        translator_backend = "qwen_llm"
     else:
         translator_backend = "opus_mt" if has_opus_tr else "off"
 
@@ -532,10 +534,16 @@ def _build_unified_serve_pipeline(args, resolved_device: str, rt: dict[str, obje
     )
 
     translator_bk = str(rt.get("translator_backend") or "off")
+    shared_tr_llm = (
+        query_decomposer.llm_backend
+        if (translator_bk == "qwen_llm" and "query_decomposer" in locals() and getattr(query_decomposer, "llm_backend", None) is not None)
+        else None
+    )
     translator_obj = (
         VietnameseToEnglishTranslator(
             backend=translator_bk,
             device=resolved_device,
+            shared_llm_backend=shared_tr_llm,
         )
         if translator_bk != "off"
         else None

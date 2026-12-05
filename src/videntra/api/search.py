@@ -217,6 +217,15 @@ def _check_startup_ready(request: Request) -> None:
         )
 
 
+def _build_pipeline_warnings(req: SearchRequest) -> list[str]:
+    warnings = ["Snapshot provenance and frame timestamp mappings are not verified by this endpoint."]
+    if req.mode == "accurate" and not req.verify_relations:
+        warnings.append("Relation verifier was not requested.")
+    if req.mode != "accurate" and req.verify_relations:
+        warnings.append("Relation verifier requires accurate mode and was not run.")
+    return warnings
+
+
 def _prepare_pipeline_query_context(req: SearchRequest, pipeline: Any) -> tuple[dict[str, Any], str, list[str]]:
     warnings = ["Snapshot provenance and frame timestamp mappings are not verified by this endpoint."]
     eff_query = req.query
@@ -270,6 +279,7 @@ def _format_pipeline_search_payload(
     diag_summary = {
         "stage2_retrieval_path": diag_raw.get("stage2_retrieval_path"),
         "lean_vpg_cascade_used": bool(diag_raw.get("lean_vpg_cascade_used", False)),
+        "coarse_to_fine_applied": bool(diag_raw.get("coarse_to_fine_applied", False)),
         "adaptive_density_mode": diag_raw.get("adaptive_density_mode"),
         "vlm_rerank_stats": diag_raw.get("vlm_rerank_stats"),
         "vlm_pending": bool(diag_raw.get("vlm_pending", False)),
@@ -363,7 +373,7 @@ def execute_search_stream(req: SearchRequest, request: Request) -> StreamingResp
             acquired, queue_wait_ms = search_queue.wait_for_turn(ticket)
             if not acquired:
                 return
-            query_graph_dict, parser_status, warnings = _prepare_pipeline_query_context(req, pipeline)
+            warnings = _build_pipeline_warnings(req)
 
             def _on_stage(stage_name: str, payload: dict[str, Any]) -> None:
                 if stage_name != "stage1_vpg":
@@ -376,8 +386,8 @@ def execute_search_stream(req: SearchRequest, request: Request) -> StreamingResp
                     req_id=req_id,
                     snapshot_id=snapshot_id,
                     pipeline=pipeline,
-                    query_graph_dict=query_graph_dict,
-                    parser_status=parser_status,
+                    query_graph_dict=payload.get("query_graph"),
+                    parser_status=str(payload.get("parser_status") or "validated"),
                     warnings=warnings,
                     search_result=payload,
                     t0=t0,
@@ -404,12 +414,18 @@ def execute_search_stream(req: SearchRequest, request: Request) -> StreamingResp
             )
             if stream_state["first_event_type"] is None:
                 stream_state["first_event_type"] = "final"
+            qg_final = search_result.get("query_graph")
+            p_status_final = search_result.get("parser_status")
+            if not isinstance(qg_final, dict):
+                fb_qg = RuleBasedQueryParser().parse(req.query)
+                qg_final = fb_qg.to_dict()
+                p_status_final = p_status_final or fb_qg.parser.status
             final_doc = _format_pipeline_search_payload(
                 req_id=req_id,
                 snapshot_id=snapshot_id,
                 pipeline=pipeline,
-                query_graph_dict=query_graph_dict,
-                parser_status=parser_status,
+                query_graph_dict=qg_final,
+                parser_status=str(p_status_final or "validated"),
                 warnings=warnings,
                 search_result=search_result,
                 t0=t0,
@@ -504,7 +520,7 @@ def execute_search(req: SearchRequest, request: Request) -> SearchResponse:
             acquired, queue_wait_ms = search_queue.wait_for_turn(ticket)
             if not acquired:
                 raise HTTPException(status_code=499, detail="Request cancelled while waiting in queue")
-            query_graph_dict, parser_status, warnings = _prepare_pipeline_query_context(req, pipeline)
+            warnings = _build_pipeline_warnings(req)
             search_result = pipeline.search_with_metadata(
                 snapshot_id=snapshot_id,
                 verify_relations=req.verify_relations and req.mode == "accurate",
@@ -518,12 +534,18 @@ def execute_search(req: SearchRequest, request: Request) -> SearchResponse:
                 translate_vi=req.translate_vi,
                 diversity_lambda=req.diversity_lambda,
             )
+            qg_dict = search_result.get("query_graph")
+            p_status = search_result.get("parser_status")
+            if not isinstance(qg_dict, dict):
+                fb_qg = RuleBasedQueryParser().parse(req.query)
+                qg_dict = fb_qg.to_dict()
+                p_status = p_status or fb_qg.parser.status
             payload = _format_pipeline_search_payload(
                 req_id=req_id,
                 snapshot_id=snapshot_id,
                 pipeline=pipeline,
-                query_graph_dict=query_graph_dict,
-                parser_status=parser_status,
+                query_graph_dict=qg_dict,
+                parser_status=str(p_status or "validated"),
                 warnings=warnings,
                 search_result=search_result,
                 t0=t0,

@@ -18,11 +18,46 @@ VINAI_VI2EN_V2_MODEL_ID = "vinai/vinai-translate-vi2en-v2"
 VINAI_VI2EN_V2_REVISION = "ae7baa85da07dbe8e23ac26a9f5ef560c17e2138"
 
 _VI_ASCII_HINT_WORDS: frozenset[str] = frozenset({
-    "nguoi", "dan", "ong", "phu", "nu", "mac", "ao", "quan", "dang", "di",
-    "bo", "chay", "nhay", "hat", "nau", "an", "uong", "trong", "ngoai", "nha",
-    "duong", "xe", "may", "oto", "cho", "meo", "con", "mot", "hai", "ba",
-    "sau", "do", "roi", "khi", "luc", "cung", "ben", "canh", "tren", "duoi",
-    "noi", "chuyen", "cuoi", "khoc", "cam", "dat", "cat", "xem", "choi",
+    # Pronouns, classifiers, quantifiers & function words (strictly excluding EN word collisions)
+    "nguoi", "dan", "ong", "phu", "nu", "tre", "em", "nhom", "mot", "hai", "bon", "nam",
+    "sau", "bay", "tam", "chin", "muoi", "cac", "nhung", "nhieu", "vai", "cua", "cho", "voi",
+    "va", "nhung", "roi", "thi", "ma", "nhu", "khi", "luc", "cung", "deu", "khong", "chua",
+    "duoc", "dang", "se", "da", "bi", "tai", "tu", "den", "qua", "ve", "ra", "vao", "len",
+    "xuong", "trong", "ngoai", "tren", "duoi", "truoc", "ben", "canh", "giua", "gan", "xa",
+    "nay", "kia", "day", "do", "ay", "de", "bang", "vi",
+    # Common actions & scene nouns
+    "mac", "ao", "quan", "mu", "non", "giay", "dep", "kinh", "tui", "cam", "nam", "dat",
+    "cat", "xem", "choi", "di", "chay", "nhay", "hat", "cuoi", "khoc", "noi", "chuyen",
+    "dung", "ngoi", "nam", "buoc", "quay", "xoay", "nang", "ha", "day", "keo", "nem",
+    "bat", "danh", "da", "sut", "boi", "cheo", "thuyen", "luot", "song", "leo", "truot",
+    "nau", "xao", "ran", "chien", "nuong", "luoc", "hap", "nhao", "bot", "can", "tron",
+    "do", "rot", "muc", "an", "uong", "nha", "bep", "phong", "tap", "san", "cong", "vien",
+    "duong", "pho", "bai", "bien", "nuoc", "lua", "khoi", "cay", "co", "hoa", "xe", "may",
+    "oto", "dap", "cho", "meo", "con", "qua", "bong", "banh", "chao", "noi", "bat", "dia",
+    "thot", "dao", "muong", "dua", "ghe", "ban", "cua", "guong", "den",
+    # Colors & modifiers
+    "mau", "xanh", "duong", "vang", "trang", "tim", "hong", "nau", "xam", "lon", "nho",
+    "nhanh", "cham", "manh", "nhe", "cao", "thap", "dai", "ngan", "mong", "day",
+    # Sports / fitness / cooking terms
+    "van", "dong", "vien", "thanh", "sao", "xanh", "thai", "cuc", "quyen", "vot", "luoi",
+    "bong", "chuyen", "ro", "ban", "tinh", "inox", "go", "nhua", "thuy",
+}) - frozenset({"can", "ban", "man", "do", "go", "van", "bat", "cat", "bay", "hay", "may", "an", "den", "nam", "co", "da", "de", "di", "ra", "so", "to", "ma"})
+
+_VI_ASCII_BIGRAMS: frozenset[tuple[str, str]] = frozenset({
+    ("van", "dong"), ("dong", "vien"), ("cu", "ta"), ("xanh", "la"), ("xanh", "duong"),
+    ("phong", "tap"), ("qua", "dau"), ("nguoi", "dan"), ("dan", "ong"), ("phu", "nu"),
+    ("sau", "do"), ("sau", "khi"), ("truoc", "khi"), ("trong", "khi"), ("trong", "luc"),
+    ("mac", "ao"), ("di", "bo"), ("nau", "an"), ("choi", "bong"), ("bong", "chuyen"),
+    ("bai", "bien"), ("nhao", "bot"), ("nuong", "banh"), ("chao", "den"), ("con", "cho"),
+    ("con", "meo"), ("cay", "lan"), ("bat", "inox"), ("nhay", "sao"), ("luot", "song"),
+    ("cheo", "thuyen"), ("thai", "cuc"), ("cuc", "quyen"), ("cong", "vien"), ("noi", "chuyen"),
+    ("mot", "nhom"), ("hai", "nguoi"), ("ngoai", "troi"), ("can", "mong"), ("thanh", "ta"),
+})
+
+_EN_STOPWORDS: frozenset[str] = frozenset({
+    "the", "is", "are", "was", "were", "with", "from", "that", "this", "they", "their",
+    "into", "onto", "while", "after", "before", "under", "above", "wearing", "playing",
+    "holding", "doing", "showing", "walking", "running", "cooking", "between", "through",
 })
 
 _WORD_RE = re.compile(r"[A-Za-zÀ-ỹà-ỹ]+")
@@ -130,7 +165,12 @@ def detect_query_language(text: str) -> str:
     tokens = [t.lower() for t in _WORD_RE.findall(raw)]
     if len(tokens) >= 3:
         vi_hits = sum(1 for t in tokens if t in _VI_ASCII_HINT_WORDS)
-        if vi_hits >= 3 or (vi_hits >= 2 and (vi_hits / float(len(tokens))) >= 0.30):
+        bigram_hits = sum(1 for a, b in zip(tokens, tokens[1:]) if (a, b) in _VI_ASCII_BIGRAMS)
+        en_stops = sum(1 for t in tokens if t in _EN_STOPWORDS)
+        vi_score = vi_hits + 2 * bigram_hits
+        if (en_stops == 0 or vi_score >= 3 * en_stops) and (
+            vi_score >= 3 or (vi_score >= 2 and (vi_score / float(len(tokens))) >= 0.25)
+        ):
             return "vi"
     return "en"
 
@@ -186,6 +226,7 @@ class VietnameseToEnglishTranslator:
         translate_fn: Callable[[str], str] | None = None,
         unaccented_fallback_fn: Callable[[str], str] | None = None,
         diacritic_restorer: Any | None = None,
+        shared_llm_backend: Any | None = None,
         cache_size: int = 512,
         max_new_tokens: int = 160,
     ) -> None:
@@ -196,12 +237,15 @@ class VietnameseToEnglishTranslator:
             raise ValueError(f"Unsupported translator backend: {backend}")
         self.backend = bk
         self.device_pref = str(device or "auto").strip().lower()
-        self.model_dir = resolve_local_translation_dir(self.backend, model_dir) if translate_fn is None else (
-            Path(model_dir) if model_dir is not None else None
+        self.model_dir = (
+            resolve_local_translation_dir(self.backend, model_dir)
+            if (translate_fn is None and shared_llm_backend is None)
+            else (Path(model_dir) if model_dir is not None else None)
         )
         self._translate_fn = translate_fn
         self.unaccented_fallback_fn = unaccented_fallback_fn
         self._diacritic_restorer = diacritic_restorer
+        self._shared_llm_backend = shared_llm_backend
         self.cache_size = max(0, int(cache_size))
         self.max_new_tokens = max(32, int(max_new_tokens))
         self._cache: OrderedDict[str, tuple[str, str]] = OrderedDict()
@@ -212,13 +256,21 @@ class VietnameseToEnglishTranslator:
 
     @property
     def is_loaded(self) -> bool:
-        return (self._translate_fn is not None) or (self._model is not None and self._tokenizer is not None)
+        if self._translate_fn is not None:
+            return True
+        if self.backend == "qwen_llm" and self._shared_llm_backend is not None:
+            return bool(getattr(self._shared_llm_backend, "enabled", True))
+        return self._model is not None and self._tokenizer is not None
 
     def _ensure_loaded(self) -> bool:
         if self.backend == "off":
             return False
         if self._translate_fn is not None:
             return True
+        if self.backend == "qwen_llm" and self._shared_llm_backend is not None:
+            if hasattr(self._shared_llm_backend, "preload"):
+                return bool(self._shared_llm_backend.preload())
+            return bool(getattr(self._shared_llm_backend, "enabled", True))
         if self._model is not None and self._tokenizer is not None:
             return True
         if self.model_dir is None or not (self.model_dir / "config.json").is_file():
@@ -318,7 +370,20 @@ class VietnameseToEnglishTranslator:
             decoded = str(self._tokenizer.decode(out_ids[0], skip_special_tokens=True)).strip()
             return _collapse_consecutive_word_repeats(decoded)
 
-        # Qwen2.5-1.5B fallback/ablation backend
+        # Qwen2.5-1.5B shared or standalone backend
+        if self.backend == "qwen_llm" and self._shared_llm_backend is not None:
+            sys_prompt = (
+                "Translate the Vietnamese text literally and faithfully into natural English. "
+                "Preserve every object, color, action, and sequence exactly without inventing or changing details. "
+                "Output ONLY the English translation."
+            )
+            out = self._shared_llm_backend.generate(
+                str(text or "").strip(),
+                deadline_ms=4500,
+                system_prompt=sys_prompt,
+            )
+            return _collapse_consecutive_word_repeats(str(out or "").strip())
+
         messages = [
             {
                 "role": "system",
@@ -355,7 +420,7 @@ class VietnameseToEnglishTranslator:
             )
 
         t0 = time.perf_counter()
-        is_unaccented_vi = (not has_vietnamese_diacritics(raw)) and (self.backend in ("opus_mt", "vinai_v2"))
+        is_unaccented_vi = (not has_vietnamese_diacritics(raw)) and (self.backend in ("opus_mt", "vinai_v2", "qwen_llm"))
 
         with self._lock:
             cached = self._cache.get(raw)

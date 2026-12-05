@@ -705,4 +705,69 @@ def propose_soft_nms_secondary_windows(
     return proposals
 
 
+def refine_single_event_vpg_span(
+    start_sec: float,
+    end_sec: float,
+    pts_sec: Sequence[float] | np.ndarray,
+    frame_scores: Sequence[float] | np.ndarray,
+    video_dur: float,
+) -> tuple[float, float]:
+    """Refine a K=1 VPG span using peak localization without clipping sustained actions."""
+    dur = max(0.25, float(video_dur))
+    base_s = max(0.0, min(dur, float(start_sec)))
+    base_e = max(base_s + 0.25, min(dur, float(end_sec)))
+
+    pts = np.asarray(pts_sec, dtype=np.float64)
+    sc = np.asarray(frame_scores, dtype=np.float64)
+    if pts.size < 4 or sc.size != pts.size or not np.all(np.isfinite(sc)):
+        return round(base_s, 2), round(base_e, 2)
+
+    mu = float(np.mean(sc))
+    sd = float(np.std(sc))
+    med = float(np.median(sc))
+    mx = float(np.max(sc))
+    base_floor = float(np.percentile(sc, 10))
+    span_range = mx - base_floor
+    if span_range <= 1e-6:
+        return round(base_s, 2), round(base_e, 2)
+
+    z_peak = (mx - mu) / max(sd, 1e-6)
+    support_frac = float(np.mean(sc >= (base_floor + 0.45 * span_range)))
+    pk_idx = int(np.argmax(sc))
+
+    # Case A: Sharp localized needle/short moment (e.g., NQ04 aerial jump)
+    if z_peak >= 2.0 and support_frac <= 0.30:
+        # Guard against an isolated single-frame edge logo spike when body has a smoother peak
+        if pts.size >= 6 and (
+            pts[pk_idx] <= min(12.0, 0.10 * dur)
+            or pts[pk_idx] >= dur - min(8.0, 0.08 * dur)
+        ):
+            smooth = np.convolve(np.pad(sc, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid")
+            sm_pk = int(np.argmax(smooth))
+            if smooth[sm_pk] >= base_floor + 0.65 * (float(smooth[pk_idx]) - base_floor):
+                pk_idx = sm_pk
+        st_k, en_k = expand_boundary_contrast(
+            pts, sc, dur, anchor_idx=pk_idx, c_thresh=0.50, max_dur_ratio=0.45
+        )
+        if en_k > st_k:
+            return round(max(0.0, min(dur, float(st_k))), 2), round(
+                max(float(st_k) + 0.25, min(dur, float(en_k))), 2
+            )
+        return round(base_s, 2), round(base_e, 2)
+
+    # Case B: Moderately localized action -> expand without crippling 0.45 duration cap
+    if support_frac <= 0.55 and ((mu > 0.0 and (sd / mu) > 0.15) or ((mx - med) > 0.05)):
+        st_k, en_k = expand_boundary_contrast(
+            pts, sc, dur, anchor_idx=pk_idx, c_thresh=0.45, max_dur_ratio=0.75
+        )
+        if en_k > st_k:
+            return round(max(0.0, min(dur, float(st_k))), 2), round(
+                max(float(st_k) + 0.25, min(dur, float(en_k))), 2
+            )
+
+    # Case C: Broad sustained / whole-video action -> preserve VPG span
+    return round(base_s, 2), round(base_e, 2)
+
+
+
 

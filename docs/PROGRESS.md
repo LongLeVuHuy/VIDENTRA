@@ -1,5 +1,20 @@
 # Tiến độ triển khai VIDENTRA
 
+## 06/12/2026 — Kiểm Toán E2E 20 Truy Vấn Mới & Giải Quyết Toàn Bộ 7 Vấn Đề Tồn Đọng (`#1`–`#7`)
+
+- **Kiểm chứng & Sửa Triệt Để 7 Vấn Đề (`#1`–`#7`, Zero Leakage, TDD đầy đủ):**
+  1. **`#1` (P0) Xóa chạy lặp Translation & LLM Decomposition trên `/v1/search` & `/v1/search/stream` + sửa telemetry C2F:** Bỏ `_prepare_pipeline_query_context` khỏi hot path trong [`src/videntra/api/search.py`](../src/videntra/api/search.py), trả `query_graph` trực tiếp từ `search_with_metadata` (có fallback `< 1 ms` CPU `RuleBasedQueryParser` cho mock pipeline), cache cả `fallback` plan trong [`src/videntra/query/llm.py`](../src/videntra/query/llm.py), và cập nhật `adaptive_density_mode="c2f_48f_to_128f"` + `coarse_to_fine_applied` trong [`src/videntra/retrieval/unified_pipeline.py`](../src/videntra/retrieval/unified_pipeline.py). Giảm `API pre_context_overhead` từ **`1,397.6 ms → 0.44 ms`**.
+  2. **`#2` (P0) Sửa lỗi cụt clause giới từ không gian (`"under"`) & tách thừa câu đơn:** Bỏ `spatial` khỏi `visual_clauses` kèm guard `< 2` content tokens / `< 0.50` coverage trong `_build_plan_from_rule_graph`, nâng Single-Clause Guard lên `<= 22` từ và từ chối chunk `< 2` từ trong [`src/videntra/query/llm.py`](../src/videntra/query/llm.py).
+  3. **`#3` (P0) Sửa nhận diện Tiếng Việt không dấu (`detect_query_language`):** Mở rộng `_VI_ASCII_HINT_WORDS` (loại từ trùng EN), bổ sung `_VI_ASCII_BIGRAMS` và `_EN_STOPWORDS` guard trong [`src/videntra/query/translator.py`](../src/videntra/query/translator.py) (cứu `NQ19` từ Rank #6 → **Rank #1**).
+  4. **`#4` (P1) Chuẩn hóa đảo chiều `"after"` & giữ `"simultaneous"` ở LLM chunking:** Thêm `_locate_chunk_span_in_query` (lọc token trùng giữa các chunk) và `_reconcile_llm_chunk_order_and_relations` trong [`src/videntra/query/llm.py`](../src/videntra/query/llm.py).
+  5. **`#5` (P1) Sửa phân cực biên `K = 1` & ablation over-length `Tune 200q`:** Thêm `refine_single_event_vpg_span()` trong [`src/videntra/localization/refine.py`](../src/videntra/localization/refine.py) dựa trên `z_peak` + `support_frac` trên `percentile(10)` (co ngắn `dur_ratio` khoảnh khắc ngắn `22.78× → 1.84×`, `NQ03` `0.059→0.459`, `NQ04` `0.035→0.266`, `NQ17` `0.287→0.809`). Chạy ablation `Tune 200q` xác nhận giữ `grounder_calibrate_overlength=False` (`28.50%` FC@1 vs `13.50–24.50%`).
+  6. **`#6` (P1) Nâng cấp dịch `VI→EN` dùng `0 MiB` VRAM thêm:** Bổ sung `shared_llm_backend` cho `VietnameseToEnglishTranslator` trong [`src/videntra/query/translator.py`](../src/videntra/query/translator.py) và [`src/videntra/cli.py`](../src/videntra/cli.py) (tái sử dụng `Qwen2.5-1.5B NF4` đang nạp + `ViT5` CPU cho câu không dấu, tiết kiệm `-151.5 MiB` VRAM Opus-MT, giữ fallback `opus_mt` cho `--rules-only`).
+  7. **`#7` (P2) Backfill `dense128` 3-backbone cục bộ (`220/220` DB):** Tạo [`scripts/backfill_local_dense128.py`](../scripts/backfill_local_dense128.py) (Zero-Leakage Guard) trích xuất `tune_dense128_s007.npz` cho `20` video YouCook2 + `3` ActivityNet (`2,944` frames, `0` lỗi giải mã, peak `3,791.6 MiB` alloc) đưa độ phủ `tune_dense128` lên **`220/220` (`100%`)**.
+- **Tổng kết Kiểm chứng:**
+  - **20 truy vấn mới E2E (`videntra serve` defaults, RTX 3060):** `Hit@3/Hit@5`: `95% → 100%`, `MRR@20`: `0.875 → 0.892`, **E2E mIoU: `42.25% → 51.62%` (`+9.37 pp`)**, **Given-Found mIoU: `56.01% → 69.04%` (`+13.03 pp`)**, **Per-Event mIoU (GF): `35.92% → 42.95%`**, **Full-Chain Hit@1: `15% → 20%`**, **HTTP median: `2,289.9 → 1,866.0 ms`**, **Peak VRAM: `3,635 → 3,505 MiB`**, **Feedback rescue: `3/3` lên Rank #1 (`4 ms`)**.
+  - **`Tune 200q` non-regression (`--rules-only-eval`, `vpg_sota_v4/rl`):** `90.00%` VH@1 (`+0.50 pp`), `99.00%` VH@5, `28.50%` FC@1, `32.00%` GV Hit@1, `55.35%` PE@0.5, `394.0 ms` median.
+  - `videntra doctor --strict`: `ready_for_serving = true`; full `.\.venv\Scripts\python.exe -B -m pytest -q`: **`788 passed in 89.49s`** (`0 failed`).
+
 ## 05/12/2026 (2) — Kiểm Toán End-to-End 18 Truy Vấn Mới & Giải Quyết Toàn Bộ 9 Vấn Đề Tồn Đọng (P0–P2)
 
 - **Kiểm chứng & Sửa Triệt Để 9 Vấn Đề (`#1`–`#9`, Zero Leakage `train_clean` only, TDD đầy đủ):**

@@ -1638,3 +1638,122 @@ def test_llm_response_coverage_guard_and_single_clause_oversplit(tmp_path: Path)
     plan_q01 = decomp_q01.decompose(q01, mode="accurate")
     assert len(plan_q01.visual_clauses) == 1
     assert "mounted policeman" in plan_q01.visual_clauses[0].lower()
+
+
+def test_rule_fallback_spatial_preposition_does_not_truncate_visual_clause(tmp_path: Path) -> None:
+    """Issue #2: NQ13 rule/fallback path must never reduce query to bare spatial preposition 'under'."""
+    q13 = "a KCCI 8 news broadcast shows people exercising on indoor spin bikes under blue and purple lights"
+    decomp_rules = AdaptiveQueryDecomposer(rules_only=True, enable_disk_cache=False)
+    plan_rules = decomp_rules.decompose(q13, mode="accurate")
+    assert plan_rules.visual_clauses == (q13,)
+
+    decomp_fb = AdaptiveQueryDecomposer(
+        llm_backend=LocalSmallLLMBackend(generate_fn=lambda _q, **_kw: "not json"),
+        cache_path=tmp_path / "cache_q13.jsonl",
+        enable_disk_cache=False,
+        prompt_version="event-chunk-aligned-v2",
+    )
+    plan_fb = decomp_fb.decompose(q13, mode="accurate")
+    assert plan_fb.visual_clauses == (q13,)
+
+
+def test_single_clause_over_splitting_guard_handles_15_word_sentence(tmp_path: Path) -> None:
+    """Issue #2: NQ03 15-word single-action sentence without conjunctions must collapse to K=1."""
+    q03 = "the blue inflatable raft flips completely upside down in whitewater rapids showing its yellow bottom"
+    oversplit_resp = json.dumps([
+        "The blue inflatable raft flips completely upside down",
+        "The blue inflatable raft shows its yellow bottom",
+    ])
+    decomp = AdaptiveQueryDecomposer(
+        llm_backend=LocalSmallLLMBackend(generate_fn=lambda _q, **_kw: oversplit_resp),
+        cache_path=tmp_path / "cache_nq03.jsonl",
+        enable_disk_cache=False,
+        prompt_version="event-chunk-aligned-v2",
+    )
+    plan = decomp.decompose(q03, mode="accurate")
+    assert len(plan.visual_clauses) == 1
+    assert "raft" in plan.visual_clauses[0].lower()
+
+
+def test_llm_rejects_degenerate_single_word_chunk(tmp_path: Path) -> None:
+    """Issue #2: Degenerate 1-word LLM chunk ('under') must be rejected and fall back to full query."""
+    q_long = "people exercising on indoor spin bikes under blue and purple lights"
+    bad_resp = json.dumps({"events": ["under"]})
+    decomp = AdaptiveQueryDecomposer(
+        llm_backend=LocalSmallLLMBackend(generate_fn=lambda _q, **_kw: bad_resp),
+        cache_path=tmp_path / "cache_bad1w.jsonl",
+        enable_disk_cache=False,
+        prompt_version="event-chunk-aligned-v2",
+    )
+    plan = decomp.decompose(q_long, mode="accurate")
+    assert plan.visual_clauses == (q_long,)
+
+
+def test_llm_reconciles_uninverted_after_clause_and_simultaneous_while_relations(tmp_path: Path) -> None:
+    """Issue #4: Reconcile surface-order 'B after A' to [A, B] and preserve 'while' as simultaneous."""
+    # Case 1: NQ11 surface order returned by LLM -> must invert to [knit, cheer] with op='before'
+    q11 = "students cheer while holding balls of yarn in a classroom after a blonde girl knits red yarn"
+    uninverted_resp = json.dumps([
+        "Students cheer while holding balls of yarn in a classroom",
+        "A blonde girl knits red yarn",
+    ])
+    d1 = AdaptiveQueryDecomposer(
+        llm_backend=LocalSmallLLMBackend(generate_fn=lambda _q, **_kw: uninverted_resp),
+        cache_path=tmp_path / "c1.jsonl",
+        enable_disk_cache=False,
+        prompt_version="event-chunk-aligned-v2",
+    )
+    p1 = d1.decompose(q11, mode="accurate")
+    assert len(p1.visual_clauses) == 2
+    assert "knits" in p1.visual_clauses[0].lower()
+    assert "cheer" in p1.visual_clauses[1].lower()
+    t1 = [p for p in p1.query_graph.predicates if p.kind == "temporal"]
+    assert len(t1) == 1 and t1[0].operator == "before"
+
+    # Case 2: Already-inverted LLM response -> must NOT double-swap
+    inverted_resp = json.dumps([
+        "A blonde girl knits red yarn",
+        "Students cheer while holding balls of yarn in a classroom",
+    ])
+    d2 = AdaptiveQueryDecomposer(
+        llm_backend=LocalSmallLLMBackend(generate_fn=lambda _q, **_kw: inverted_resp),
+        cache_path=tmp_path / "c2.jsonl",
+        enable_disk_cache=False,
+        prompt_version="event-chunk-aligned-v2",
+    )
+    p2 = d2.decompose(q11, mode="accurate")
+    assert "knits" in p2.visual_clauses[0].lower()
+    assert "cheer" in p2.visual_clauses[1].lower()
+
+    # Case 3: Forward "after that" must NOT swap
+    q_fwd = "a man cooks eggs in a frying pan and after that eats breakfast at the table"
+    fwd_resp = json.dumps([
+        "A man cooks eggs in a frying pan",
+        "The man eats breakfast at the table",
+    ])
+    d3 = AdaptiveQueryDecomposer(
+        llm_backend=LocalSmallLLMBackend(generate_fn=lambda _q, **_kw: fwd_resp),
+        cache_path=tmp_path / "c3.jsonl",
+        enable_disk_cache=False,
+        prompt_version="event-chunk-aligned-v2",
+    )
+    p3 = d3.decompose(q_fwd, mode="accurate")
+    assert "cooks" in p3.visual_clauses[0].lower()
+    assert "eats" in p3.visual_clauses[1].lower()
+
+    # Case 4: NQ12 simultaneous 'while' -> temporal edge must be 'simultaneous'
+    q12 = "one remaining paddler tries to steer a blue raft through foaming rapids while water splashes heavily over the bow"
+    while_resp = json.dumps([
+        "One remaining paddler tries to steer a blue raft through foaming rapids",
+        "Water splashes heavily over the bow",
+    ])
+    d4 = AdaptiveQueryDecomposer(
+        llm_backend=LocalSmallLLMBackend(generate_fn=lambda _q, **_kw: while_resp),
+        cache_path=tmp_path / "c4.jsonl",
+        enable_disk_cache=False,
+        prompt_version="event-chunk-aligned-v2",
+    )
+    p4 = d4.decompose(q12, mode="accurate")
+    t4 = [p for p in p4.query_graph.predicates if p.kind == "temporal"]
+    assert len(t4) == 1 and t4[0].operator == "simultaneous"
+

@@ -509,3 +509,109 @@ def test_search_stream_sse_progressive_events_and_loading_gate():
     assert 'id="searchBtn" type="button"' in ui_html
 
 
+def test_search_and_stream_do_not_duplicate_translation_or_decompose_and_expose_c2f_diag():
+    """Issue #1: /v1/search and /v1/search/stream must translate and decompose at most once and surface C2F diagnostics."""
+    import json
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from videntra.api.app import StartupState, create_app
+    from videntra.query.rules import RuleBasedQueryParser
+    from videntra.retrieval.unified_pipeline import RankedMoment
+
+    class SpyTranslator:
+        def __init__(self):
+            self.calls = 0
+
+        def translate_query(self, query: str):
+            self.calls += 1
+            return SimpleNamespace(translated_text="a person cooks soup", applied=True)
+
+    class SpyDecomposer:
+        def __init__(self):
+            self.calls = 0
+            self.parser = RuleBasedQueryParser()
+
+        def decompose(self, query: str, mode: str = "accurate"):
+            self.calls += 1
+            qg = self.parser.parse(query)
+            return SimpleNamespace(query_graph=qg, routing_mode="llm_compact")
+
+    class SpyPipeline:
+        video_durations = {"vid_1": 40.0}
+
+        def __init__(self):
+            self.translator = SpyTranslator()
+            self.query_decomposer = SpyDecomposer()
+            self.last_routing_plan = None
+
+        def search_with_metadata(self, *, snapshot_id: str, query: str, stage_callback=None, **_kwargs):
+            tr = self.translator.translate_query(query)
+            plan = self.query_decomposer.decompose(tr.translated_text, mode="accurate")
+            self.last_routing_plan = plan
+            qg_dict = plan.query_graph.to_dict()
+            m = RankedMoment(
+                moment_id="vid_1_1.0_9.0",
+                video_id="vid_1",
+                moment_start_seconds=1.0,
+                moment_end_seconds=9.0,
+                start_original_frame_index=5,
+                end_original_frame_index=45,
+                representative_original_frame_index=25,
+                representative_timestamp_seconds=5.0,
+                ranking_score=0.91,
+                match_status="visual+lean_vpg",
+            )
+            diag = {
+                "stage2_retrieval_path": "lean_vpg_cascade_48f",
+                "lean_vpg_cascade_used": True,
+                "coarse_to_fine_applied": True,
+                "adaptive_density_mode": "c2f_48f_to_128f",
+            }
+            if stage_callback is not None:
+                stage_callback(
+                    "stage1_vpg",
+                    {
+                        "moments": [m],
+                        "timings": {"t_total_ms": 100.0},
+                        "diagnostics": dict(diag),
+                        "query_graph": qg_dict,
+                        "parser_status": "validated",
+                    },
+                )
+            return {
+                "snapshot_id": snapshot_id,
+                "moments": [m],
+                "timings": {"t_total_ms": 120.0},
+                "diagnostics": diag,
+                "query_graph": qg_dict,
+                "parser_status": "validated",
+                "relation_assessments": [None],
+            }
+
+    pipe_sync = SpyPipeline()
+    client_sync = TestClient(create_app(pipeline=pipe_sync, startup_state=StartupState(initial_status="ready")))
+    r_sync = client_sync.post("/v1/search", json={"query": "một người nấu súp", "top_k": 5})
+    assert r_sync.status_code == 200
+    assert pipe_sync.translator.calls == 1
+    assert pipe_sync.query_decomposer.calls == 1
+    body_sync = r_sync.json()
+    assert body_sync["query_graph"] is not None
+    assert body_sync["diagnostics"]["coarse_to_fine_applied"] is True
+    assert body_sync["diagnostics"]["adaptive_density_mode"] == "c2f_48f_to_128f"
+
+    pipe_sse = SpyPipeline()
+    client_sse = TestClient(create_app(pipeline=pipe_sse, startup_state=StartupState(initial_status="ready")))
+    r_sse = client_sse.post("/v1/search/stream", json={"query": "một người nấu súp", "top_k": 5})
+    assert r_sse.status_code == 200
+    assert pipe_sse.translator.calls == 1
+    assert pipe_sse.query_decomposer.calls == 1
+    events = []
+    for line in r_sse.text.splitlines():
+        if line.startswith("data:"):
+            events.append(json.loads(line.split(":", 1)[1].strip()))
+    assert len(events) == 2
+    assert events[1]["diagnostics"]["coarse_to_fine_applied"] is True
+    assert events[1]["query_graph"] is not None
+
+
+
