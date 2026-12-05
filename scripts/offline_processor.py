@@ -1174,6 +1174,8 @@ class OfflineProcessingPipeline:
                         vid_id = v_rec["video_id"]
                         audio_arr, has_aud = extract_audio_mono(v_rec["file_path"], target_sr=16000)
                         if has_aud and audio_arr is not None and len(audio_arr) > 0:
+                            from videntra.asr.transcription import detect_non_latin_script_drift
+
                             segs_iter, info = fw_model.transcribe(
                                 audio_arr,
                                 beam_size=1,
@@ -1182,8 +1184,28 @@ class OfflineProcessingPipeline:
                             )
                             det_lang = str(getattr(info, "language", "unknown") or "unknown")
                             lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+                            raw_segs_list = list(segs_iter)
+                            seg_texts = [normalize_text(seg.text) for seg in raw_segs_list]
+                            joined_txt = " ".join(seg_texts)
+                            has_drift = detect_non_latin_script_drift(
+                                joined_txt, expected_lang="en", non_latin_ratio_thresh=0.05
+                            ) or any(
+                                detect_non_latin_script_drift(t, expected_lang="en")
+                                for t in seg_texts
+                            )
+                            if det_lang not in ("en", "vi") and has_drift:
+                                segs_iter_en, info_en = fw_model.transcribe(
+                                    audio_arr,
+                                    language="en",
+                                    beam_size=1,
+                                    vad_filter=True,
+                                    temperature=0.0,
+                                )
+                                raw_segs_list = list(segs_iter_en)
+                                det_lang = str(getattr(info_en, "language", "en") or "en")
+                                lang_prob = float(getattr(info_en, "language_probability", lang_prob) or lang_prob)
                             lang_counts[det_lang] += 1
-                            for s_idx, seg in enumerate(segs_iter):
+                            for s_idx, seg in enumerate(raw_segs_list):
                                 txt = normalize_text(seg.text)
                                 st_ms = int(round(float(seg.start) * 1000))
                                 et_ms = int(round(float(seg.end) * 1000))

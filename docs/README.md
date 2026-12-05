@@ -19,7 +19,7 @@ Thư mục `docs/` được tổ chức theo vai trò và mức độ ưu tiên 
 | Tệp | Mức độ | Nội dung |
 | :--- | :--- | :--- |
 | [`architecture/repository_layout_guide.md`](architecture/repository_layout_guide.md) | `[Bắt buộc đọc]` | Cây thư mục chuẩn, phân tách mã nguồn/dữ liệu/nhãn và quy ước đặt tên |
-| [`architecture/storage_and_database_schema.md`](architecture/storage_and_database_schema.md) | `[Quan trọng]` | Phân vùng lưu trữ `data/datasets/`, `data/processed/`, `data/cache/` và schema SQLite WAL + FTS5 |
+| [`architecture/storage_and_database_schema.md`](architecture/storage_and_database_schema.md) | `[Quan trọng]` | Phân vùng lưu trữ `data/datasets/`, `data/processed/`, `data/cache/` và schema SQLite WAL + FTS5 + `OfflineVideoNarrations` |
 | [`architecture/data_contracts_and_timestamps.md`](architecture/data_contracts_and_timestamps.md) | `[Hợp đồng dữ liệu]` | Định danh bất biến, hệ quy chiếu thời gian VFR (`0-based presentation-order`, `PTS × time_base`) và schema evidence |
 | [`architecture/pipeline_architecture.md`](architecture/pipeline_architecture.md) | `[Tham chiếu sâu]` | Đặc tả chi tiết toàn bộ luồng Offline (`O01–O08`), Online Retrieval, hợp đồng lỗi và ngân sách 6GB VRAM |
 

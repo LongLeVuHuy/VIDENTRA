@@ -493,3 +493,321 @@ def test_lean_vpg_cascade_top_k_above_24_returns_unique_videos_with_best_keyfram
     assert len(out_vids) == 30
     assert len(set(out_vids)) == 30
     assert all(m.representative_original_frame_index >= 0 for m in res["moments"])
+
+
+def test_lean_vpg_cascade_supports_single_clause_k1(tmp_path: Path) -> None:
+    import json
+    import faiss
+    from videntra.localization.vpg_transformer import CrossModalVPGTransformer, save_vpg_checkpoint
+    from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
+
+    vpg_dir = tmp_path / "vpg_k1"
+    mdl = CrossModalVPGTransformer(
+        backbone_dims={"pe_bigg": 8, "pe_l": 8, "sig400": 8},
+        d_model=16,
+        d_grid=16,
+        n_heads=2,
+        n_dec_layers=1,
+    )
+    save_vpg_checkpoint(mdl, vpg_dir / "vpg_transformer_s42.pt")
+
+    mb_48 = tmp_path / "mb_48"
+    mb_48.mkdir(parents=True, exist_ok=True)
+    (mb_48 / "text_vocab.json").write_text(
+        json.dumps([{"text_id": "t_0", "text": "futsal player scoring a goal"}]),
+        encoding="utf-8",
+    )
+    n_f = 16
+    pts = np.linspace(5.0, 155.0, n_f, dtype=np.float32)
+    t_vec = np.array([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    f_target = np.zeros((n_f, 8), dtype=np.float32)
+    f_target[:, 1] = 1.0
+    # Sharp single-event peak near t = 145s (last 2 frames)
+    f_target[-2:] = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    f_other = np.zeros((n_f, 8), dtype=np.float32)
+    f_other[:, 2] = 1.0
+
+    np.savez(
+        mb_48 / "shard_s000.npz",
+        video_item_ids=np.array(["full::v_goal", "full::v_other"]),
+        video_frame_counts=np.array([n_f, n_f], dtype=np.int32),
+        video_durations_sec=np.array([160.0, 160.0], dtype=np.float32),
+        video_frame_ordinals=np.stack([np.arange(n_f, dtype=np.int32)] * 2),
+        video_frame_pts_sec=np.stack([pts, pts]),
+        text_ids=np.array(["t_0"]),
+        pe_bigg_frames=np.vstack([f_target, f_other]),
+        pe_l_frames=np.vstack([f_target, f_other]),
+        sig400_frames=np.vstack([f_target, f_other]),
+        pe_bigg_texts=t_vec,
+        pe_l_texts=t_vec,
+        sig400_texts=t_vec,
+    )
+
+    pipe = UnifiedMultimodalSearchPipeline(
+        lazy_load=True,
+        rules_only=True,
+        device="cpu",
+        vlm_rerank_enabled=False,
+        enable_grounder_v2=True,
+        grounder_v2_dir=vpg_dir,
+        multibackbone_features_dir=mb_48,
+        lean_vpg_cascade=True,
+        fast_reranker_mode="training_free",
+    )
+    raw_768 = _norm((4, 768), seed=10)
+    aug_864 = np.zeros((4, 864), dtype=np.float32)
+    aug_864[:, :768] = raw_768
+    pipe.all_embeddings = raw_768
+    pipe.augmented_embeddings = aug_864
+    pipe.index = faiss.IndexFlatIP(768); pipe.index.add(raw_768)
+    pipe.aug_index = faiss.IndexFlatIP(864); pipe.aug_index.add(aug_864)
+    pipe.keyframe_map = {
+        0: {"video_id": "v_goal", "pts_time": 10.0, "source_frame_index": 0},
+        1: {"video_id": "v_goal", "pts_time": 145.0, "source_frame_index": 14},
+        2: {"video_id": "v_other", "pts_time": 10.0, "source_frame_index": 0},
+        3: {"video_id": "v_other", "pts_time": 145.0, "source_frame_index": 14},
+    }
+    pipe.video_keyframes = {
+        "v_goal": [{"faiss_id": 0, "pts_time": 10.0, "source_frame_index": 0}, {"faiss_id": 1, "pts_time": 145.0, "source_frame_index": 14}],
+        "v_other": [{"faiss_id": 2, "pts_time": 10.0, "source_frame_index": 0}, {"faiss_id": 3, "pts_time": 145.0, "source_frame_index": 14}],
+    }
+    pipe.video_durations = {"v_goal": 160.0, "v_other": 160.0}
+    pipe.encode_texts = lambda texts, **kw: np.tile(raw_768[2:3], (len(texts), 1))  # type: ignore[method-assign]
+
+    res = pipe.search("futsal player scoring a goal", top_k=5, mode="accurate", ranking_mode="diverse_video")
+    assert res and res[0].video_id == "v_goal"
+    assert "lean_vpg" in res[0].match_status
+    assert len([m.video_id for m in res]) == len(set(m.video_id for m in res))
+    # Peak contrast localization should focus on the end goal peak (~130-160s), not [0, 160s]
+    assert res[0].moment_start_seconds >= 110.0
+    assert res[0].moment_end_seconds <= 160.0
+    pipe.close()
+
+
+def test_lean_vpg_cascade_fuses_ocr_asr_with_specificity_guardrail(tmp_path: Path) -> None:
+    import json
+    import sqlite3
+    import faiss
+    from videntra.localization.vpg_transformer import CrossModalVPGTransformer, save_vpg_checkpoint
+    from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
+
+    vpg_dir = tmp_path / "vpg_lex"
+    mdl = CrossModalVPGTransformer(
+        backbone_dims={"pe_bigg": 8, "pe_l": 8, "sig400": 8},
+        d_model=16,
+        d_grid=16,
+        n_heads=2,
+        n_dec_layers=1,
+    )
+    save_vpg_checkpoint(mdl, vpg_dir / "vpg_transformer_s42.pt")
+
+    mb_48 = tmp_path / "mb_48"
+    mb_48.mkdir(parents=True, exist_ok=True)
+    clauses = ["cooking masala dosa with turmeric", "sauteed mustard seeds in pan"]
+    (mb_48 / "text_vocab.json").write_text(
+        json.dumps([{"text_id": f"t_{i}", "text": t} for i, t in enumerate(clauses)]),
+        encoding="utf-8",
+    )
+    n_f = 10
+    pts = np.linspace(2.0, 38.0, n_f, dtype=np.float32)
+    t_vec = np.array(
+        [[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+        dtype=np.float32,
+    )
+    # v_distractor has slightly higher visual similarity (0.90) than v_recipe (0.82), while v_noise is unrelated (0.10)
+    f_dist = np.tile(np.array([[0.90, 0.43, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32), (n_f, 1))
+    f_rec = np.tile(np.array([[0.82, 0.57, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32), (n_f, 1))
+    f_noise = np.tile(np.array([[0.10, 0.99, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32), (n_f, 1))
+    np.savez(
+        mb_48 / "shard_s000.npz",
+        video_item_ids=np.array(["full::v_distractor", "full::v_recipe", "full::v_noise"]),
+        video_frame_counts=np.array([n_f, n_f, n_f], dtype=np.int32),
+        video_durations_sec=np.array([40.0, 40.0, 40.0], dtype=np.float32),
+        video_frame_ordinals=np.stack([np.arange(n_f, dtype=np.int32)] * 3),
+        video_frame_pts_sec=np.stack([pts, pts, pts]),
+        text_ids=np.array(["t_0", "t_1"]),
+        pe_bigg_frames=np.vstack([f_dist, f_rec, f_noise]),
+        pe_l_frames=np.vstack([f_dist, f_rec, f_noise]),
+        sig400_frames=np.vstack([f_dist, f_rec, f_noise]),
+        pe_bigg_texts=t_vec,
+        pe_l_texts=t_vec,
+        sig400_texts=t_vec,
+    )
+
+    pipe = UnifiedMultimodalSearchPipeline(
+        lazy_load=True,
+        rules_only=True,
+        device="cpu",
+        vlm_rerank_enabled=False,
+        enable_grounder_v2=True,
+        grounder_v2_dir=vpg_dir,
+        multibackbone_features_dir=mb_48,
+        lean_vpg_cascade=True,
+        fast_reranker_mode="training_free",
+    )
+    raw_768 = _norm((3, 768), seed=12)
+    aug_864 = np.zeros((3, 864), dtype=np.float32)
+    aug_864[:, :768] = raw_768
+    pipe.all_embeddings = raw_768
+    pipe.augmented_embeddings = aug_864
+    pipe.index = faiss.IndexFlatIP(768); pipe.index.add(raw_768)
+    pipe.aug_index = faiss.IndexFlatIP(864); pipe.aug_index.add(aug_864)
+    pipe.keyframe_map = {
+        0: {"video_id": "v_distractor", "pts_time": 10.0, "source_frame_index": 0},
+        1: {"video_id": "v_recipe", "pts_time": 10.0, "source_frame_index": 0},
+        2: {"video_id": "v_noise", "pts_time": 10.0, "source_frame_index": 0},
+    }
+    pipe.video_keyframes = {
+        "v_distractor": [{"faiss_id": 0, "pts_time": 10.0, "source_frame_index": 0}],
+        "v_recipe": [{"faiss_id": 1, "pts_time": 10.0, "source_frame_index": 0}],
+        "v_noise": [{"faiss_id": 2, "pts_time": 10.0, "source_frame_index": 0}],
+    }
+    pipe.video_durations = {"v_distractor": 40.0, "v_recipe": 40.0, "v_noise": 40.0}
+    pipe.encode_texts = lambda texts, **kw: np.tile(raw_768[0:1], (len(texts), 1))  # type: ignore[method-assign]
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE VIRTUAL TABLE fts_ocr USING fts5(observation_id, video_id, timestamp_ms, normalized_text)")
+    conn.execute("CREATE VIRTUAL TABLE fts_asr USING fts5(segment_id, video_id, start_ms, end_ms, normalized_text)")
+    conn.execute("INSERT INTO fts_ocr VALUES ('o1', 'v_recipe', 5000, 'Masala Dosa Recipe')")
+    conn.execute("INSERT INTO fts_asr VALUES ('a1', 'v_recipe', 4000, 12000, 'add turmeric powder and mustard seeds')")
+    # Generic single-word match on v_noise must NOT override visual ranking
+    conn.execute("INSERT INTO fts_asr VALUES ('a2', 'v_noise', 4000, 12000, 'pan')")
+    pipe.db_conn = conn
+
+    res = pipe.search("cooking masala dosa with turmeric. sauteed mustard seeds in pan.", top_k=3, mode="accurate")
+    assert res[0].video_id == "v_recipe"
+    assert ("ocr" in res[0].match_status) or ("asr" in res[0].match_status)
+    assert res[-1].video_id == "v_noise"
+    pipe.close()
+
+
+def test_fast_reranker_1bb_fallback_and_cross_space_projector_contract(tmp_path: Path) -> None:
+    import json
+    import faiss
+    from videntra.encoders.multibackbone_text import CrossSpaceTextProjector
+    from videntra.localization.vpg_transformer import CrossModalVPGTransformer, save_vpg_checkpoint
+    from videntra.ranking.fast_reranker import LISTWISE_FEATURE_NAMES, LightGBMLambdaRankReranker
+    from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
+
+    # 1. CrossSpaceTextProjector contract
+    proj = CrossSpaceTextProjector(in_dim=16, target_dims={"pe_l": 12, "pe_bigg": 20}, hidden_dim=32)
+    x = _norm((3, 16), seed=99)
+    out = proj.project(x)
+    assert set(out.keys()) == {"pe_l", "pe_bigg"}
+    assert out["pe_l"].shape == (3, 12) and np.allclose(np.linalg.norm(out["pe_l"], axis=1), 1.0, atol=1e-5)
+    assert out["pe_bigg"].shape == (3, 20) and np.allclose(np.linalg.norm(out["pe_bigg"], axis=1), 1.0, atol=1e-5)
+    p_ckpt = tmp_path / "text_space_projector.pt"
+    proj.save(p_ckpt)
+    loaded_proj = CrossSpaceTextProjector.load(p_ckpt, device="cpu")
+    out2 = loaded_proj.project(x)
+    assert np.allclose(out["pe_l"], out2["pe_l"], atol=1e-5)
+    assert np.allclose(out["pe_bigg"], out2["pe_bigg"], atol=1e-5)
+
+    # 2. Pipeline 1-BB lgbm_lambdarank_1bb.txt loading when active_bbs == ('sig400',)
+    rng = np.random.default_rng(123)
+    vpg_dir = tmp_path / "vpg_1bb"
+    mdl = CrossModalVPGTransformer(backbone_dims={"pe_bigg": 8, "pe_l": 8, "sig400": 8}, d_model=16, d_grid=16, n_heads=2, n_dec_layers=1)
+    save_vpg_checkpoint(mdl, vpg_dir / "vpg_transformer_s42.pt")
+    mb_48 = tmp_path / "mb_48_1bb"
+    mb_48.mkdir(parents=True, exist_ok=True)
+    (mb_48 / "text_vocab.json").write_text(json.dumps([{"text_id": "t_0", "text": "dummy cached clause"}]), encoding="utf-8")
+    n_f = 10
+    pts = np.linspace(1.0, 29.0, n_f, dtype=np.float32)
+    np.savez(
+        mb_48 / "shard_s000.npz",
+        video_item_ids=np.array(["full::v0", "full::v1"]),
+        video_frame_counts=np.array([n_f, n_f], dtype=np.int32),
+        video_durations_sec=np.array([30.0, 30.0], dtype=np.float32),
+        video_frame_ordinals=np.stack([np.arange(n_f, dtype=np.int32)] * 2),
+        video_frame_pts_sec=np.stack([pts, pts]),
+        text_ids=np.array(["t_0"]),
+        pe_bigg_frames=_norm((2 * n_f, 8), seed=1),
+        pe_l_frames=_norm((2 * n_f, 8), seed=2),
+        sig400_frames=_norm((2 * n_f, 8), seed=3),
+        pe_bigg_texts=_norm((1, 8), seed=4),
+        pe_l_texts=_norm((1, 8), seed=5),
+        sig400_texts=_norm((1, 8), seed=6),
+    )
+    fr_dir = tmp_path / "fr_1bb"
+    n_feat = len(LISTWISE_FEATURE_NAMES)
+    feats = [rng.normal(size=(4, n_feat)).astype(np.float32) for _ in range(16)]
+    labels = [np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32) for _ in range(16)]
+    for f in feats:
+        f[0, :6] += 1.5
+    lgbm_1bb = LightGBMLambdaRankReranker()
+    lgbm_1bb.fit(feats, labels, source_groups=[f"g_{i}" for i in range(16)], val_fraction=0.2, seed=42)
+    lgbm_1bb.save(fr_dir / "lgbm_lambdarank_1bb.txt")
+
+    class _MockOnline1BB:
+        def encode_clauses(self, clauses):
+            return {"sig400": _norm((len(clauses), 8), seed=7)}
+
+    pipe = UnifiedMultimodalSearchPipeline(
+        lazy_load=True,
+        rules_only=True,
+        device="cpu",
+        vlm_rerank_enabled=False,
+        enable_grounder_v2=True,
+        grounder_v2_dir=vpg_dir,
+        multibackbone_features_dir=mb_48,
+        lean_vpg_cascade=True,
+        fast_reranker_mode="lgbm_lambdarank",
+        fast_reranker_dir=fr_dir,
+        online_mb_text_encoder=_MockOnline1BB(),
+    )
+    raw_768 = _norm((2, 768), seed=10)
+    aug_864 = np.zeros((2, 864), dtype=np.float32); aug_864[:, :768] = raw_768
+    pipe.all_embeddings = raw_768; pipe.augmented_embeddings = aug_864
+    pipe.index = faiss.IndexFlatIP(768); pipe.index.add(raw_768)
+    pipe.aug_index = faiss.IndexFlatIP(864); pipe.aug_index.add(aug_864)
+    pipe.keyframe_map = {0: {"video_id": "v0", "pts_time": 5.0, "source_frame_index": 0}, 1: {"video_id": "v1", "pts_time": 5.0, "source_frame_index": 0}}
+    pipe.video_keyframes = {"v0": [{"faiss_id": 0, "pts_time": 5.0, "source_frame_index": 0}], "v1": [{"faiss_id": 1, "pts_time": 5.0, "source_frame_index": 0}]}
+    pipe.video_durations = {"v0": 30.0, "v1": 30.0}
+    pipe.encode_texts = lambda texts, **kw: np.tile(raw_768[0:1], (len(texts), 1))  # type: ignore[method-assign]
+
+    res = pipe.search("unseen query one. unseen query two.", top_k=2, mode="accurate")
+    assert res
+    assert pipe.last_diagnostics["fast_reranker"]["mode"] == "lgbm_lambdarank_1bb"
+    pipe.close()
+
+
+def test_narration_visual_faithfulness_and_gating(tmp_path: Path) -> None:
+    import sqlite3
+    from videntra.ranking.fast_reranker import (
+        score_narration_visual_faithfulness,
+        score_offline_narrations,
+    )
+
+    f_embs = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float32)
+    faithful = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    hallucinated = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)
+    assert score_narration_visual_faithfulness(faithful, f_embs) == pytest.approx(1.0, abs=1e-5)
+    assert score_narration_visual_faithfulness(hallucinated, f_embs) == pytest.approx(0.0, abs=1e-5)
+
+    db_p = tmp_path / "narr.db"
+    con = sqlite3.connect(str(db_p))
+    con.execute(
+        "CREATE TABLE OfflineVideoNarrations (video_id TEXT PRIMARY KEY, narration_text TEXT, faithfulness_score REAL)"
+    )
+    con.execute("CREATE VIRTUAL TABLE fts_narrations USING fts5(video_id UNINDEXED, narration_text)")
+    con.execute(
+        "INSERT INTO OfflineVideoNarrations VALUES (?, ?, ?)",
+        ("v_ok", "man playing soccer on grass", 0.25),
+    )
+    con.execute("INSERT INTO fts_narrations VALUES (?, ?)", ("v_ok", "man playing soccer on grass"))
+    con.execute(
+        "INSERT INTO OfflineVideoNarrations VALUES (?, ?, ?)",
+        ("v_halluc", "man playing soccer on moon", 0.05),
+    )
+    con.execute("INSERT INTO fts_narrations VALUES (?, ?)", ("v_halluc", "man playing soccer on moon"))
+    con.commit()
+    con.close()
+
+    scores = score_offline_narrations(
+        "man playing soccer",
+        ["v_ok", "v_halluc"],
+        db_path=db_p,
+        faithfulness_thresh=0.14,
+    )
+    assert scores["v_ok"] > 0.0
+    assert scores["v_halluc"] == 0.0

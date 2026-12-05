@@ -91,7 +91,7 @@ def test_bug1_stage6_populates_source_frame_indices_for_primary_and_win2():
     pipeline = _make_mock_pipeline(raw_768, aug_864, kf_map, {"vid_bimodal": vid_kfs})
     pipeline.encode_texts = _constant_encoder  # type: ignore[method-assign]
 
-    res = pipeline.search("person jumping on stage", top_k=5, ablation_config="A5")
+    res = pipeline.search("person jumping on stage", top_k=5, ablation_config="A5", ranking_mode="moment")
     assert len(res) == 2
     primary, win2 = res[0], res[1]
     assert win2.moment_id.endswith("_win2")
@@ -285,7 +285,7 @@ def test_bimodal_valley_suppresses_flat_curve_and_scales_bimodal_win2():
     }
     p_flat = _make_mock_pipeline(raw_flat, aug_flat, kf_map_flat, vid_kfs_flat)
     p_flat.encode_texts = _constant_encoder  # type: ignore[method-assign]
-    res_flat = p_flat.search("person talking", top_k=5, ablation_config="A5")
+    res_flat = p_flat.search("person talking", top_k=5, ablation_config="A5", ranking_mode="moment")
     assert len(res_flat) == 1  # No _win2 emitted when valley condition fails
 
     # Case 2: Clear bimodal curve with deep valley -> _win2 emitted with 0.85 * (s_max2 / s_max1)^2
@@ -308,7 +308,7 @@ def test_bimodal_valley_suppresses_flat_curve_and_scales_bimodal_win2():
     }
     p_bi = _make_mock_pipeline(raw_bi, aug_bi, kf_map_bi, vid_kfs_bi)
     p_bi.encode_texts = _constant_encoder  # type: ignore[method-assign]
-    res_bi = p_bi.search("person talking", top_k=5, ablation_config="A5")
+    res_bi = p_bi.search("person talking", top_k=5, ablation_config="A5", ranking_mode="moment")
     assert len(res_bi) == 2
     primary, win2 = res_bi[0], res_bi[1]
     expected_win2_score = round(primary.ranking_score * 0.85 * ((0.81 / 0.90) ** 2), 5)
@@ -535,7 +535,7 @@ def test_issue2_final_results_sorted_and_smax1_in_window():
     pipeline = _make_mock_pipeline(raw_768, aug_864, kf_map, vid_kfs)
     pipeline.encode_texts = _constant_encoder  # type: ignore[method-assign]
 
-    res = pipeline.search("person jumping", top_k=5, ablation_config="A5", ranking_mode="diverse_video")
+    res = pipeline.search("person jumping", top_k=5, ablation_config="A5", ranking_mode="moment")
     scores = [m.ranking_score for m in res]
     assert scores == sorted(scores, reverse=True)
     assert res[0].video_id == "vid_bi" and not res[0].moment_id.endswith("_win2")
@@ -717,3 +717,144 @@ def test_e5_sparse_fallback_gate_and_disk_cache(tmp_path):
     pipeline.search("person explaining physics on board", top_k=5, ablation_config="A5")
     assert called["count"] == 0
     pipeline.close()
+
+
+def test_shortlist_3bb_candidates_handles_single_tuple_index():
+    raw_768 = np.zeros((2, 768), dtype=np.float32)
+    aug_864 = np.zeros((2, 864), dtype=np.float32)
+    kf_map = {
+        0: {"video_id": "v1", "pts_time": 1.0, "source_frame_index": 0},
+        1: {"video_id": "v2", "pts_time": 2.0, "source_frame_index": 1},
+    }
+    vid_kfs = {
+        "v1": [{"faiss_id": 0, "pts_time": 1.0, "source_frame_index": 0}],
+        "v2": [{"faiss_id": 1, "pts_time": 2.0, "source_frame_index": 1}],
+    }
+    pipeline = _make_mock_pipeline(raw_768, aug_864, kf_map, vid_kfs)
+    q = np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    mb = {
+        "frame_data": {
+            "v1": {
+                "pts_sec": np.array([1.0], dtype=np.float32),
+                "pe_bigg": np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+                "pe_l": np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+                "sig400": np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+            },
+            "v2": {
+                "pts_sec": np.array([2.0], dtype=np.float32),
+                "pe_bigg": np.array([[0.2, 0.9, 0.0, 0.0]], dtype=np.float32),
+                "pe_l": np.array([[0.2, 0.9, 0.0, 0.0]], dtype=np.float32),
+                "sig400": np.array([[0.2, 0.9, 0.0, 0.0]], dtype=np.float32),
+            },
+        },
+        "tvecs": {"sig400": q},
+    }
+    res_tuple = pipeline._shortlist_3bb_candidates(mb, (0,), None, top_k=1, active_backbones=("sig400",))
+    res_list = pipeline._shortlist_3bb_candidates(mb, [0], None, top_k=1, active_backbones=("sig400",))
+    assert res_tuple and res_tuple[0][0] == "v1"
+    assert res_list and res_list[0][0] == "v1"
+    pipeline.close()
+
+
+def test_diverse_video_strictly_deduplicates_multi_window():
+    pts_bi = [2.0, 5.0, 8.0, 12.0, 18.0, 24.0, 27.0, 30.0]
+    sims_bi = [0.20, 0.90, 0.25, 0.10, 0.10, 0.25, 0.80, 0.20]
+    n_bi = len(pts_bi)
+    raw_768 = np.zeros((n_bi + 1, 768), dtype=np.float32)
+    aug_864 = np.zeros((n_bi + 1, 864), dtype=np.float32)
+    raw_768[:n_bi, 0] = sims_bi
+    aug_864[:n_bi, 0] = sims_bi
+    raw_768[n_bi, 0] = 0.82
+    aug_864[n_bi, 0] = 0.82
+
+    kf_map = {i: {"video_id": "vid_bi", "pts_time": p, "source_frame_index": i * 30} for i, p in enumerate(pts_bi)}
+    kf_map[n_bi] = {"video_id": "vid_mid", "pts_time": 5.0, "source_frame_index": 30}
+    vid_kfs = {
+        "vid_bi": [{"faiss_id": i, "pts_time": p, "source_frame_index": i * 30} for i, p in enumerate(pts_bi)],
+        "vid_mid": [{"faiss_id": n_bi, "pts_time": 5.0, "source_frame_index": 30}],
+    }
+    pipeline = _make_mock_pipeline(raw_768, aug_864, kf_map, vid_kfs)
+    pipeline.encode_texts = _constant_encoder  # type: ignore[method-assign]
+
+    res = pipeline.search("person jumping", top_k=5, ablation_config="A5", ranking_mode="diverse_video")
+    vids = [m.video_id for m in res]
+    assert len(vids) == len(set(vids)), f"Duplicate video_ids in diverse_video mode: {vids}"
+    assert vids == ["vid_bi", "vid_mid"]
+    pipeline.close()
+
+
+def test_shortlist_3bb_two_level_centroid_prefilter_recall_on_1000_videos():
+    rng = np.random.default_rng(2026)
+    dim = 32
+    q_vecs = rng.standard_normal((3, dim)).astype(np.float32)
+    q_vecs /= np.linalg.norm(q_vecs, axis=1, keepdims=True)
+
+    fd_map = {}
+    planted_ids = {f"vid_{i:04d}" for i in range(24)}
+    for i in range(1000):
+        vid = f"vid_{i:04d}"
+        frames = rng.standard_normal((8, dim)).astype(np.float32)
+        if vid in planted_ids:
+            frames[1] = q_vecs[0] + 0.05 * rng.standard_normal(dim).astype(np.float32)
+            frames[4] = q_vecs[1] + 0.05 * rng.standard_normal(dim).astype(np.float32)
+            frames[6] = q_vecs[2] + 0.05 * rng.standard_normal(dim).astype(np.float32)
+        frames /= np.linalg.norm(frames, axis=1, keepdims=True)
+        fd_map[vid] = {
+            "pts_sec": np.linspace(1.0, 8.0, 8, dtype=np.float32),
+            "sig400": frames,
+            "pe_l": frames,
+            "pe_bigg": frames,
+        }
+
+    mb = {"frame_data": fd_map, "tvecs": {}}
+    pipe = UnifiedMultimodalSearchPipeline(lazy_load=True, use_disk_cache=False, enable_videoprism=False, ltr_model_path=None)
+    top24 = pipe._shortlist_3bb_candidates(
+        mb,
+        (),
+        None,
+        cl_embs_override={"sig400": q_vecs},
+        active_backbones=("sig400",),
+        top_k=24,
+        prefilter_top_k=250,
+        prefilter_min_videos=500,
+    )
+    cache = mb.get("_packed_cache") or {}
+    assert "vid_means" in cache
+    assert cache.get("_last_used_centroid_prefilter") is True
+    got_ids = {vid for vid, _ in top24}
+    recall = len(got_ids & planted_ids) / float(len(planted_ids))
+    assert recall >= 0.99, f"Expected Recall@24 >= 0.99, got {recall:.3f}"
+    pipe.close()
+
+
+def test_extract_sig400_text_only_and_resolve_dir_prefers_text_only(tmp_path):
+    import torch
+    from safetensors.torch import load_file, save_file
+    from videntra.encoders.multibackbone_text import extract_sig400_text_only, resolve_local_sig400_dir
+
+    src_dir = tmp_path / "full_hf"
+    dst_dir = tmp_path / "text_only"
+    src_dir.mkdir(parents=True)
+    (src_dir / "config.json").write_text('{"model_type":"siglip"}', encoding="utf-8")
+    (src_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    save_file(
+        {
+            "text_model.embeddings.position_embedding.weight": torch.zeros((4, 4)),
+            "text_model.final_layer_norm.bias": torch.zeros((4,)),
+            "vision_model.embeddings.patch_embedding.weight": torch.ones((4, 4)),
+            "logit_scale": torch.ones((1,)),
+        },
+        str(src_dir / "model.safetensors"),
+    )
+
+    out_dir = extract_sig400_text_only(src_dir, dst_dir)
+    assert out_dir == dst_dir
+    assert (dst_dir / "config.json").is_file()
+    assert (dst_dir / "tokenizer.json").is_file()
+    loaded_tensors = load_file(str(dst_dir / "model.safetensors"))
+    assert set(loaded_tensors.keys()) == {
+        "text_model.embeddings.position_embedding.weight",
+        "text_model.final_layer_norm.bias",
+    }
+    resolved = resolve_local_sig400_dir(model_dir=None, text_only_dir=dst_dir)
+    assert resolved == dst_dir

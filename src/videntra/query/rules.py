@@ -371,6 +371,16 @@ def split_query_sentences(query: str) -> list[str]:
     return parts if len(parts) >= 2 else [raw]
 
 
+_TRAILING_CONJ_RE = re.compile(
+    r"(?:,\s*|\s+)(?:and|và|or|but|rồi|then)\s*$",
+    flags=re.IGNORECASE,
+)
+_POST_AFTER_SEQ_RE = re.compile(
+    r"(?:,\s*(?:and\s+)?(?:then|afterwards|later|next|finally|sau\s+đó|tiếp\s+theo)\b|;\s*)",
+    flags=re.IGNORECASE,
+)
+
+
 def _normalize_clause_fragment(fragment: str) -> tuple[str, str]:
     """Strip edge punctuation & discourse connectives, returning (cleaned_text, relation_hint)."""
     text = fragment.strip().strip(".,;:!?").strip()
@@ -382,6 +392,7 @@ def _normalize_clause_fragment(fragment: str) -> tuple[str, str]:
         text = _SEQUENTIAL_MARKER_RE.sub("", text).strip(".,;:!? ").strip()
     elif re.match(r"^(?:and|và|thì)\s+", text, flags=re.IGNORECASE):
         text = re.sub(r"^(?:and|và|thì)\s+", "", text, flags=re.IGNORECASE).strip(".,;:!? ").strip()
+    text = _TRAILING_CONJ_RE.sub("", text).strip(".,;:!? ").strip()
     return text, relation
 
 
@@ -485,12 +496,21 @@ def split_event_clauses_with_relations(
                 sub_parts = _AFTER_SPLIT_RE.split(sent_clean, maxsplit=1)
                 if len(sub_parts) == 2:
                     head_clean, _ = _normalize_clause_fragment(sub_parts[0])
-                    tail_pairs = _split_forward_tokens(sub_parts[1], sent_rel)
-                    if len(head_clean.split()) >= 2 and tail_pairs:
-                        # "A after B[, then C]" -> chronologically B before A [before C]
-                        ordered_pairs.append((tail_pairs[0][0], sent_rel))
+                    tail_raw = sub_parts[1]
+                    m_seq = _POST_AFTER_SEQ_RE.search(tail_raw)
+                    if m_seq is not None:
+                        b_raw = tail_raw[: m_seq.start()].strip()
+                        c_raw = tail_raw[m_seq.end() :].strip()
+                        b_pairs = _split_forward_tokens(b_raw, sent_rel)
+                        c_pairs = _split_forward_tokens(c_raw, "before") if c_raw else []
+                    else:
+                        b_pairs = _split_forward_tokens(tail_raw, sent_rel)
+                        c_pairs = []
+                    if len(head_clean.split()) >= 2 and b_pairs:
+                        # "A after B1 and B2[, then C]" -> chronologically [B1, B2] before A [before C]
+                        ordered_pairs.extend(b_pairs)
                         ordered_pairs.append((head_clean, "before"))
-                        ordered_pairs.extend(tail_pairs[1:])
+                        ordered_pairs.extend(c_pairs)
                         continue
 
             local_pairs = _split_forward_tokens(sent_clean, sent_rel)

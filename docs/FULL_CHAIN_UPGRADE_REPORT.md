@@ -105,3 +105,18 @@ Báo cáo tổng hợp kết quả thực thi [implementation_roadmap.md](plans/
   - `Valid-Confirm 400q` (độc lập): **`91.75%` R@1**, `99.50%` R@5, `55.37%` GV mIoU, `60.16%` GV R1@0.5.
   - `Test 399q` (niêm phong): **`92.23%` R@1**, **`59.24%` GV mIoU**, **`65.45%` GV R1@0.5**, **`43.57%` GV R1@0.7**, `35.59%` E2E FC@1.
   - `Full 1,199q` gộp cả 3 tập (`4,877` events): **`84.65%` R@1** (`MedR = 1.0`, `220.1 ms`) trên `1,000` GT videos và **`79.65%` R@1** (`96.16%` R@5, `63.38%` GV R1@0.5, `57.62%` mIoU, `374.18 ms`) trên `2,674` videos.
+
+### Phụ Lục Khắc Phục 9 Vấn Đề P0–P2 & Kiểm Chứng Toàn Hệ Thống (`05/12/2026 — Đợt 2`)
+
+- **9 hạng mục P0–P2 đã hoàn tất & kiểm chứng (`780 passed, 4 warnings in 93.59s`, `videntra doctor --strict` OK):**
+  1. **#1 (P0):** Vá `AxisError` khi preload tại `src/videntra/cli.py` (`(0,)` → `[0]`) và chuẩn hóa 2D tại `_shortlist_3bb_candidates`.
+  2. **#2 (P0):** Khử trùng tuyệt đối `video_id` ở chế độ `diverse_video` và bật Lean VPG Cascade cho cả truy vấn 1 sự kiện (`K >= 1`) kèm `expand_boundary_contrast`.
+  3. **#3 (P0):** Hợp nhất `fts_ocr`/`fts_asr`/`E5` vào `_run_lean_vpg_cascade` (`IDF >= 1.50`, bonus `<= 0.24` có cổng Visual Consensus).
+  4. **#4 (P0):** Huấn luyện & bật mặc định `lgbm_lambdarank_1bb.txt` cho truy vấn open-vocab `1-BB` (`Tune 200q` `VH@1 = 90.50%`), kèm `CrossSpaceTextProjector` (`val_cos = 0.9050/0.8930`, opt-in `enable_projector=False` vì `VH@1 = 88.50%`).
+  5. **#5 (P1):** Pinned `hao0256/vit5-vietnamese-diacritics` (`MIT`, CPU `0 MiB` VRAM) khôi phục dấu tiếng Việt + `_collapse_consecutive_word_repeats` cho `Opus-MT`.
+  6. **#6 (P1):** Bổ sung Content-Token Coverage Guard (`>= 0.82`), luật `"A after B1 and B2"` và sửa regex `_FAST_BYPASS_MODAL_RE` để không nuốt `"inside"`.
+  7. **#7 (P1):** Thêm `compute_temporal_w1_reward` (`vpg_sota_v4_w1` đạt `90.50% VH@1`, `55.81% Ev>=0.5`, `28.00% FC@1`) và `calibrate_overlength_spans_with_peak_support` (opt-in); giữ `vpg_sota_v4/rl` mặc định (`28.50% FC@1`, `373.4 ms`).
+  8. **#8 (P2):** Bổ sung `normalize_ocr_text_for_index` (`5,655` dòng `fts_ocr`), tái tạo `220/220` `OfflineVideoNarrations` lưới `2×2` kèm cổng `faithfulness >= 0.14` (`44/220` gated), và vá lỗi ASR lệch script qua `FasterWhisperTranscriber` (`scripts/backfill_local_asr.py`, sửa `-q9qwqV7onA` từ `59` Devanagari sang `125` English segs).
+  9. **#9 (P2):** Tách `models/siglip2_so400m_text_only` (`4,366.5 -> 2,732.8 MB`, `0` warning, `cos=1.000000`, cold load+encode `11,810.4ms -> 4,055.8ms`) và thêm Stage-1 2-level centroid pre-filter (`prefilter_min_videos=5000`, `Top-600`).
+- **Kết quả E2E trên 18 truy vấn mới (RTX 3060 6GB, cấu hình phục vụ mặc định):** **`Hit@1 = 15/18 (83.3%)`**, **`Hit@5 = 17/18 (94.4%)`**, **`Hit@10/20 = 18/18 (100.0%)`**, **`MRR@20 = 0.8812`**, `Unique Top-5 = 18/18`, `Event tIoU (n=39) = 0.372`, median **`1,678.3 ms`** (`p95 = 4,246.8 ms`), peak VRAM `3,323.8 MiB` alloc.
+- **Kiểm chứng không hồi quy `Tune 200q` (`vpg_sota_v4/rl`, `--rules-only-eval`):** `VH@1 = 89.50%`, `VH@5 = 99.00%`, `Recall@20 = 99.50%`, `MRR@20 = 0.9353`, `FC@1 = 28.50%`, `GV Hit@1 = 32.00%`, `Per-Event tIoU>=0.5 = 55.01%`, median **`373.4 ms`**.

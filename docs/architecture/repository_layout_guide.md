@@ -22,16 +22,16 @@ VIDENTRA/
 │   ├── ingestion/                   # PyAV probe, presentation-order decode, IngestionJobManager atomic resume
 │   ├── timeline/                    # 0-based presentation-order PTS ledger & time_base mapping
 │   ├── sampling/                    # HybridAdaptiveSampler (`hybrid_adaptive` + 63-AC pHash), OCR probes, compare
-│   ├── encoders/                    # SigLIP2 & encoder abstractions
+│   ├── encoders/                    # SigLIP2, `siglip2_so400m_text_only` (`extract_sig400_text_only`) & `CrossSpaceTextProjector`
 │   ├── ocr/                         # Text detection, GeneralOCR / VietOCR routing & tracking
-│   ├── asr/                         # Silero VAD, Faster-Whisper / PhoWhisper & timeline alignment
-│   ├── evidence/                    # Chuẩn hóa NFC / unaccented text & evidence store
+│   ├── asr/                         # Silero VAD, Faster-Whisper (`FasterWhisperTranscriber`) / PhoWhisper, script-drift guard & timeline alignment
+│   ├── evidence/                    # Chuẩn hóa NFC / `normalize_ocr_text_for_index` / unaccented text & evidence store
 │   ├── indexing/                    # Augmented 864d vectors (SigLIP2+YOLO NMS), FAISS, FTS5, snapshots
-│   ├── query/                       # QueryComplexityGate, RuleBasedParser (<1ms), Qwen2.5-1.5B, translator.py (`Opus-MT VI->EN`)
-│   ├── retrieval/                   # unified_pipeline.py (SSOT V4-RL Cascade + Peak Keyframe), videoprism_branch.py, alignment.py
+│   ├── query/                       # QueryComplexityGate, RuleBasedParser (<1ms), Qwen2.5-1.5B (+ Coverage Guard), translator.py (`ViT5` CPU + `Opus-MT VI->EN`)
+│   ├── retrieval/                   # unified_pipeline.py (SSOT V4-RL Cascade K>=1 + Lexical FTS5/E5 + Prefilter + Peak Keyframe), videoprism_branch.py, alignment.py
 │   ├── relations/                   # SpatialActionVerifier (2D bbox + DP) & three-valued relation matching
-│   ├── localization/                # Temporal proposal, boundary contrast refinement, Soft-NMS, span_grounder.py, vpg_transformer.py (`vpg_sota_v4/rl`)
-│   ├── ranking/                     # fast_reranker.py (`LightGBM LambdaRank` + Hubness + Sinkhorn OT), relevance_feedback.py (Rocchio/MMR), vlm_reranker.py (tùy chọn), learned_ranker.py
+│   ├── localization/                # Temporal proposal, boundary contrast refinement, Soft-NMS, span_grounder.py, vpg_transformer.py (`vpg_sota_v4/rl` + W1 RL + peak calibration)
+│   ├── ranking/                     # fast_reranker.py (`LightGBM LambdaRank 1-BB/3-BB` + Narration Faithfulness + Hubness + Sinkhorn OT), relevance_feedback.py (Rocchio/MMR), vlm_reranker.py (tùy chọn), learned_ranker.py
 │   ├── runtime/                     # AdmissionController & DeadlineBudget (bảo toàn 6GB VRAM)
 │   ├── storage/                     # SQLite WAL + FTS5 OfflineMetadataStore (`database.py`)
 │   ├── api/                         # FastAPI (`search`, `media` Range 206 + H.264 clip-only, `frames`, `exports` strict `video_id,frame_index`, White Minimalist VBS UI)
@@ -44,7 +44,7 @@ VIDENTRA/
 │   └── local/asset_roots.example.json
 ├── models/
 │   ├── ranking/videntra_ltr.json    # Trọng số 32d Monotonic LightGBM (phiên bản nhỏ tracked trong Git)
-│   └── {asr,detection,llm,ocr,siglip2}/  # Weights nặng ngoài Git (`.gitignore`)
+│   └── {asr,detection,llm,ocr,siglip2,siglip2_so400m_text_only,translation}/  # Weights nặng ngoài Git (`.gitignore`)
 ├── benchmark/                       # Xem `benchmark/README.md` (`activitynet_videocomp_benchmark_results.*`, `local_unified_benchmark_results.*`)
 │   └── archive/                     # Lưu trữ mốc lịch sử để đối chiếu hồi quy (không xóa)
 ├── data/                            # Dữ liệu runtime (media/FAISS/DB ngoài Git)

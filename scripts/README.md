@@ -19,9 +19,11 @@ Thư mục `scripts/` phân theo 5 nhóm chức năng chính. Các tệp `.py` g
 | :--- | :--- |
 | [`diagnose_v3_abcd.py`](diagnose_v3_abcd.py) | Phân loại lỗi A / B1 / B2 / C / D trên các truy vấn đúng video nhưng trượt chuỗi |
 | [`diagnose_full_chain_upgrade.py`](diagnose_full_chain_upgrade.py) | Chẩn đoán đa điểm nghẽn (§1–§5: capture, 1bb vs 3bb, lưới 48/128, fusion, Rules vs LLM) |
-| [`train_vpg_transformer.py`](train_vpg_transformer.py) | Huấn luyện `CrossModalVPGTransformer` (`vpg_sota_v3`, `vpg_sota_v3_span2d`, `vpg_sota_v4/rl` + Motion + C2F + RL) |
-| [`train_fast_rerankers.py`](train_fast_rerankers.py) | Huấn luyện `LightGBM LambdaRank` (31 đặc trưng) & `CrossVideoSetReranker` trên `train_clean` (`0` overlap) |
-| [`build_offline_vlm_narrations.py`](build_offline_vlm_narrations.py) | Tạo chỉ mục mô tả VLM ngoại tuyến batched `Qwen2.5-VL-3B NF4` (`1.07s/video`) |
+| [`train_vpg_transformer.py`](train_vpg_transformer.py) | Huấn luyện `CrossModalVPGTransformer` (`vpg_sota_v3`, `vpg_sota_v3_span2d`, `vpg_sota_v4/rl`, `--w1-reward-weight`) |
+| [`train_fast_rerankers.py`](train_fast_rerankers.py) | Huấn luyện `LightGBM LambdaRank` (31 đặc trưng, `--backbones` 3-BB / `sig400` 1-BB) & `CrossVideoSetReranker` trên `train_clean` (`0` overlap) |
+| [`train_cross_space_text_projector.py`](train_cross_space_text_projector.py) | Huấn luyện MLP `CrossSpaceTextProjector` chiếu truy vấn `Sig400` sang không gian `PE-bigG` / `PE-L` (opt-in) |
+| [`build_offline_vlm_narrations.py`](build_offline_vlm_narrations.py) | Tạo chỉ mục mô tả VLM ngoại tuyến batched `Qwen2.5-VL-3B NF4` (`2×2` + điểm `faithfulness`) |
+| [`backfill_local_asr.py`](backfill_local_asr.py) | Kiểm tra & chạy lại `Faster-Whisper` cho video bị lệch script (non-Latin drift) hoặc thiếu `ASR` |
 | [`benchmark_vlm_free_reranking.py`](benchmark_vlm_free_reranking.py) | Benchmark đối chứng VLM-free reranking & Rocchio/MMR trên `Tune` và `Valid-Confirm` |
 | [`benchmark_vi_translation.py`](benchmark_vi_translation.py) | Benchmark dịch truy vấn `VI→EN` (`Opus-MT`, `Qwen2.5-1.5B NF4`, `VinAI v2`) trên RTX 3060 6GB |
 | [`eval_live_query_gap.py`](eval_live_query_gap.py) | Đo khoảng cách benchmark A/B/C giữa cached embeddings và truy vấn live open-vocab |
@@ -40,7 +42,7 @@ Thư mục `scripts/` phân theo 5 nhóm chức năng chính. Các tệp `.py` g
 | [`offline_processor.py`](offline_processor.py) | Pipeline streaming giải mã PyAV, lấy mẫu `hybrid_adaptive` và ghi SQLite/FAISS |
 | [`extract_all_keyframes.py`](extract_all_keyframes.py) | Trích xuất keyframe PyAV theo presentation-order, kiểm tra JPEG hợp lệ và ghi atomic |
 | [`rebuild_corpus_hybrid_adaptive.py`](rebuild_corpus_hybrid_adaptive.py) | Tái xây dựng toàn corpus theo chiến lược `hybrid_adaptive` và remap `ASR`/`OCR` |
-| [`build_e5_text_index.py`](build_e5_text_index.py) | Tạo chỉ mục dense text `multilingual-e5-small` (`384d`) cho bằng chứng `OCR`/`ASR` |
+| [`build_e5_text_index.py`](build_e5_text_index.py) | Tạo chỉ mục dense text `multilingual-e5-small` (`384d`) cho bằng chứng `OCR`/`ASR` & `OfflineVideoNarrations` |
 | [`build_videoprism_corpus_index.py`](build_videoprism_corpus_index.py) | Tạo và nạp chỉ mục clip/sub-clip `VideoPrism` |
 | [`prewarm_llm_query_cache.py`](prewarm_llm_query_cache.py) | Tiền tính cache kế hoạch phân rã câu hỏi (`QueryGraph`) cho `Qwen2.5-1.5B` |
 | [`export_to_aic_format.py`](export_to_aic_format.py) | Xuất kết quả theo định dạng chuẩn cuộc thi AI Challenge (`aic_kis`) |

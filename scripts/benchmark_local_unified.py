@@ -474,6 +474,7 @@ def main() -> None:
     parser.add_argument("--span2d-gain-thresh", type=float, default=0.10)
     parser.add_argument("--span2d-blend", type=float, default=1.0)
     parser.add_argument("--vlm-refine-weakest", action="store_true", default=False)
+    parser.add_argument("--grounder-calibrate-overlength", action="store_true", default=False)
     parser.add_argument("--grounder-vpg-rerank-weight", type=float, default=0.0)
     parser.add_argument("--grounder-vpg-alpha", type=float, default=0.25)
     parser.add_argument("--grounder-dp-rerank-weight", type=float, default=0.08)
@@ -578,6 +579,7 @@ def main() -> None:
         "grounder_vpg_alpha": float(args.grounder_vpg_alpha),
         "grounder_dp_rerank_weight": float(args.grounder_dp_rerank_weight),
         "grounder_stage6_fallback_top_k": int(args.grounder_stage6_fallback_top_k),
+        "grounder_calibrate_overlength": bool(args.grounder_calibrate_overlength),
     }
     n_vlm_req = max(0, min(int(args.run_vlm_slice), len(an_queries)))
 

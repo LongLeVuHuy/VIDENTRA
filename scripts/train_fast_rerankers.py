@@ -61,16 +61,18 @@ def build_packed_gallery(
     store: Mapping[str, Any],
     query_bank: Mapping[str, np.ndarray] | None = None,
     *,
+    backbones: Sequence[str] = BACKBONES,
     k_hub: int = 20,
     dis_tau: float = 0.05,
 ) -> dict[str, Any]:
     """Pack frame embeddings, video mean embeddings, and query-independent hubness radii."""
+    eff_bbs = tuple(backbones)
     fd_map = store["frame_data"]
     vids: list[str] = []
     starts: list[int] = []
     lengths: list[int] = []
-    chunks: dict[str, list[np.ndarray]] = {b: [] for b in BACKBONES}
-    vid_mean_chunks: dict[str, list[np.ndarray]] = {b: [] for b in BACKBONES}
+    chunks: dict[str, list[np.ndarray]] = {b: [] for b in eff_bbs}
+    vid_mean_chunks: dict[str, list[np.ndarray]] = {b: [] for b in eff_bbs}
     pts_list: list[np.ndarray] = []
     durs: list[float] = []
     cur = 0
@@ -91,7 +93,7 @@ def build_packed_gallery(
         pts_arr = np.asarray(pts, dtype=np.float64)
         pts_list.append(pts_arr)
         durs.append(max(1.0, float(fd.get("duration", 0.0)), float(pts_arr[-1])))
-        for b in BACKBONES:
+        for b in eff_bbs:
             arr = l2_normalize_np(np.asarray(fd[b], dtype=np.float32))
             chunks[b].append(arr)
             vid_mean_chunks[b].append(l2_normalize_np(arr.mean(axis=0)))
@@ -104,15 +106,15 @@ def build_packed_gallery(
         "lengths": np.asarray(lengths, dtype=np.int64),
         "pts_list": pts_list,
         "durs": durs,
-        "frames": {b: np.ascontiguousarray(np.vstack(chunks[b])) for b in BACKBONES},
-        "vid_means": {b: np.ascontiguousarray(np.vstack(vid_mean_chunks[b])) for b in BACKBONES},
+        "frames": {b: np.ascontiguousarray(np.vstack(chunks[b])) for b in eff_bbs},
+        "vid_means": {b: np.ascontiguousarray(np.vstack(vid_mean_chunks[b])) for b in eff_bbs},
         "vid_concat": l2_normalize_np(
-            np.concatenate([np.vstack(vid_mean_chunks[b]) for b in BACKBONES], axis=1)
+            np.concatenate([np.vstack(vid_mean_chunks[b]) for b in eff_bbs], axis=1)
         ),
         "hub_radii": {},
     }
     if query_bank is not None:
-        for b in BACKBONES:
+        for b in eff_bbs:
             bk_key = f"{b}_clauses" if f"{b}_clauses" in query_bank else b
             if bk_key in query_bank:
                 packed["hub_radii"][b] = compute_gallery_hubness_radii(
@@ -261,9 +263,9 @@ def extract_pool_candidate_features(
         vm, sa, ex = vpg_res_by_vid.get(vid, (0.0, 0.0, {}))
         raw_rows.append({
             "base_3bb_raw": float(base_scores[idx]),
-            "_pe_bigg_raw": bb_raw_vid.get("pe_bigg", 0.0),
-            "_pe_l_raw": bb_raw_vid.get("pe_l", 0.0),
-            "_sig400_raw": bb_raw_vid.get("sig400", 0.0),
+            "_pe_bigg_raw": bb_raw_vid.get("pe_bigg", bb_raw_vid.get(eff_bbs[0], 0.0)),
+            "_pe_l_raw": bb_raw_vid.get("pe_l", bb_raw_vid.get(eff_bbs[0], 0.0)),
+            "_sig400_raw": bb_raw_vid.get("sig400", bb_raw_vid.get(eff_bbs[-1], 0.0)),
             "csls_mean": float(np.mean(csls_max)),
             "csls_min": float(np.min(csls_max)),
             "dis_mean": float(np.mean(dis_max)),
@@ -312,12 +314,20 @@ def main() -> None:
     parser.add_argument("--top-k-pool", type=int, default=24)
     parser.add_argument("--max-queries", type=int, default=2400)
     parser.add_argument("--fn-cos-thresh", type=float, default=0.88)
+    parser.add_argument("--backbones", type=str, default="pe_bigg,pe_l,sig400")
+    parser.add_argument("--out-model-name", type=str, default="lgbm_lambdarank.txt")
+    parser.add_argument("--pools-name", type=str, default="train_clean_pools.npz")
+    parser.add_argument("--skip-set-reranker", action="store_true", default=False)
     parser.add_argument("--rebuild-pools", action="store_true", default=False)
     args = parser.parse_args()
 
+    active_bbs = tuple(b.strip() for b in str(args.backbones).split(",") if b.strip())
+    if not active_bbs or any(b not in BACKBONES for b in active_bbs):
+        raise ValueError(f"Invalid --backbones: {args.backbones}")
+
     verify_zero_overlap(args.work_root)
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    pools_npz = args.out_dir / "train_clean_pools.npz"
+    pools_npz = args.out_dir / str(args.pools_name)
 
     if pools_npz.is_file() and not args.rebuild_pools:
         print(f"[TrainFastReranker] Reusing cached train_clean pools: {pools_npz}", flush=True)
@@ -326,12 +336,12 @@ def main() -> None:
         labels_list = list(d_p["labels_list"])
         source_groups = [str(x) for x in d_p["source_groups"].tolist()]
     else:
-        print("[TrainFastReranker] Loading train_clean store + query bank...", flush=True)
+        print(f"[TrainFastReranker] Loading train_clean store + query bank (backbones={active_bbs})...", flush=True)
         store = _load_split_feature_store(args.work_root, "train_clean")
         print("[TrainFastReranker] Store loaded, building packed gallery + hubness radii...", flush=True)
         qb_npz = np.load(str(args.work_root / "query_bank_train_clean.npz"), allow_pickle=False)
         qb = {k: qb_npz[k] for k in qb_npz.files}
-        packed = build_packed_gallery(store, qb, k_hub=20, dis_tau=0.05)
+        packed = build_packed_gallery(store, qb, backbones=active_bbs, k_hub=20, dis_tau=0.05)
         print(f"[TrainFastReranker] Packed gallery ready: {len(packed['vids'])} videos.", flush=True)
 
         manifest = json.loads((args.work_root / "splits" / "train_clean_manifest.json").read_text(encoding="utf-8"))
@@ -349,7 +359,7 @@ def main() -> None:
             if qt in tmap:
                 ti = int(tmap[qt])
                 qv = l2_normalize_np(
-                    np.concatenate([l2_normalize_np(tvecs[b][ti]) for b in BACKBONES], axis=0)
+                    np.concatenate([l2_normalize_np(tvecs[b][ti]) for b in active_bbs], axis=0)
                 )
                 vid_q_vecs[str(r["video_id"])] = qv
 
@@ -363,7 +373,7 @@ def main() -> None:
         if device.type == "cuda":
             frames_gpu = {
                 b: torch.from_numpy(packed["frames"][b]).to(device=device, dtype=torch.float16)
-                for b in BACKBONES
+                for b in active_bbs
             }
             reduce_starts_gpu = torch.from_numpy(reduce_starts).to(device=device)
 
@@ -384,23 +394,22 @@ def main() -> None:
                 continue
 
             t_idxs = [int(tmap[t]) for t in etxts]
-            cl_embs = {b: l2_normalize_np(tvecs[b][t_idxs]) for b in BACKBONES}
+            cl_embs = {b: l2_normalize_np(tvecs[b][t_idxs]) for b in active_bbs}
 
             # Vectorized Stage-1 similarity over all train_clean frames
+            n_rows = int(packed["frames"][active_bbs[0]].shape[0])
             if frames_gpu is not None and reduce_starts_gpu is not None:
-                n_rows = int(packed["frames"]["pe_bigg"].shape[0])
                 s_sum_t = torch.zeros((n_rows, len(etxts)), device=device, dtype=torch.float16)
-                for b in BACKBONES:
+                for b in active_bbs:
                     qb_t = torch.from_numpy(cl_embs[b]).to(device=device, dtype=torch.float16)
                     s_sum_t += frames_gpu[b] @ qb_t.T
-                s_mean_np = (s_sum_t.float() / 3.0).cpu().numpy()
+                s_mean_np = (s_sum_t.float() / float(len(active_bbs))).cpu().numpy()
                 vid_cl_max = np.maximum.reduceat(s_mean_np, reduce_starts, axis=0)
             else:
-                n_rows = int(packed["frames"]["pe_bigg"].shape[0])
                 s_sum = np.zeros((n_rows, len(etxts)), dtype=np.float32)
-                for b in BACKBONES:
+                for b in active_bbs:
                     s_sum += packed["frames"][b] @ cl_embs[b].T
-                s_mean = s_sum / 3.0
+                s_mean = s_sum / float(len(active_bbs))
                 vid_cl_max = np.maximum.reduceat(s_mean, reduce_starts, axis=0)
             s1_scores = 0.70 * vid_cl_max.mean(axis=1) + 0.30 * vid_cl_max.min(axis=1)
 
@@ -464,9 +473,23 @@ def main() -> None:
     # Train LightGBM LambdaRank (CPU)
     lgbm = LightGBMLambdaRankReranker()
     lgbm_info = lgbm.fit(features_list, labels_list, source_groups=source_groups, val_fraction=0.20, seed=42)
-    lgbm_path = args.out_dir / "lgbm_lambdarank.txt"
+    lgbm_path = args.out_dir / str(args.out_model_name)
     lgbm.save(lgbm_path)
     print(f"[TrainFastReranker] LightGBM saved to {lgbm_path}: {lgbm_info}", flush=True)
+
+    if args.skip_set_reranker:
+        receipt_1bb = {
+            "train_split": "train_clean",
+            "backbones": list(active_bbs),
+            "num_pools": len(features_list),
+            "feature_names": list(LISTWISE_FEATURE_NAMES),
+            "lgbm_info": lgbm_info,
+            "lgbm_sha256": hashlib.sha256(lgbm_path.read_bytes()).hexdigest(),
+            "zero_overlap_verified": True,
+        }
+        r_name = f"train_receipt_{'_'.join(active_bbs)}.json"
+        (args.out_dir / r_name).write_text(json.dumps(receipt_1bb, indent=2), encoding="utf-8")
+        return
 
     # Train Cross-Video Set Transformer (GPU/CPU)
     dev_str = "cuda:0" if torch.cuda.is_available() else "cpu"

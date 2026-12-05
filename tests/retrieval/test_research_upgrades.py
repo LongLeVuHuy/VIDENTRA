@@ -381,7 +381,7 @@ def test_se_viterbi_llm_compact_no_crash_and_e5_pure_visual_gate():
     pipeline.query_decomposer = AdaptiveQueryDecomposer(llm_backend=LocalSmallLLMBackend(enabled=False), enable_disk_cache=False)
     pipeline.query_decomposer.decompose = lambda q, mode="accurate": plan  # type: ignore[method-assign]
 
-    res = pipeline.search("a boy jumps then runs away", top_k=5, ablation_config="A5")
+    res = pipeline.search("a boy jumps then runs away", top_k=5, ablation_config="A5", ranking_mode="moment")
     assert len(res) >= 2
     assert res[0].ranking_score > res[1].ranking_score
     assert e5_calls == []  # Pure-visual query must NOT invoke E5 encoder!

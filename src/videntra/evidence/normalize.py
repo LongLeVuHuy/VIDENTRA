@@ -51,3 +51,40 @@ def fold_diacritics(text: str | None) -> str:
     # Remove combining marks
     stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
     return unicodedata.normalize("NFC", stripped)
+
+
+def _split_camel_and_alnum(tok: str) -> str:
+    """Insert word boundaries at Unicode CamelCase and alpha-digit transitions."""
+    if len(tok) < 2:
+        return tok
+    parts: list[str] = [tok[0]]
+    for i in range(1, len(tok)):
+        prev, cur = tok[i - 1], tok[i]
+        nxt = tok[i + 1] if (i + 1) < len(tok) else ""
+        if (
+            (prev.islower() and cur.isupper())
+            or (prev.isupper() and cur.isupper() and nxt.islower())
+            or (prev.isalpha() and cur.isdigit())
+            or (prev.isdigit() and cur.isalpha())
+        ):
+            parts.append(" ")
+        parts.append(cur)
+    return "".join(parts)
+
+
+def normalize_ocr_text_for_index(text: str | None) -> str:
+    """Normalize OCR text for FTS5 indexing, appending CamelCase, dot-split, and digit-split forms."""
+    raw = normalize_text(text)
+    if not raw:
+        return ""
+    extra: list[str] = []
+    for tok in raw.split():
+        if re.match(r"^(?:[^\W\d_]{1,4}\.){1,}[^\W\d_]{1,6}$", tok) and not tok.lower().endswith(
+            (".com", ".org", ".net", ".edu", ".gov", ".vn", ".io")
+        ):
+            extra.append(tok.replace(".", ""))
+        split_tok = _split_camel_and_alnum(tok)
+        if split_tok != tok:
+            extra.append(split_tok)
+    combined = raw if not extra else f"{raw} {' '.join(extra)}"
+    return re.sub(r"\s+", " ", combined).strip().lower()

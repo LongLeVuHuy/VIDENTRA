@@ -708,6 +708,7 @@ class UnifiedMultimodalSearchPipeline:
         span2d_gain_thresh: float = 0.10,
         span2d_blend: float = 1.0,
         vlm_refine_weakest: bool = False,
+        grounder_calibrate_overlength: bool = False,
         online_mb_text_encoder: Any | None = None,
         disable_mb_text_store_lookup: bool = False,
         grounder_vpg_abrr_weight: float = 0.0,
@@ -997,6 +998,7 @@ class UnifiedMultimodalSearchPipeline:
         self.span2d_gain_thresh = float(span2d_gain_thresh)
         self.span2d_blend = float(span2d_blend)
         self.vlm_refine_weakest = bool(vlm_refine_weakest)
+        self.grounder_calibrate_overlength = bool(grounder_calibrate_overlength)
         self.online_mb_text_encoder = online_mb_text_encoder
         self.disable_mb_text_store_lookup = bool(disable_mb_text_store_lookup)
         self.grounder_vpg_abrr_weight = float(grounder_vpg_abrr_weight)
@@ -2215,25 +2217,43 @@ class UnifiedMultimodalSearchPipeline:
             "tvecs": tvecs,
         }
 
-    def _ensure_fast_reranker(self) -> Any | None:
-        """Lazily load LightGBM LambdaRank reranker checkpoint if configured and present."""
+    def _ensure_fast_reranker(self, variant: str = "3bb") -> Any | None:
+        """Lazily load LightGBM LambdaRank reranker checkpoint (`3bb` or `1bb`) if present."""
         if self.fast_reranker_mode != "lgbm_lambdarank":
             return None
-        if self._fast_reranker is not None:
+        v_key = str(variant or "3bb").lower()
+        cache_map = getattr(self, "_fast_rerankers_by_variant", None)
+        if cache_map is None:
+            cache_map = {}
+            self._fast_rerankers_by_variant = cache_map
+        attempted_set = getattr(self, "_fast_rerankers_attempted", None)
+        if attempted_set is None:
+            attempted_set = set()
+            self._fast_rerankers_attempted = attempted_set
+
+        if v_key == "3bb" and self._fast_reranker is not None:
             return self._fast_reranker
-        if self._fast_reranker_attempted:
+        if v_key in cache_map:
+            return cache_map[v_key]
+        if v_key in attempted_set:
             return None
-        self._fast_reranker_attempted = True
-        ckpt = self.fast_reranker_dir / "lgbm_lambdarank.txt"
+        attempted_set.add(v_key)
+
+        fname = "lgbm_lambdarank.txt" if v_key == "3bb" else f"lgbm_lambdarank_{v_key}.txt"
+        ckpt = self.fast_reranker_dir / fname
         if not ckpt.is_file():
             return None
         try:
             from videntra.ranking.fast_reranker import LightGBMLambdaRankReranker
 
-            self._fast_reranker = LightGBMLambdaRankReranker.load(ckpt)
-            return self._fast_reranker
+            mdl = LightGBMLambdaRankReranker.load(ckpt)
+            cache_map[v_key] = mdl
+            if v_key == "3bb":
+                self._fast_reranker = mdl
+                self._fast_reranker_attempted = True
+            return mdl
         except Exception as exc:
-            self._degraded_channels["fast_reranker"] = str(exc)
+            self._degraded_channels[f"fast_reranker_{v_key}"] = str(exc)
             logger.warning("Failed to load fast reranker from %s: %s", ckpt, exc)
             return None
 
@@ -2356,12 +2376,12 @@ class UnifiedMultimodalSearchPipeline:
         """Resolve cached 3-BB clause vectors or fall back to online open-vocabulary encoding."""
         if not self.disable_mb_text_store_lookup:
             t_idxs, missing_clauses = self._resolve_mb_clause_indices(mb, sub_clauses)
-            if not missing_clauses and len(t_idxs) >= 2:
+            if not missing_clauses and len(t_idxs) >= 1:
                 tvecs = mb.get("tvecs") or {}
                 cl_embs = {b: tvecs[b][t_idxs] for b in ("pe_bigg", "pe_l", "sig400") if b in tvecs}
                 if cl_embs:
                     return cl_embs, tuple(cl_embs.keys()), False
-        if self.online_mb_text_encoder is not None and len(sub_clauses) >= 2:
+        if self.online_mb_text_encoder is not None and len(sub_clauses) >= 1:
             try:
                 enc_map = self.online_mb_text_encoder.encode_clauses(sub_clauses)
             except Exception as exc:
@@ -2399,7 +2419,7 @@ class UnifiedMultimodalSearchPipeline:
         extra_signals_out: dict[str, dict[str, float]] | None = None,
     ) -> dict[str, EventChainLocalizationResult]:
         """Batch-localize multiple candidate videos in one GPU pass via `JointVPGTransformerGrounder`."""
-        if not cvids or len(sub_clauses) < 2 or self.multibackbone_features_dir is None:
+        if not cvids or len(sub_clauses) < 1 or self.multibackbone_features_dir is None:
             return {}
         grounder = self._ensure_grounder_v2()
         if grounder is None or not hasattr(grounder, "localize_batch_with_signals"):
@@ -2412,7 +2432,7 @@ class UnifiedMultimodalSearchPipeline:
             cl_embs_mb = {b: np.asarray(cl_embs_override[b], dtype=np.float32) for b in req_bbs if b in cl_embs_override}
         else:
             t_idxs, missing_clauses = self._resolve_mb_clause_indices(mb, sub_clauses)
-            if missing_clauses or len(t_idxs) < 2:
+            if missing_clauses or len(t_idxs) < 1:
                 return {}
             req_bbs = tuple(active_backbones) if active_backbones else ("pe_bigg", "pe_l", "sig400")
             cl_embs_mb = {b: mb["tvecs"][b][t_idxs] for b in req_bbs if b in mb.get("tvecs", {})}
@@ -2511,18 +2531,24 @@ class UnifiedMultimodalSearchPipeline:
         cl_embs_override: Mapping[str, np.ndarray] | None = None,
         active_backbones: Sequence[str] | None = None,
         top_k: int = 24,
+        prefilter_top_k: int = 600,
+        prefilter_min_videos: int = 5000,
     ) -> list[tuple[str, float]]:
         """Score videos via vectorized multi-backbone frame-to-clause cosine similarity (<2ms)."""
         if not t_idxs and not cl_embs_override:
             return []
         fd_map = mb["frame_data"]
         cache = mb.get("_packed_cache")
-        if cache is None or cache.get("n_entries") != len(fd_map):
+        if cache is None or cache.get("n_entries") != len(fd_map) or "vid_means" not in cache:
             vids_list: list[str] = []
             reduce_starts: list[int] = []
+            vid_ends: list[int] = []
             pb_chunks: list[np.ndarray] = []
             pl_chunks: list[np.ndarray] = []
             sg_chunks: list[np.ndarray] = []
+            pb_means: list[np.ndarray] = []
+            pl_means: list[np.ndarray] = []
+            sg_means: list[np.ndarray] = []
             cur_row = 0
             seen_cvids: set[str] = set()
             for vkey, fd_mb in fd_map.items():
@@ -2536,18 +2562,33 @@ class UnifiedMultimodalSearchPipeline:
                 vids_list.append(cvid)
                 reduce_starts.append(cur_row)
                 m_f = len(pts)
-                for chunk_list, key_b in ((pb_chunks, "pe_bigg"), (pl_chunks, "pe_l"), (sg_chunks, "sig400")):
+                for chunk_list, mean_list, key_b in (
+                    (pb_chunks, pb_means, "pe_bigg"),
+                    (pl_chunks, pl_means, "pe_l"),
+                    (sg_chunks, sg_means, "sig400"),
+                ):
                     arr = np.asarray(fd_mb[key_b], dtype=np.float32)
                     norms = np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-8)
-                    chunk_list.append(arr / norms)
+                    normed = arr / norms
+                    chunk_list.append(normed)
+                    vm = np.mean(normed, axis=0)
+                    vm_n = float(np.linalg.norm(vm))
+                    mean_list.append((vm / vm_n) if vm_n > 1e-8 else vm)
                 cur_row += m_f
+                vid_ends.append(cur_row)
             cache = {
                 "n_entries": len(fd_map),
                 "vids": vids_list,
                 "reduce_starts": np.asarray(reduce_starts, dtype=np.int64),
+                "vid_ends": np.asarray(vid_ends, dtype=np.int64),
                 "pe_bigg": np.ascontiguousarray(np.vstack(pb_chunks)) if pb_chunks else np.zeros((0, 1), dtype=np.float32),
                 "pe_l": np.ascontiguousarray(np.vstack(pl_chunks)) if pl_chunks else np.zeros((0, 1), dtype=np.float32),
                 "sig400": np.ascontiguousarray(np.vstack(sg_chunks)) if sg_chunks else np.zeros((0, 1), dtype=np.float32),
+                "vid_means": {
+                    "pe_bigg": np.ascontiguousarray(np.vstack(pb_means)) if pb_means else np.zeros((0, 1), dtype=np.float32),
+                    "pe_l": np.ascontiguousarray(np.vstack(pl_means)) if pl_means else np.zeros((0, 1), dtype=np.float32),
+                    "sig400": np.ascontiguousarray(np.vstack(sg_means)) if sg_means else np.zeros((0, 1), dtype=np.float32),
+                },
             }
             if isinstance(mb, dict):
                 mb["_packed_cache"] = cache
@@ -2565,20 +2606,56 @@ class UnifiedMultimodalSearchPipeline:
         if not eff_bbs or n_q == 0:
             return []
 
-        n_rows = int(cache[eff_bbs[0]].shape[0])
-        s_sum = np.zeros((n_rows, n_q), dtype=np.float32)
+        t_idx_list = [int(i) for i in t_idxs]
+        q_norm_by_b: dict[str, np.ndarray] = {}
         for b in eff_bbs:
-            q_src = cl_embs_override[b] if cl_embs_override is not None else mb["tvecs"][b][t_idxs]
-            q_b = np.asarray(q_src, dtype=np.float32)
+            q_src = cl_embs_override[b] if cl_embs_override is not None else mb["tvecs"][b][t_idx_list]
+            q_b = np.atleast_2d(np.asarray(q_src, dtype=np.float32))
             q_b = q_b / np.maximum(np.linalg.norm(q_b, axis=1, keepdims=True), 1e-8)
-            s_sum += cache[b] @ q_b.T
-        s_mean = s_sum * np.float32(1.0 / float(len(eff_bbs)))
-        vid_clause_max = np.maximum.reduceat(s_mean, cache["reduce_starts"], axis=0)
-        vid_scores = 0.70 * vid_clause_max.mean(axis=1) + 0.30 * vid_clause_max.min(axis=1)
+            q_norm_by_b[b] = q_b
 
+        inv_b = np.float32(1.0 / float(len(eff_bbs)))
         enforce_kf_gallery = bool(self.video_keyframes)
+        n_vids = len(cache["vids"])
+        eff_pre_k = max(int(top_k), int(prefilter_top_k))
+        if n_vids > int(prefilter_min_videos) and n_vids > eff_pre_k:
+            c_sum = np.zeros((n_vids, n_q), dtype=np.float32)
+            for b in eff_bbs:
+                c_sum += cache["vid_means"][b] @ q_norm_by_b[b].T
+            c_mean = c_sum * inv_b
+            c_scores = 0.70 * c_mean.mean(axis=1) + 0.30 * c_mean.min(axis=1)
+            if enforce_kf_gallery:
+                allowed = np.array([cv in self.video_keyframes for cv in cache["vids"]], dtype=bool)
+                c_scores = np.where(allowed, c_scores, -1e9)
+            sel_idx = np.sort(np.argpartition(-c_scores, eff_pre_k - 1)[:eff_pre_k])
+            sel_starts = cache["reduce_starts"][sel_idx]
+            sel_ends = cache["vid_ends"][sel_idx]
+            lengths = sel_ends - sel_starts
+            row_idx = np.concatenate([np.arange(int(s), int(e), dtype=np.int64) for s, e in zip(sel_starts, sel_ends)])
+            local_starts = np.empty(len(lengths), dtype=np.int64)
+            local_starts[0] = 0
+            if len(lengths) > 1:
+                local_starts[1:] = np.cumsum(lengths[:-1], dtype=np.int64)
+            s_sum = np.zeros((int(row_idx.size), n_q), dtype=np.float32)
+            for b in eff_bbs:
+                s_sum += cache[b][row_idx] @ q_norm_by_b[b].T
+            vid_clause_max = np.maximum.reduceat(s_sum * inv_b, local_starts, axis=0)
+            vid_scores = 0.70 * vid_clause_max.mean(axis=1) + 0.30 * vid_clause_max.min(axis=1)
+            cand_vids_iter = [cache["vids"][int(i)] for i in sel_idx]
+            cache["_last_used_centroid_prefilter"] = True
+        else:
+            n_rows = int(cache[eff_bbs[0]].shape[0])
+            s_sum = np.zeros((n_rows, n_q), dtype=np.float32)
+            for b in eff_bbs:
+                s_sum += cache[b] @ q_norm_by_b[b].T
+            s_mean = s_sum * inv_b
+            vid_clause_max = np.maximum.reduceat(s_mean, cache["reduce_starts"], axis=0)
+            vid_scores = 0.70 * vid_clause_max.mean(axis=1) + 0.30 * vid_clause_max.min(axis=1)
+            cand_vids_iter = cache["vids"]
+            cache["_last_used_centroid_prefilter"] = False
+
         scored: list[tuple[str, float]] = []
-        for cvid, sc in zip(cache["vids"], vid_scores.tolist()):
+        for cvid, sc in zip(cand_vids_iter, vid_scores.tolist()):
             if enforce_kf_gallery and cvid not in self.video_keyframes:
                 continue
             if not self._video_passes_filters(cvid, filters):
@@ -2586,6 +2663,158 @@ class UnifiedMultimodalSearchPipeline:
             scored.append((cvid, float(sc)))
         scored.sort(key=lambda item: (-item[1], item[0]))
         return scored[: max(1, int(top_k))]
+
+    def _query_lexical_candidates_for_lean(
+        self,
+        query: str,
+        routing_plan: ModalityRoutingPlan | None,
+        filters: dict[str, Any] | None,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+        """Query OCR/ASR FTS5 (and E5 when explicit intent exists) for Lean VPG Cascade."""
+        if self.db_conn is None and self.e5_text_index is None:
+            return {}, {"ocr_hits": 0, "asr_hits": 0, "e5_hits": 0}
+
+        fts_query, quoted_phrases, high_spec_tokens, low_spec_tokens, proper_nouns_lower = (
+            self.prepare_fts5_query_and_tokens(query)
+        )
+        if routing_plan is not None and routing_plan.routing_mode == "llm_compact":
+            fts_ocr_query, fts_asr_query = _build_routed_fts5_queries(fts_query, routing_plan)
+        else:
+            fts_ocr_query, fts_asr_query = fts_query, fts_query
+
+        lex_query_tokens = (high_spec_tokens | low_spec_tokens) - ALL_STOPWORDS
+        high_clean = {
+            t for t in (high_spec_tokens | proper_nouns_lower)
+            if t not in ALL_STOPWORDS and t not in GENERIC_VISUAL_WORDS and len(t) >= 3
+        }
+        quoted_low = [qp.strip().lower() for qp in quoted_phrases if len(qp.strip()) >= 3]
+
+        agg: dict[str, dict[str, Any]] = {}
+        ocr_hits = 0
+        asr_hits = 0
+        e5_hits = 0
+
+        def _ensure_entry(vid_s: str) -> dict[str, Any]:
+            ent = agg.get(vid_s)
+            if ent is None:
+                ent = {
+                    "ocr_q": 0.0,
+                    "asr_q": 0.0,
+                    "e5_q": 0.0,
+                    "matched_high": set(),
+                    "matched_all": set(),
+                    "has_quoted": False,
+                }
+                agg[vid_s] = ent
+            return ent
+
+        if fts_query and self.db_conn is not None:
+            try:
+                cur = self.db_conn.cursor()
+                if fts_ocr_query:
+                    try:
+                        cur.execute(
+                            "SELECT video_id, timestamp_ms, rank, normalized_text FROM fts_ocr WHERE fts_ocr MATCH ? ORDER BY rank LIMIT 30;",
+                            (fts_ocr_query,),
+                        )
+                        for vid, ts_ms, _rank, norm_text in cur.fetchall():
+                            vid_s = str(vid)
+                            if filters and not self._video_passes_filters(vid_s, filters):
+                                continue
+                            txt = str(norm_text or "")
+                            lex_q, _ = self._compute_lexical_quality(
+                                "ocr", vid_s, int(ts_ms or 0), txt, lex_query_tokens
+                            )
+                            toks = set(_LEX_TOK_RE.findall(txt.lower()))
+                            ent = _ensure_entry(vid_s)
+                            ent["ocr_q"] = max(ent["ocr_q"], float(lex_q))
+                            ent["matched_high"].update(toks & high_clean)
+                            ent["matched_all"].update(toks & lex_query_tokens)
+                            if quoted_low and any(contains_text_phrase(txt, qp) for qp in quoted_low):
+                                ent["has_quoted"] = True
+                            ocr_hits += 1
+                    except sqlite3.Error:
+                        pass
+
+                if fts_asr_query:
+                    try:
+                        cur.execute(
+                            "SELECT video_id, start_ms, end_ms, rank, normalized_text FROM fts_asr WHERE fts_asr MATCH ? ORDER BY rank LIMIT 30;",
+                            (fts_asr_query,),
+                        )
+                        for vid, st_ms, et_ms, _rank, norm_text in cur.fetchall():
+                            vid_s = str(vid)
+                            if filters and not self._video_passes_filters(vid_s, filters):
+                                continue
+                            txt = str(norm_text or "")
+                            lex_q, _ = self._compute_lexical_quality(
+                                "asr", vid_s, (int(st_ms or 0), int(et_ms or 0)), txt, lex_query_tokens
+                            )
+                            toks = set(_LEX_TOK_RE.findall(txt.lower()))
+                            ent = _ensure_entry(vid_s)
+                            ent["asr_q"] = max(ent["asr_q"], float(lex_q))
+                            ent["matched_high"].update(toks & high_clean)
+                            ent["matched_all"].update(toks & lex_query_tokens)
+                            if quoted_low and any(contains_text_phrase(txt, qp) for qp in quoted_low):
+                                ent["has_quoted"] = True
+                            asr_hits += 1
+                    except sqlite3.Error:
+                        pass
+            except sqlite3.Error:
+                pass
+
+        has_lex_intent = (
+            bool(quoted_phrases)
+            or (
+                routing_plan is not None
+                and (
+                    routing_plan.has_explicit_ocr_intent
+                    or routing_plan.has_explicit_asr_intent
+                    or bool(routing_plan.ocr_phrases)
+                    or bool(routing_plan.asr_phrases)
+                )
+            )
+        )
+        if self.e5_text_index is not None and has_lex_intent and (ocr_hits + asr_hits) < 3:
+            q_e5 = self.encode_e5_query(query)
+            if q_e5 is not None:
+                for hit in self._search_e5_text_index(q_e5, top_k=15):
+                    sc = float(hit.get("score", 0.0))
+                    if sc < 0.855:
+                        continue
+                    vid_s = str(hit.get("video_id", ""))
+                    if not vid_s or (filters and not self._video_passes_filters(vid_s, filters)):
+                        continue
+                    ent = _ensure_entry(vid_s)
+                    ent["e5_q"] = max(ent["e5_q"], float((sc - 0.80) * 6.0))
+                    e5_hits += 1
+
+        out: dict[str, dict[str, Any]] = {}
+        for vid_s, ent in agg.items():
+            m_high = ent["matched_high"]
+            idfs = [self._token_lexical_idf(t) for t in m_high]
+            max_idf = max(idfs, default=0.0)
+            has_proper = any(t in proper_nouns_lower for t in m_high)
+            both_modal = (ent["ocr_q"] > 0.0) and (ent["asr_q"] > 0.0)
+            specificity_ok = bool(
+                ent["has_quoted"]
+                or ent["e5_q"] > 0.0
+                or len(m_high) >= 2
+                or both_modal
+                or (len(m_high) == 1 and (has_proper or max_idf >= 1.50))
+            )
+            tok_bonus = min(0.6, 0.25 * max(0, len(m_high) - 1))
+            single_tok_scale = 1.0 if (len(m_high) >= 2 or both_modal or ent["has_quoted"] or has_proper) else 0.20
+            ocr_sc = float(ent["ocr_q"] * (1.0 + tok_bonus) * single_tok_scale) if ent["ocr_q"] > 0.0 else 0.0
+            asr_sc = float(max(ent["asr_q"], ent["e5_q"]) * (1.0 + tok_bonus) * single_tok_scale) if max(ent["asr_q"], ent["e5_q"]) > 0.0 else 0.0
+            out[vid_s] = {
+                "ocr_score": ocr_sc,
+                "asr_score": asr_sc,
+                "lex_combined": ocr_sc + asr_sc,
+                "matched_token_count": len(m_high),
+                "specificity_ok": specificity_ok,
+            }
+        return out, {"ocr_hits": ocr_hits, "asr_hits": asr_hits, "e5_hits": e5_hits}
 
     def _apply_vlm_reranker(
         self,
@@ -2906,7 +3135,7 @@ class UnifiedMultimodalSearchPipeline:
                 fallback_reason_out.append(reason)
             return None
 
-        if len(sub_clauses) < 2 or not self.enable_grounder_v2 or self.multibackbone_features_dir is None:
+        if len(sub_clauses) < 1 or not self.enable_grounder_v2 or self.multibackbone_features_dir is None:
             return _abort("lean_cascade_preconditions_unmet")
         mb48 = self._ensure_multibackbone_store()
         if mb48 is None:
@@ -2955,6 +3184,26 @@ class UnifiedMultimodalSearchPipeline:
             if cvid not in cand_set:
                 cand_vids.append(cvid)
                 cand_set.add(cvid)
+
+        lex_map, lex_counts = self._query_lexical_candidates_for_lean(query, routing_plan, filters)
+        if lex_map:
+            lex_sorted = sorted(
+                (
+                    (vid, info["lex_combined"])
+                    for vid, info in lex_map.items()
+                    if info["specificity_ok"]
+                    and vid not in cand_set
+                    and ((f"full::{vid}" in mb48["frame_data"]) or (vid in mb48["frame_data"]))
+                ),
+                key=lambda item: (-item[1], item[0]),
+            )
+            if lex_sorted:
+                packed_lex = mb48.get("_packed_cache")
+                for lvid, _ in lex_sorted[:6]:
+                    cand_vids.append(lvid)
+                    cand_set.add(lvid)
+                    if lvid not in base_3bb_map:
+                        base_3bb_map[lvid] = min(base_3bb_map.values(), default=0.0) - 0.01
         if not cand_vids:
             return _abort("empty_shortlist")
         t_s1_end = time.perf_counter()
@@ -3092,11 +3341,35 @@ class UnifiedMultimodalSearchPipeline:
         cand_moments: list[RankedMoment] = []
         q_vec_768_1d = primary_q_864_mat[0, :768] if (primary_q_864_mat is not None and primary_q_864_mat.shape[-1] >= 768) else None
 
-        def _mb_frame_scores_for_video(vid_key: str) -> tuple[np.ndarray | None, np.ndarray | None]:
-            fd_m = mb48["frame_data"].get(f"full::{vid_key}") or mb48["frame_data"].get(vid_key)
+        def _mb_frame_scores_for_video(
+            vid_key: str,
+            *,
+            prefer_dense: bool = False,
+            return_clause_matrix: bool = False,
+        ) -> tuple[np.ndarray | None, np.ndarray | None]:
+            fd_m = None
+            if prefer_dense and mb128 is not None:
+                fd_m = mb128["frame_data"].get(f"full::{vid_key}") or mb128["frame_data"].get(vid_key)
+            if fd_m is None:
+                fd_m = mb48["frame_data"].get(f"full::{vid_key}") or mb48["frame_data"].get(vid_key)
             if fd_m is None or "pts_sec" not in fd_m:
                 return None, None
             pts_m = np.asarray(fd_m["pts_sec"], dtype=np.float64)
+            if return_clause_matrix:
+                n_cl = len(sub_clauses)
+                c_acc = np.zeros((len(active_bbs), n_cl, len(pts_m)), dtype=np.float32)
+                used_cnt = 0
+                for b in active_bbs:
+                    if b in fd_m and b in cl_embs_mb:
+                        f_m = np.asarray(fd_m[b], dtype=np.float32)
+                        f_m = f_m / np.maximum(np.linalg.norm(f_m, axis=1, keepdims=True), 1e-8)
+                        q_m = np.asarray(cl_embs_mb[b], dtype=np.float32)
+                        q_m = q_m / np.maximum(np.linalg.norm(q_m, axis=1, keepdims=True), 1e-8)
+                        c_acc[used_cnt] = q_m @ f_m.T
+                        used_cnt += 1
+                if used_cnt == 0:
+                    return pts_m, None
+                return pts_m, np.mean(c_acc[:used_cnt], axis=0)
             s_acc = np.zeros((len(active_bbs), len(pts_m)), dtype=np.float32)
             used_cnt = 0
             for b in active_bbs:
@@ -3124,17 +3397,58 @@ class UnifiedMultimodalSearchPipeline:
 
             v_dur = float(self.video_durations.get(cvid, 60.0))
             kf_list = self.video_keyframes.get(cvid, [])
+            mb_pts_v, mb_fscores_v = _mb_frame_scores_for_video(cvid, prefer_dense=(len(sub_clauses) == 1))
             if chain_obj is not None:
                 start_sec = max(0.0, min(v_dur, float(chain_obj.overall_start_sec)))
                 end_sec = max(start_sec + 0.25, min(v_dur, float(chain_obj.overall_end_sec)))
                 ev_spans_tuple = chain_obj.to_dict_list()
+                if self.grounder_calibrate_overlength and len(sub_clauses) >= 3 and v_dur > 90.0 and ev_spans_tuple:
+                    pts_c, cl_mat = _mb_frame_scores_for_video(cvid, prefer_dense=True, return_clause_matrix=True)
+                    if pts_c is not None and cl_mat is not None:
+                        from videntra.localization.vpg_transformer import calibrate_overlength_spans_with_peak_support
+
+                        raw_sp = np.asarray([[float(d["start_sec"]), float(d["end_sec"])] for d in ev_spans_tuple], dtype=np.float64)
+                        cal_sp, cal_meta = calibrate_overlength_spans_with_peak_support(
+                            raw_sp,
+                            cl_mat,
+                            v_dur,
+                            timestamps_sec=pts_c,
+                            relations_to_prev=sub_clause_rels,
+                        )
+                        if cal_meta.get("applied"):
+                            new_dicts = []
+                            for idx_sp, d_sp in enumerate(ev_spans_tuple):
+                                nd = dict(d_sp)
+                                nd["start_sec"] = round(float(cal_sp[idx_sp, 0]), 2)
+                                nd["end_sec"] = round(float(cal_sp[idx_sp, 1]), 2)
+                                new_dicts.append(nd)
+                            ev_spans_tuple = tuple(new_dicts)
+                            start_sec = max(0.0, float(min(d["start_sec"] for d in ev_spans_tuple)))
+                            end_sec = min(v_dur, max(start_sec + 0.25, float(max(d["end_sec"] for d in ev_spans_tuple))))
+                if len(sub_clauses) == 1 and mb_pts_v is not None and mb_fscores_v is not None and len(mb_fscores_v) >= 4:
+                    mu_k = float(np.mean(mb_fscores_v))
+                    sd_k = float(np.std(mb_fscores_v))
+                    mx_k = float(np.max(mb_fscores_v))
+                    med_k = float(np.median(mb_fscores_v))
+                    if (mu_k > 0.0 and (sd_k / mu_k) > 0.15) or ((mx_k - med_k) > 0.05):
+                        pk_k = int(np.argmax(mb_fscores_v))
+                        st_k, en_k = expand_boundary_contrast(
+                            mb_pts_v, mb_fscores_v, v_dur, anchor_idx=pk_k, c_thresh=0.50, max_dur_ratio=0.45
+                        )
+                        if en_k > st_k:
+                            start_sec = max(0.0, min(v_dur, float(st_k)))
+                            end_sec = max(start_sec + 0.25, min(v_dur, float(en_k)))
+                            if ev_spans_tuple and isinstance(ev_spans_tuple[0], dict):
+                                sp0 = dict(ev_spans_tuple[0])
+                                sp0["start_sec"] = round(start_sec, 2)
+                                sp0["end_sec"] = round(end_sec, 2)
+                                ev_spans_tuple = (sp0,)
             else:
                 rep_fallback = float(kf_list[0]["pts_time"]) if kf_list else 0.5 * v_dur
                 start_sec = max(0.0, rep_fallback - 4.0)
                 end_sec = min(v_dur, rep_fallback + 4.0)
                 ev_spans_tuple = ()
 
-            mb_pts_v, mb_fscores_v = _mb_frame_scores_for_video(cvid)
             if kf_list:
                 best_idx, rep_t, _ = _select_best_scoring_keyframe(
                     kf_list,
@@ -3223,10 +3537,18 @@ class UnifiedMultimodalSearchPipeline:
                     narration_scores=nar_scores,
                 )
                 has_full_3bb = all(b in active_bbs for b in ("pe_bigg", "pe_l", "sig400"))
-                lgbm_mdl = self._ensure_fast_reranker() if has_full_3bb else None
+                lgbm_mdl = None
+                eff_fr_mode = "training_free"
+                if has_full_3bb:
+                    lgbm_mdl = self._ensure_fast_reranker("3bb")
+                    if lgbm_mdl is not None:
+                        eff_fr_mode = "lgbm_lambdarank"
+                elif "sig400" in active_bbs:
+                    lgbm_mdl = self._ensure_fast_reranker("1bb")
+                    if lgbm_mdl is not None:
+                        eff_fr_mode = "lgbm_lambdarank_1bb"
                 if lgbm_mdl is not None:
                     raw_fr = lgbm_mdl.predict_pool(pool_mat)
-                    eff_fr_mode = "lgbm_lambdarank"
                 else:
                     raw_fr = compute_training_free_pool_scores(pool_mat)
                     eff_fr_mode = "training_free"
@@ -3283,6 +3605,35 @@ class UnifiedMultimodalSearchPipeline:
             "video_embs": rf_vid_embs,
             "query_vec": rf_q_vec,
         }
+        lex_boosted_vids: list[str] = []
+        if lex_map and final_results:
+            med_vis_3bb = float(np.median([base_3bb_map.get(v, 0.0) for v in cand_vids])) if cand_vids else 0.0
+            boosted_results: list[RankedMoment] = []
+            for mom in final_results:
+                li = lex_map.get(mom.video_id)
+                v_3bb = float(base_3bb_map.get(mom.video_id, 0.0))
+                if li is not None and li["specificity_ok"] and v_3bb >= (med_vis_3bb - 0.08):
+                    lex_bonus = min(
+                        0.24,
+                        0.125 * min(1.5, float(li["ocr_score"])) + 0.105 * min(1.5, float(li["asr_score"])),
+                    )
+                    if lex_bonus > 0.0:
+                        tags: list[str] = []
+                        if li["ocr_score"] > 0.0 and "ocr" not in mom.match_status:
+                            tags.append("ocr")
+                        if li["asr_score"] > 0.0 and "asr" not in mom.match_status:
+                            tags.append("asr")
+                        new_status = f"{mom.match_status}+{'+'.join(tags)}" if tags else mom.match_status
+                        new_sc = round(float(mom.ranking_score) + lex_bonus, 5)
+                        mom = dataclass_replace(mom, ranking_score=new_sc, match_status=new_status)
+                        self._last_rf_state["moments_by_vid"][mom.video_id] = mom
+                        self._last_rf_state["base_scores"][mom.video_id] = float(new_sc)
+                        lex_boosted_vids.append(mom.video_id)
+                boosted_results.append(mom)
+            if lex_boosted_vids:
+                boosted_results.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
+                final_results = boosted_results
+                cand_moments = list(boosted_results)
         # Extend beyond Top-24 using ranked shortlist videos (e.g. Top-100 AI Challenge) without disturbing Top-24 order
         if int(top_k) > len(final_results):
             seen_top = {m.video_id for m in final_results}
@@ -3414,7 +3765,8 @@ class UnifiedMultimodalSearchPipeline:
         qg_obj = getattr(routing_plan, "query_graph", None) if routing_plan is not None else None
         parser_status = str(getattr(getattr(qg_obj, "parser", None), "status", None) or "unknown")
         self.last_diagnostics = {
-            "lexical_status": "skipped_lean_cascade",
+            "lexical_status": "lean_ocr_asr_fused" if lex_boosted_vids else ("lean_ocr_asr_checked" if (lex_counts["ocr_hits"] or lex_counts["asr_hits"] or lex_counts["e5_hits"]) else "lean_no_lexical_hits"),
+            "lexical_lean": {**lex_counts, "boosted_vids": lex_boosted_vids[:10]},
             "modality_intent": modality_intent,
             "p85_coverage_mode": self.p85_coverage_mode,
             "stage2_retrieval_path": "lean_vpg_cascade_dense128" if (use_dense128 and mb128 is not None) else "lean_vpg_cascade_48f",
@@ -5319,7 +5671,10 @@ class UnifiedMultimodalSearchPipeline:
 
         use_lean_cascade = self.lean_vpg_cascade if lean_vpg is None else bool(lean_vpg)
         lean_fallback_reasons: list[str] = []
-        if use_lean_cascade and len(sub_clauses) >= 2 and ablation_config not in ("A0", "A1"):
+        if use_lean_cascade and ablation_config not in ("A0", "A1"):
+            lean_clauses = list(sub_clauses) if sub_clauses else [query]
+            lean_clause_ids = list(sub_clause_ids) if sub_clause_ids else ["e0"]
+            lean_clause_rels = list(sub_clause_rels) if sub_clause_rels else ["start"]
             lean_out = self._run_lean_vpg_cascade(
                 query=query,
                 top_k=top_k,
@@ -5328,9 +5683,9 @@ class UnifiedMultimodalSearchPipeline:
                 ablation_config=ablation_config,
                 routing_plan=routing_plan,
                 modality_intent=modality_intent,
-                sub_clauses=sub_clauses,
-                sub_clause_ids=sub_clause_ids,
-                sub_clause_rels=sub_clause_rels,
+                sub_clauses=lean_clauses,
+                sub_clause_ids=lean_clause_ids,
+                sub_clause_rels=lean_clause_rels,
                 temporal_edges=temporal_edges,
                 event_chain_source=event_chain_source,
                 fallback_reason_out=lean_fallback_reasons,
@@ -7948,8 +8303,7 @@ class UnifiedMultimodalSearchPipeline:
             seen_vids = set()
             diverse_moments: list[RankedMoment] = []
             for m in final_results:
-                # Top-1 video can have up to 2 distinct window proposals
-                if m.video_id not in seen_vids or "+multi_window" in m.match_status:
+                if m.video_id not in seen_vids:
                     seen_vids.add(m.video_id)
                     diverse_moments.append(m)
             return diverse_moments[:top_k]

@@ -1,5 +1,22 @@
 # Tiến độ triển khai VIDENTRA
 
+## 05/12/2026 (2) — Kiểm Toán End-to-End 18 Truy Vấn Mới & Giải Quyết Toàn Bộ 9 Vấn Đề Tồn Đọng (P0–P2)
+
+- **Kiểm chứng & Sửa Triệt Để 9 Vấn Đề (`#1`–`#9`, Zero Leakage `train_clean` only, TDD đầy đủ):**
+  1. **`#1` (P0) Sửa crash preload `videntra serve`:** Sửa `(0,)` → `[0]` tại [`src/videntra/cli.py`](../src/videntra/cli.py#L651) và ép 2D trong [`_shortlist_3bb_candidates`](../src/videntra/retrieval/unified_pipeline.py#L2525), loại bỏ lỗi `AxisError` làm Stage `fast_reranker` rơi về `degraded`.
+  2. **`#2` (P0) Khử trùng `diverse_video` & mở Lean VPG Cascade cho `K = 1`:** Khử trùng tối đa 1 kết quả/video trong `diverse_video`, mở Lean VPG Cascade cho cả câu đơn `K = 1` và tinh chỉnh biên nhọn `dense128`/`48f` bằng `expand_boundary_contrast`.
+  3. **`#3` (P0) Hợp nhất OCR/ASR/E5 vào Lean VPG Cascade:** Thêm `_query_lexical_candidates_for_lean()` với IDF specificity guardrail (`>= 1.50`), tiêm tối đa 6 ứng viên lexical trước VPG và cộng bonus giới hạn `<= 0.24` kèm Visual Consensus Guardrail.
+  4. **`#4` (P0) Open-Vocab Reranking 1-BB (`LightGBM LambdaRank 1-BB` & `CrossSpaceTextProjector`):** Mở rộng [`scripts/train_fast_rerankers.py`](../scripts/train_fast_rerankers.py) huấn luyện `lgbm_lambdarank_1bb.txt` trên `2,400` pools `train_clean`; thêm [`scripts/train_cross_space_text_projector.py`](../scripts/train_cross_space_text_projector.py) (`text_space_projector.pt`, `val_cos = 0.9050 / 0.8930`). Ablation `Tune 200q` open-vocab: `1BB_lgbm_lambdarank_1bb` đạt `90.50%` (chốt mặc định 1-BB) và giữ Projector opt-in (`88.50%`).
+  5. **`#5` (P1) Tiếng Việt không dấu & chống lặp `Opus-MT`:** Ghim [`hao0256/vit5-vietnamese-diacritics`](../models/MODEL_WEIGHTS_RECEIPT.json) (MIT, chạy lazy CPU `0 MiB` VRAM) qua `VietnameseDiacriticRestorer` kết hợp `_collapse_consecutive_word_repeats` trong [`translator.py`](../src/videntra/query/translator.py).
+  6. **`#6` (P1) Cải thiện tách mệnh đề (`llm.py` & `rules.py`):** Tách `_FAST_BYPASS_MODAL_RE` (bỏ `"inside"` → `Q03` chạy `fast_sentence_split` `346.4 ms`), Content-Token Coverage Guard (`>= 0.82` với khớp stem 4 ký tự → cứu `Q16` lên Rank #1 `0.9951`), Single-Clause Over-Splitting Guard (`Q01`), sửa `"A after B1 and B2"` và cắt `", and"` cuối vế (`Q04`).
+  7. **`#7` (P1) Giảm Over-Length Hedging (`TimePLE` / `TimeLens2`):** Thêm `compute_temporal_w1_reward`, `calibrate_overlength_spans_with_peak_support` (`opt-in`), `--w1-reward-weight`, và checkpoint `work/activitynet_videocomp_20261124/vpg_sota_v4_w1` (`train_clean` 5-ep RL, `VH@1 = 90.50%`). Giữ `vpg_sota_v4/rl` mặc định để bảo toàn `FC@1 = 28.50%` trên `Tune 200q`.
+  8. **`#8` (P2) Làm sạch `OfflineVideoNarrations`, OCR word-split & ASR drift:** Thêm `normalize_ocr_text_for_index` (refresh `5,655` dòng `fts_ocr`), `score_narration_visual_faithfulness` + gate `< 0.14`, rebuild `220/220` mô tả VLM `2×2` (`faithfulness_mean = 0.170`, gate `44/220`), `detect_non_latin_script_drift` + `FasterWhisperTranscriber` & [`scripts/backfill_local_asr.py`](../scripts/backfill_local_asr.py) (sửa `-q9qwqV7onA` sang `125` đoạn tiếng Anh chuẩn; kiểm toán `200/200` ActivityNet MP4 cục bộ đều video-only).
+  9. **`#9` (P2) Scaling Stage-1 & giảm cold-start `Sig400`:** Tách [`models/siglip2_so400m_text_only`](../src/videntra/encoders/multibackbone_text.py) (`4,366.5→2,732.8 MB`, `0` cảnh báo `UNEXPECTED vision_model.*`, `cos = 1.000000`, cold-load+encode **`11.81 s → 4.06 s`**) và thêm Stage-1 2-level centroid pre-filter cho kho `> 5,000` video (đo thực tế `2,674` video brute-force chính xác đã đạt `22.55 ms` median).
+- **Tổng kết Kiểm chứng:**
+  - Bộ 18 truy vấn mới E2E (RTX 3060 `videntra serve` defaults): `Hit@10/20`: **`17/18 (94.4%) → 18/18 (100.0%)`**, `Unique Top-5 = 18/18`, `Hit@1 = 15/18 (83.3%)`, `Hit@5 = 17/18 (94.4%)`, `Peak VRAM = 3,323.8 / 3,502.0 MiB`.
+  - `Tune 200q` non-regression (`vpg_sota_v4/rl`, `--rules-only-eval`): `89.50%` VH@1, `99.00%` VH@5, **`28.50%` FC@1**, **`32.00%` GV Hit@1**, `373.4 ms` median.
+  - `videntra doctor --strict`: `ready_for_serving = true`, `missing_required = []`; **`pytest -q`: `780 passed in 93.59s`** (`0 failed`).
+
 ## 05/12/2026 — Chuyển Kiến trúc Sang VLM-Free Fast Reranking, Interactive Feedback & Dịch Thuật `VI→EN`
 
 - **Loại bỏ VLM Rerank Mặc định (`Qwen2.5-VL-3B` online) & Chống Rò rỉ Dữ liệu Tuyệt đối:**

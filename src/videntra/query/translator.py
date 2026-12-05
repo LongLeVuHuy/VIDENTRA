@@ -52,6 +52,74 @@ class TranslationResult:
         }
 
 
+_ALLOWED_DOUBLE_WORDS = frozenset({"had", "bye", "very", "really", "that"})
+_CONSEC_REPEAT_RE = re.compile(r"\b([A-Za-z]+)(?:\s+\1\b)+", flags=re.IGNORECASE)
+DEFAULT_DIACRITICS_MODEL_DIR = Path("models/translation/vit5-vietnamese-diacritics")
+
+
+def _collapse_consecutive_word_repeats(text: str) -> str:
+    """Collapse unintended consecutive word repetitions from seq2seq decoding."""
+
+    def _repl(match: re.Match[str]) -> str:
+        word = match.group(1)
+        tokens = match.group(0).split()
+        if len(tokens) == 2 and word.lower() in _ALLOWED_DOUBLE_WORDS:
+            return match.group(0)
+        return word
+
+    return _CONSEC_REPEAT_RE.sub(_repl, str(text or ""))
+
+
+class VietnameseDiacriticRestorer:
+    """Lazy CPU seq2seq restorer (`hao0256/vit5-vietnamese-diacritics`) for unaccented Vietnamese."""
+
+    def __init__(self, model_dir: Path | str | None = None, *, max_new_tokens: int = 96) -> None:
+        env_dir = os.environ.get("VIDENTRA_DIACRITICS_MODEL_DIR")
+        if model_dir is not None:
+            self.model_dir = Path(model_dir)
+        elif env_dir:
+            self.model_dir = Path(env_dir)
+        else:
+            repo_root = Path(__file__).resolve().parents[3]
+            cand = repo_root / DEFAULT_DIACRITICS_MODEL_DIR
+            self.model_dir = cand if cand.exists() else DEFAULT_DIACRITICS_MODEL_DIR
+        self.max_new_tokens = max(32, int(max_new_tokens))
+        self._tokenizer: Any | None = None
+        self._model: Any | None = None
+        self._lock = threading.Lock()
+
+    def is_available(self) -> bool:
+        return self.model_dir.exists() and (self.model_dir / "config.json").exists()
+
+    def _ensure_loaded(self) -> bool:
+        if self._model is not None and self._tokenizer is not None:
+            return True
+        if not self.is_available():
+            return False
+        with self._lock:
+            if self._model is not None and self._tokenizer is not None:
+                return True
+            from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+
+            self._tokenizer = AutoTokenizer.from_pretrained(str(self.model_dir), local_files_only=True)
+            self._model = AutoModelForSeq2SeqLM.from_pretrained(str(self.model_dir), local_files_only=True)
+            self._model.eval()
+            return True
+
+    def restore(self, text: str) -> str:
+        raw = str(text or "").strip()
+        if not raw or not self._ensure_loaded():
+            return raw
+        import torch
+
+        with self._lock:
+            inputs = self._tokenizer(raw, return_tensors="pt", truncation=True, max_length=128)
+            with torch.inference_mode():
+                out_ids = self._model.generate(**inputs, max_new_tokens=self.max_new_tokens, do_sample=False)
+            restored = str(self._tokenizer.decode(out_ids[0], skip_special_tokens=True)).strip()
+            return restored or raw
+
+
 def detect_query_language(text: str) -> str:
     """Detect whether a query is Vietnamese (`vi`, accented or unaccented) or English (`en`)."""
     raw = str(text or "").strip()
@@ -116,6 +184,8 @@ class VietnameseToEnglishTranslator:
         device: str = "auto",
         model_dir: Path | str | None = None,
         translate_fn: Callable[[str], str] | None = None,
+        unaccented_fallback_fn: Callable[[str], str] | None = None,
+        diacritic_restorer: Any | None = None,
         cache_size: int = 512,
         max_new_tokens: int = 160,
     ) -> None:
@@ -130,9 +200,11 @@ class VietnameseToEnglishTranslator:
             Path(model_dir) if model_dir is not None else None
         )
         self._translate_fn = translate_fn
+        self.unaccented_fallback_fn = unaccented_fallback_fn
+        self._diacritic_restorer = diacritic_restorer
         self.cache_size = max(0, int(cache_size))
         self.max_new_tokens = max(32, int(max_new_tokens))
-        self._cache: OrderedDict[str, str] = OrderedDict()
+        self._cache: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._lock = threading.Lock()
         self._model: Any | None = None
         self._tokenizer: Any | None = None
@@ -223,7 +295,14 @@ class VietnameseToEnglishTranslator:
                 max_length=256,
             )
             inputs = {k: v.to(dev) for k, v in inputs.items()}
-            gen_kw: dict[str, Any] = {"max_new_tokens": self.max_new_tokens, "num_beams": 2}
+            gen_kw: dict[str, Any] = {
+                "max_new_tokens": self.max_new_tokens,
+                "num_beams": 2,
+                "no_repeat_ngram_size": 3,
+                "repetition_penalty": 1.18,
+            }
+            if hasattr(self._model, "generation_config") and getattr(self._model.generation_config, "max_length", None) is not None:
+                self._model.generation_config.max_length = None
             if self.backend == "vinai_v2":
                 en_id = None
                 if hasattr(self._tokenizer, "lang_code_to_id") and "en_XX" in self._tokenizer.lang_code_to_id:
@@ -236,7 +315,8 @@ class VietnameseToEnglishTranslator:
                     gen_kw["decoder_start_token_id"] = en_id
             with torch.inference_mode():
                 out_ids = self._model.generate(**inputs, **gen_kw)
-            return str(self._tokenizer.decode(out_ids[0], skip_special_tokens=True)).strip()
+            decoded = str(self._tokenizer.decode(out_ids[0], skip_special_tokens=True)).strip()
+            return _collapse_consecutive_word_repeats(decoded)
 
         # Qwen2.5-1.5B fallback/ablation backend
         messages = [
@@ -275,26 +355,55 @@ class VietnameseToEnglishTranslator:
             )
 
         t0 = time.perf_counter()
+        is_unaccented_vi = (not has_vietnamese_diacritics(raw)) and (self.backend in ("opus_mt", "vinai_v2"))
+
         with self._lock:
             cached = self._cache.get(raw)
             if cached is not None:
+                c_text, c_backend = cached
                 self._cache.move_to_end(raw)
                 return TranslationResult(
                     original_text=raw,
-                    translated_text=cached,
+                    translated_text=c_text,
                     source_lang="vi",
                     applied=True,
-                    backend=self.backend,
+                    backend=c_backend,
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
                     cache_hit=True,
                 )
 
             try:
-                translated = self._run_model(raw)
+                eff_backend = self.backend
+                if is_unaccented_vi and self.unaccented_fallback_fn is not None:
+                    translated = str(self.unaccented_fallback_fn(raw) or "").strip()
+                    eff_backend = "qwen_unaccented_fallback"
+                elif is_unaccented_vi:
+                    if self._diacritic_restorer is None and self._translate_fn is None:
+                        cand_restorer = VietnameseDiacriticRestorer()
+                        if cand_restorer.is_available():
+                            self._diacritic_restorer = cand_restorer
+                    restored = (
+                        str(self._diacritic_restorer.restore(raw) or "").strip()
+                        if self._diacritic_restorer is not None
+                        else ""
+                    )
+                    if not restored or not has_vietnamese_diacritics(restored):
+                        return TranslationResult(
+                            original_text=raw,
+                            translated_text=raw,
+                            source_lang="vi",
+                            applied=False,
+                            backend=self.backend,
+                            latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        )
+                    translated = self._run_model(restored)
+                    eff_backend = f"vit5_diacritics+{self.backend}"
+                else:
+                    translated = self._run_model(raw)
                 if not translated:
                     translated = raw
-                if self.cache_size > 0:
-                    self._cache[raw] = translated
+                if self.cache_size > 0 and translated != raw:
+                    self._cache[raw] = (translated, eff_backend)
                     self._cache.move_to_end(raw)
                     while len(self._cache) > self.cache_size:
                         self._cache.popitem(last=False)
@@ -303,7 +412,7 @@ class VietnameseToEnglishTranslator:
                     translated_text=translated,
                     source_lang="vi",
                     applied=(translated != raw),
-                    backend=self.backend,
+                    backend=eff_backend,
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
                     cache_hit=False,
                 )
@@ -320,3 +429,16 @@ class VietnameseToEnglishTranslator:
 
     def translate_batch(self, queries: Sequence[str]) -> list[TranslationResult]:
         return [self.translate_query(q) for q in queries]
+
+
+def translate_unaccented_vi_with_llm(llm_backend: Any, text: str) -> str:
+    """Translate unaccented Vietnamese video search queries using an already-loaded LocalSmallLLMBackend."""
+    if llm_backend is None or not getattr(llm_backend, "enabled", False):
+        return ""
+    sys_prompt = (
+        "You translate Vietnamese (including unaccented Vietnamese without diacritics) "
+        "video search descriptions into concise, natural English. "
+        "Output ONLY the English translation sentence, with no quotes or explanation."
+    )
+    out = llm_backend.generate(str(text or "").strip(), deadline_ms=4500, system_prompt=sys_prompt)
+    return str(out or "").strip()

@@ -533,7 +533,10 @@ def _build_unified_serve_pipeline(args, resolved_device: str, rt: dict[str, obje
 
     translator_bk = str(rt.get("translator_backend") or "off")
     translator_obj = (
-        VietnameseToEnglishTranslator(backend=translator_bk, device=resolved_device)
+        VietnameseToEnglishTranslator(
+            backend=translator_bk,
+            device=resolved_device,
+        )
         if translator_bk != "off"
         else None
     )
@@ -648,7 +651,7 @@ def handle_serve(args):
                     if getattr(pipe, "fast_reranker_mode", "off") != "off":
                         pipe._ensure_fast_reranker()
                         if getattr(pipe, "_mb_store", None) is not None and (pipe._mb_store.get("tvecs") or {}):
-                            pipe._shortlist_3bb_candidates(pipe._mb_store, (0,), None, top_k=1)
+                            pipe._shortlist_3bb_candidates(pipe._mb_store, [0], None, top_k=1)
                             pipe._ensure_mb_packed_and_hubness(pipe._mb_store)
                     tr_ok = False
                     if getattr(pipe, "translator", None) is not None:

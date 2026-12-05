@@ -28,6 +28,7 @@ if str(_REPO_ROOT / "src") not in sys.path:
 
 from videntra.config.paths import resolve_env_db_path
 from videntra.encoders.multibackbone_text import OnlineMultiBackboneTextEncoder
+from videntra.ranking.fast_reranker import score_narration_visual_faithfulness
 from videntra.ranking.vedje_reranker import l2_normalize_np
 from videntra.ranking.vlm_reranker import (
     VLM_3B_MODEL_ID,
@@ -36,8 +37,9 @@ from videntra.ranking.vlm_reranker import (
 )
 
 NARRATION_PROMPT = (
-    "This 2x3 storyboard shows 6 keyframes from start to end. "
-    "Describe the people, objects, actions, and on-screen text chronologically in one concise sentence under 35 words."
+    "This 2x2 storyboard shows 4 chronological keyframes from start to end. "
+    "Describe ONLY clearly visible people, objects, actions, and readable on-screen text "
+    "in one concise factual sentence under 35 words. Do not guess or invent unseen details."
 )
 
 
@@ -48,10 +50,14 @@ def _init_narration_tables(con: sqlite3.Connection) -> None:
             video_id TEXT PRIMARY KEY,
             narration_text TEXT NOT NULL,
             model_revision TEXT NOT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            faithfulness_score REAL
         )
         """
     )
+    cols = {str(r[1]) for r in con.execute("PRAGMA table_info(OfflineVideoNarrations)").fetchall()}
+    if "faithfulness_score" not in cols:
+        con.execute("ALTER TABLE OfflineVideoNarrations ADD COLUMN faithfulness_score REAL")
     has_fts = con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fts_narrations'"
     ).fetchone()
@@ -92,12 +98,18 @@ def main() -> None:
         default=Path("work/activitynet_videocomp_20261124/offline_narrations_tune.npz"),
     )
     parser.add_argument("--max-videos", type=int, default=0, help="0 means all indexed videos")
-    parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--num-frames", type=int, default=6)
-    parser.add_argument("--tile-w", type=int, default=128)
-    parser.add_argument("--tile-h", type=int, default=96)
-    parser.add_argument("--max-pixels", type=int, default=96 * 28 * 28)
-    parser.add_argument("--max-new-tokens", type=int, default=48)
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--num-frames", type=int, default=4)
+    parser.add_argument("--tile-w", type=int, default=224)
+    parser.add_argument("--tile-h", type=int, default=168)
+    parser.add_argument("--max-pixels", type=int, default=256 * 28 * 28)
+    parser.add_argument("--max-new-tokens", type=int, default=52)
+    parser.add_argument(
+        "--features-dir",
+        type=Path,
+        default=Path("work/activitynet_videocomp_20261124/features/tune"),
+        help="Directory of NPZ feature shards (`sig400_frames`) for visual faithfulness scoring",
+    )
     parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
 
@@ -260,7 +272,6 @@ def main() -> None:
     rows = con.execute(
         "SELECT video_id, narration_text FROM OfflineVideoNarrations ORDER BY video_id"
     ).fetchall()
-    con.close()
 
     vids_out = [str(r[0]) for r in rows]
     texts_out = [str(r[1]) for r in rows]
@@ -273,15 +284,50 @@ def main() -> None:
             res = enc.encode_clauses(chunk, backbones=("sig400",))
             emb_list.append(l2_normalize_np(res["sig400"]))
         vecs = np.vstack(emb_list).astype(np.float32)
+
+        sig_frames_by_vid: dict[str, np.ndarray] = {}
+        wanted = set(vids_out)
+        if args.features_dir is not None and args.features_dir.is_dir():
+            for shard in sorted(args.features_dir.glob("*.npz")):
+                with np.load(str(shard), allow_pickle=False) as z:
+                    if "sig400_frames" not in z or "video_item_ids" not in z or "video_frame_counts" not in z:
+                        continue
+                    s_frames = z["sig400_frames"]
+                    offset = 0
+                    for item_raw, cnt_raw in zip(z["video_item_ids"].tolist(), z["video_frame_counts"].tolist()):
+                        cnt = int(cnt_raw)
+                        item_id = str(item_raw)
+                        vid_key = item_id[len("full::"):] if item_id.startswith("full::") else None
+                        if vid_key is None and "::" not in item_id and "/" not in item_id:
+                            vid_key = item_id
+                        if vid_key in wanted and cnt > 0:
+                            sig_frames_by_vid[vid_key] = np.asarray(s_frames[offset : offset + cnt], dtype=np.float32)
+                        offset += cnt
+
+        faith_scores = np.full((len(vids_out),), np.nan, dtype=np.float32)
+        for i, v_id in enumerate(vids_out):
+            if v_id in sig_frames_by_vid:
+                fsc = score_narration_visual_faithfulness(vecs[i], sig_frames_by_vid[v_id])
+                faith_scores[i] = float(fsc)
+                con.execute(
+                    "UPDATE OfflineVideoNarrations SET faithfulness_score = ? WHERE video_id = ?",
+                    (float(fsc), v_id),
+                )
+        con.commit()
+
         args.out_npz.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
             args.out_npz,
             video_ids=np.asarray(vids_out),
             vecs=vecs,
+            faithfulness=faith_scores,
         )
-        print(f"[OfflineNarration] Saved dense sig400 narrations: {args.out_npz} shape={vecs.shape}", flush=True)
+        valid_f = faith_scores[np.isfinite(faith_scores)]
+        f_summary = f"faithfulness_mean={float(np.mean(valid_f)):.3f} (<0.14={int(np.sum(valid_f < 0.14))})" if valid_f.size else "faithfulness=N/A"
+        print(f"[OfflineNarration] Saved dense sig400 narrations: {args.out_npz} shape={vecs.shape} {f_summary}", flush=True)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+    con.close()
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Iterator, Sequence
 
-from videntra.evidence.normalize import normalize_text, fold_diacritics
+from videntra.evidence.normalize import normalize_text, normalize_ocr_text_for_index, fold_diacritics
 
 
 def current_iso() -> str:
@@ -694,18 +694,23 @@ class OfflineMetadataStore:
                 )
 
             if update_fts:
-                fts_rows = [
-                    (
-                        normalize_text(g["consensus_text"]),
-                        fold_diacritics(normalize_text(g["consensus_text"])),
-                        g["video_id"],
-                        g["group_id"],
-                        g["keyframe_id"],
-                        int(g["timestamp_ms"]),
+                fts_rows = []
+                for g in groups:
+                    if not g["consensus_text"].strip():
+                        continue
+                    idx_txt = normalize_ocr_text_for_index(g["consensus_text"])
+                    if not idx_txt:
+                        continue
+                    fts_rows.append(
+                        (
+                            idx_txt,
+                            fold_diacritics(idx_txt),
+                            g["video_id"],
+                            g["group_id"],
+                            g["keyframe_id"],
+                            int(g["timestamp_ms"]),
+                        )
                     )
-                    for g in groups
-                    if g["consensus_text"].strip()
-                ]
                 if fts_rows:
                     c.executemany(
                         """

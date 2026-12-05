@@ -20,7 +20,7 @@
 > **Điểm nhấn VIDENTRA (Kiến trúc Production Chốt — `Grounder v4 RL` + `LightGBM LambdaRank` + `Opus-MT VI→EN`, VLM tắt mặc định):**
 > - **VLM-Free Champion Mặc Định (`SigLIP2 + Multi-Backbone + LightGBM LambdaRank + Grounder vpg_sota_v4/rl`, `span2d=off`, VLM tắt):** Đạt **`92.50%` Video Hit@1 (`185/200`)**, **`99.00%` Hit@5**, **`0.9553` MRR@20**, **`0.9654` nDCG@10**, **`52.66%` E2E mIoU**, **`29.00%` Full-Chain Hit@1** (`56.73%` Per-Event `tIoU ≥ 0.5`) trên E2E `Tune 200q` RTX 3060 6GB với độ trễ **trung vị `385.99 ms` (`p95 = 422.68 ms`, `p99 = 452.90 ms`)** và chỉ **`851.02 MiB` VRAM** (vượt cả tốc độ lẫn độ chính xác so với `v3_span2d`: `90.50%` Hit@1, `437.02 ms`).
 > - **Đánh Giá Toàn Bộ Ground Truth (Read-Only, `1,199` queries / `4,877` events, kiểm chứng `SHA-256` 100%):** Trên **`Valid-Confirm 400q` Độc lập** đạt **`91.75%` R@1** (`99.50%` R@5, `55.37%` GV mIoU, `60.16%` GV R1@0.5); trên **`Test 399q` Niêm phong** đạt **`92.23%` R@1** (`65.45%` GV R1@0.5, `43.57%` GV R1@0.7, **`59.24%` GV mIoU**); khi gộp **toàn bộ 3 tập `1,199q`** đạt **`84.65%` R@1 / `97.16%` R@5 / `MedR = 1.0`** trên kho `1,000` GT videos (`220.1 ms`) và **`79.65%` R@1 / `96.16%` R@5** trên kho mở rộng `2,674` videos (`63.38%` GV R1@0.5, `57.62%` mIoU).
-> - **Dịch Thuật `VI→EN`, Phản Hồi Tức Thì (`< 2 ms`), Clip-Only Playback & Export Đáp Án Chuẩn:** Dịch Việt→Anh bằng `Helsinki-NLP/opus-mt-vi-en` (`Apache-2.0`, `88.89%` trên `VI 18q`, `151.5 MiB`), **Rocchio/Bayesian Feedback (`1.4 ms` trên UI)** + **MMR Diversity**, giao diện **nền trắng tối giản 4 cột**, phát chỉ đoạn clip H.264 (`/v1/media/{video_id}/clip`), chọn keyframe đỉnh điểm cao nhất và xuất CSV đúng chuẩn 2 cột **`video_id,frame_index`** (khử trùng 100 dòng, bảo toàn ID bắt đầu bằng `-`).
+> - **Dịch Thuật `VI→EN`, Phản Hồi Tức Thì (`< 2 ms`), Clip-Only Playback & Export Đáp Án Chuẩn:** Tự động khôi phục dấu tiếng Việt không dấu bằng `hao0256/vit5-vietnamese-diacritics` (`MIT`, `0 MiB` VRAM trên CPU) và dịch Việt→Anh bằng `Helsinki-NLP/opus-mt-vi-en` (`Apache-2.0`, `88.89%` trên `VI 18q`, `151.5 MiB`, chống lặp từ), **Rocchio/Bayesian Feedback (`1.4 ms` trên UI)** + **MMR Diversity** + khử trùng `video_id` (`diverse_video`), giao diện **nền trắng tối giản 4 cột**, phát chỉ đoạn clip H.264 (`/v1/media/{video_id}/clip`), chọn keyframe đỉnh điểm cao nhất và xuất CSV đúng chuẩn 2 cột **`video_id,frame_index`** (khử trùng 100 dòng, bảo toàn ID bắt đầu bằng `-`).
 
 ---
 
@@ -46,8 +46,8 @@
    - Kết hợp phát hiện chuyển cảnh, lọc chớp sáng/motion blur, chọn đỉnh sắc nét cục bộ (*Composite Sharpness Lookahead*) và giới hạn khoảng cách tối đa: đạt **`100.0%` Cut Recall**, **`1.67%` Redundancy**, **`0` vi phạm max-gap**.
 3. **Lean 3-Stage VPG Cascade & `CrossModalVPGTransformer` (`K × M` Axial Cross-Modal + Motion Tokens + Coarse-to-Fine):**
    - Loại bỏ các lớp blend/heuristic chồng chéo gây nhiễu tín hiệu, thay bằng chuỗi gọn 3 tầng:
-     - **Stage 1 (`< 2 ms`):** `_shortlist_3bb_candidates` nhân ma trận cosine chuẩn hóa L2 qua 3 backbone (`PE-Core-bigG-448`, `PE-Core-L-336`, `SigLIP2-SO400M-384`), tự động fallback về `OnlineMultiBackboneTextEncoder` (`SigLIP2-SO400M-384`) cho câu truy vấn mở (*open-vocabulary*).
-     - **Stage 2 (`CrossModalVPGTransformer`):** Biểu diễn ma trận tương đồng từng sự kiện × từng frame (`K × M`), **Temporal Motion / Frame-Difference Tokens** (`d_fwd`, `d_bwd`, `d_2`, `accel`), **PR-DETR 6D Pairwise Relation Prior**, **HSCNet Paragraph Discourse FiLM**, **Dual-Pathway Continuous Boundary Head** kèm **PAVA Monotonic Start Projection**, chạy **Coarse-to-Fine 2-pass (`48f -> dense128 Top-5`)** ở mức `< 325 ms` trên RTX 3060 6GB.
+     - **Stage 1 (`< 2 ms` + N>5000 2-Level Prefilter):** `_shortlist_3bb_candidates` nhân ma trận cosine chuẩn hóa L2 qua 3 backbone (`PE-Core-bigG-448`, `PE-Core-L-336`, `SigLIP2-SO400M-384`) kèm Stage-1 2-level centroid pre-filter khi kho vượt `5,000` video (`Top-600`), tự động fallback về `OnlineMultiBackboneTextEncoder` (`siglip2_so400m_text_only` tách riêng tháp văn bản, nạp lạnh + encode `4.06s` nhanh gấp `2.91×`) cho câu truy vấn mở (*open-vocabulary*).
+     - **Stage 2 (`CrossModalVPGTransformer` + Lexical Evidence):** Biểu diễn ma trận tương đồng từng sự kiện × từng frame (`K × M`), hỗ trợ đầy đủ cả truy vấn 1 sự kiện (`K >= 1`), **Temporal Motion / Frame-Difference Tokens** (`d_fwd`, `d_bwd`, `d_2`, `accel`), **PR-DETR 6D Pairwise Relation Prior**, **HSCNet Paragraph Discourse FiLM**, **Dual-Pathway Continuous Boundary Head** kèm **PAVA Monotonic Start Projection**, kết hợp tín hiệu `fts_ocr` / `fts_asr` / `E5` (lọc `IDF >= 1.50` + cổng Visual Consensus) và `OfflineVideoNarrations` (`2×2` `faithfulness >= 0.14`), chạy **Coarse-to-Fine 2-pass (`48f -> dense128 Top-5`)** ở mức `< 374 ms` trên RTX 3060 6GB.
      - **Stage 3 (Margin-Gated Weakest-Event VLM Storyboard & Boundary Refinement):** Chỉ kích hoạt `Qwen2.5-VL-3B-Instruct` 4-bit **NF4** ở ca có biên độ margin nhỏ (`~30–35%` truy vấn), dựng storyboard tập trung nhiều tile hơn cho **sự kiện yếu nhất** (`focus_weights`) để vừa tái xếp hạng video (`94.00%` Hit@1), vừa hỗ trợ tinh chỉnh biên `[start_sec, end_sec]` (`refine_event_chain_boundaries`) khi bật `--vlm-refine-weakest`.
 4. **Chấm điểm cấu trúc hành động 3 trục cho VideoComp (`3-Axis Compositional Scorer`):**
    - Hợp nhất **Semi-Markov Order Margin + Center-of-Mass + Min-Clause + Coverage** để phân biệt các cặp phản chứng *Temporal Reordering*, *Action Replacement* và *Segment Mismatch*.
@@ -71,17 +71,17 @@ flowchart TB
         MM --> STORE
     end
 
-    subgraph ONLINE["Giai doan Online — VLM-Free Champion v4 RL + LightGBM LambdaRank + Open-Vocab (RTX 3060 6GB ~386 ms)"]
-        Q["Open-Vocab Multi-Event Query (VI/EN)"] --> TR["Opus-MT VI->EN (Apache-2.0)<br/>Bypass 0 ms cho tieng Anh"]
-        TR --> PARSE["decompose_query_event_chain<br/>+ AdaptiveQueryDecomposer"]
+    subgraph ONLINE["Giai doan Online — VLM-Free Champion v4 RL + LightGBM LambdaRank 1-BB + Open-Vocab (RTX 3060 6GB ~373 ms)"]
+        Q["Open-Vocab Multi-Event Query (VI/EN)"] --> TR["ViT5 Diacritics CPU + Opus-MT VI->EN<br/>Bypass 0 ms cho tieng Anh"]
+        TR --> PARSE["decompose_query_event_chain<br/>+ AdaptiveQueryDecomposer + Coverage Guard"]
         PARSE --> ENC{"Clause Text Cache<br/>hay Open-Vocab?"}
         ENC -- "Co san trong Store" --> MB["3-Backbone Embeddings<br/>(PE-bigG + PE-L + Sig400)"]
-        ENC -- "Truy van Moi / Unseen" --> OENC["OnlineMultiBackboneTextEncoder<br/>(SigLIP2-SO400M 1152-d CUDA FP16)"]
-        MB --> S1["Stage 1: Vectorized Frame-Clause Cosine Shortlist<br/>Top-24 + FAISS 864d Safety Net (~2 ms)"]
+        ENC -- "Truy van Moi / Unseen" --> OENC["OnlineMultiBackboneTextEncoder<br/>(siglip2_so400m_text_only FP16)"]
+        MB --> S1["Stage 1: Vectorized Shortlist + Centroid Prefilter<br/>Top-24 + FAISS 864d Safety Net (~2 ms)"]
         OENC --> S1
-        S1 --> VPG1["Stage 2: CrossModalVPGTransformer vpg_sota_v4/rl<br/>48f + C2F dense128 Top-5 + Peak Keyframe Selection"]
-        VPG1 --> LGBM["Stage 3 (0 ms GPU): LightGBM LambdaRank (31 features)<br/>Hubness CSLS/DIS + Temporal DP + Sinkhorn OT"]
-        LGBM --> OUT["Tra ket qua ~386 ms (p99=453 ms)<br/>Top-100 Videos + Clip-Only H.264 + CSV video_id,frame_index"]
+        S1 --> VPG1["Stage 2: Lean VPG Cascade (K>=1) + Lexical FTS5/E5<br/>48f + C2F dense128 Top-5 + Peak Keyframe"]
+        VPG1 --> LGBM["Stage 3 (0 ms GPU): LightGBM LambdaRank (1-BB / 3-BB)<br/>Hubness CSLS/DIS + Temporal DP + Sinkhorn OT"]
+        LGBM --> OUT["Tra ket qua ~373 ms (diverse_video dedup)<br/>Top-100 Videos + Clip-Only H.264 + CSV video_id,frame_index"]
     end
 ```
 
@@ -94,11 +94,11 @@ Hệ thống chạy mặc định **Local-First** trên **CPU + `NVIDIA GeForce 
 | Thành phần | Định dạng / Cấu hình | Peak VRAM đo thực tế | Vai trò & Quy tắc Local RTX 3060 6GB |
 | :--- | :--- | :---: | :--- |
 | **Faiss + 3-BB Shortlist + PAVA** | NumPy Float32 / CPU | `0 MB` GPU | Nhân ma trận Frame-Clause cosine & xếp hạng `< 50 ms` |
-| **`OnlineMultiBackboneTextEncoder`** (`SigLIP2-SO400M`) | Text tower `float16` CUDA | `~850 MiB` *(độc lập)* | Mã hóa live mọi truy vấn *open-vocabulary* (`~58–223 ms` CUDA, cache RAM) |
-| **`CrossModalVPGTransformer` (`3 seeds`)** | Tensor `bfloat16/float32` CUDA | **`181.5–336.5 MiB`** | Định vị toàn chuỗi `K × M` + Coarse-to-Fine `48f->128f` (`~239–721 ms` E2E sau preload `dense128`) |
-| **Query Decomposer LLM** (`Qwen2.5-1.5B-Instruct`) | `bitsandbytes` **4-bit NF4** (`event-chunk-aligned-v2`, `sdpa`) | **`1,145.9 MiB`** *(cộng dồn NF4)* / `3,796.6 MB` *(FP16)* | Tự nạp sẵn cùng VLM ở `videntra serve`; bật `fast_sentence_bypass` (`< 5 ms`) cho câu có dấu chấm, LLM NF4 tách câu dài liền mạch |
-| **LightGBM LambdaRank + Query Bank Hubness** | CPU NumPy / LightGBM | **`0 MiB` GPU** | Tái xếp hạng 31 đặc trưng trong `< 1 ms`, thay thế hoàn toàn VLM online (`enable_vlm = False`) |
-| **Dịch thuật Truy vấn `VI→EN`** (`Helsinki-NLP/opus-mt-vi-en`, `Apache-2.0`) | Float16 CUDA *(hoặc CPU)* | **`151.49 MiB`** | Tự động dịch tiếng Việt sang tiếng Anh, bỏ qua `0 ms` cho câu tiếng Anh, cache LRU 512 câu |
+| **`OnlineMultiBackboneTextEncoder`** (`siglip2_so400m_text_only`) | Text tower `float16` CUDA | `~850 MiB` *(độc lập)* | Checkpoint text-only `2,732.8 MB` (`0` warning, `cos=1.000000`), nạp lạnh + encode `4,055.8 ms` *(trước: `11,810.4 ms`)* |
+| **`CrossModalVPGTransformer` (`3 seeds`)** | Tensor `bfloat16/float32` CUDA | **`181.5–336.5 MiB`** | Định vị toàn chuỗi `K >= 1` + Coarse-to-Fine `48f->128f` (`~373 ms` median sau preload `dense128`) |
+| **Query Decomposer LLM** (`Qwen2.5-1.5B-Instruct`) | `bitsandbytes` **4-bit NF4** (`event-chunk-aligned-v2`, `sdpa`) | **`1,145.9 MiB`** *(cộng dồn NF4)* / `3,796.6 MB` *(FP16)* | Tự nạp sẵn ở `videntra serve`; bật `fast_sentence_bypass` (`< 5 ms`, không nuốt `"inside"`), Content-Token Coverage Guard (`>= 0.82`), sửa `"A after B1 and B2"` |
+| **LightGBM LambdaRank (`1-BB` & `3-BB`) + Hubness** | CPU NumPy / LightGBM | **`0 MiB` GPU** | Tách riêng `lgbm_lambdarank_1bb.txt` cho truy vấn open-vocab `1-BB` (`90.50%` trên `Tune 200q`), tái xếp hạng `< 1 ms` |
+| **Dịch thuật Truy vấn `VI→EN` & Khôi phục dấu** (`ViT5` + `Opus-MT`) | CPU (`ViT5`) + FP16 CUDA (`Opus-MT`) | **`151.49 MiB`** *(GPU)* | Tự động khôi phục dấu tiếng Việt không dấu trên CPU (`0 MiB` VRAM), lọc lặp từ và bỏ qua `0 ms` cho câu tiếng Anh |
 | **Stage-2 VLM Reranker (Tùy chọn `--vlm-rerank`)** (`Qwen2.5-VL-3B-Instruct`) | `bitsandbytes` **4-bit NF4** (`top_k=3`, `gate=0.32`, `sdpa`) | **`~3.5 GiB` bổ sung** | Tắt mặc định (`vlm_enabled=False`); tổng VRAM khi không VLM (kèm cả LLM 1.5B + Opus-MT + Sig400 + VPG) chỉ **`3,072–3,211 / 6,144 MiB`** (`851 MiB` khi rules-only) |
 
 ---
@@ -228,6 +228,22 @@ Loại bỏ bước VLM trực tuyến giúp giữ độ trễ ổn định dư�
 | **VIDENTRA Champion (`v4/rl` + LightGBM LambdaRank)** | `Valid-Confirm Độc lập` (`400q` / `1,078` gal) | **91.75%** / 88.25% | **99.50%** / 98.75% | 1.0 | 51.39% / 49.38% | 55.37% | 60.16% | 39.01% | 31.25% / 30.50% | 168.75 / 222.43 ms |
 | **VIDENTRA Champion (`v4/rl` + LightGBM LambdaRank)** | `Test Niêm phong` (`399q` / `530` gal) | **92.23%** / 86.22% | **99.50%** / 99.25% | 1.0 | **55.70%** / 52.44% | **59.24%** | **65.45%** | **43.57%** | **35.59%** / 33.58% | 154.12 / 181.21 ms |
 | **VIDENTRA Champion — Toàn Bộ 3 Tập Gộp (`1,199q` / `4,877` events)** | Kho `1,000` GT / `2,674` videos | **84.65%** / **79.65%** | **97.16%** / **96.16%** | **1.0** | 49.93% / 47.10% | **57.62%** | **63.38%** | **41.77%** | 29.77% / 28.52% | 220.10 / 374.18 ms |
+
+#### C. Khắc Phục Toàn Diện 9 Vấn Đề P0–P2, Open-Vocab `1-BB` & Kiểm Chứng 18 Truy Vấn Mới (`05/12/2026`)
+
+| Phương pháp | Tập kiểm thử | Video Hit@1 | Video Hit@5 | Recall@20 | MRR@20 | Grounded Video Hit@1 | Full-Chain@1 (IoU>=0.5) | Per-Event tIoU>=0.5 | Độ trễ / Ghi chú |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Kiểm chứng Không Hồi Quy (`vpg_sota_v4/rl`)** | `Tune 200q` (3-BB) | 89.50% | 99.00% | 99.50% | 0.9353 | **32.00%** | **28.50%** | 55.01% | **373.4 ms** median |
+| **Mô hình VPG thêm W1 Temporal IoU Reward (`vpg_sota_v4_w1`)** | `Tune 200q` (3-BB) | **90.50%** | 99.00% | 99.50% | — | — | 28.00% | **55.81%** | Giữ `vpg_sota_v4/rl` làm mặc định |
+| **Bộ tái xếp hạng LightGBM `1-BB` (`lgbm_lambdarank_1bb.txt`)** | `Tune 200q` (Open-Vocab `Sig400`) | **90.50%** | — | — | — | — | — | — | Mặc định mới cho luồng open-vocab `1-BB` |
+| **Bộ tái xếp hạng LightGBM `1-BB` + `CrossSpaceTextProjector`** | `Tune 200q` (Open-Vocab `Sig400`) | 88.50% | — | — | — | — | — | — | Giữ `enable_projector=False` (opt-in) |
+| **Hệ thống Hoàn Chỉnh Sau Sửa 9 Lỗi (RTX 3060 6GB)** | **18 Truy Vấn Mới (VI/EN/Không dấu/OCR)** | **83.33%** (`15/18`) | **94.44%** (`17/18`) | **100.0%** (`18/18`) | **0.8812** | — | — | Mean tIoU **0.372** (`n=39`) | `1,678.3 ms` median · Unique Top-5: `18/18` · Peak VRAM `3,323.8 MiB` |
+
+> **Các cải tiến cốt lõi đã xác minh qua `780 passed` unit/integration tests & `videntra doctor --strict`:**
+> - **Sửa lỗi Runtime & Cascade:** Vá lỗi `AxisError` khi preload tại `videntra serve`, khử trùng tuyệt đối `video_id` ở chế độ `diverse_video`, bật Lean VPG Cascade cho cả truy vấn đơn sự kiện (`K >= 1`), và bổ sung Stage-1 centroid pre-filter cho kho `N > 5,000` video.
+> - **Hợp nhất Bằng Chứng & Chất Lượng Dữ Liệu:** Gắn `fts_ocr`/`fts_asr`/`E5` vào Lean VPG Cascade với ngưỡng `IDF >= 1.50` + cổng Visual Consensus; chuẩn hóa `normalize_ocr_text_for_index` (`5,655` dòng); tái tạo `220/220` `OfflineVideoNarrations` dạng lưới `2×2` kèm cổng `faithfulness >= 0.14`; vá lỗi ASR lệch script bằng `FasterWhisperTranscriber`.
+> - **Ngôn ngữ & Query Parsing:** Tự động khôi phục dấu tiếng Việt không dấu (`vit5-vietnamese-diacritics` CPU) + chống lặp từ `Opus-MT`; thêm Coverage Guard (`>= 0.82`), luật `"A after B1 and B2"` và sửa regex để không nhận nhầm `"inside"`.
+> - **Tốc Độ Nạp & Bộ Kiểm Thử:** Tách `models/siglip2_so400m_text_only` giảm dung lượng `4,366.5 -> 2,732.8 MB` và thời gian cold load+encode từ `11.81s` xuống **`4.06s`** (`0` cảnh báo); toàn bộ `780` tests pass.
 
 ### 5.4. ActivityNet Captions & VideoComp — Sealed Test (`Zero Leakage`, `seed = 20261124`)
 
@@ -367,6 +383,13 @@ pip install --no-build-isolation --no-deps -e .
 
 # Huấn luyện riêng Frozen-Grid span2d_head từ Champion vpg_sota_v3 (chỉ tốn ~450 MiB VRAM)
 .\.venv\Scripts\python.exe -B scripts/train_vpg_transformer.py --init-from-dir work/activitynet_videocomp_20261124/vpg_sota_v3 --out-dir work/activitynet_videocomp_20261124/vpg_sota_v3_span2d --train-span2d-only --epochs 10 --lr 1e-3 --cpu-buckets --eval-split tune
+
+# Huấn luyện LightGBM LambdaRank 1-BB cho truy vấn Open-Vocab (trên train_clean)
+.\.venv\Scripts\python.exe -B scripts/train_fast_rerankers.py --backbones sig400
+
+# Tái tạo mô tả VLM ngoại tuyến 2x2 kèm kiểm tra faithfulness & lọc ASR lệch script
+.\.venv\Scripts\python.exe -B scripts/build_offline_vlm_narrations.py --overwrite
+.\.venv\Scripts\python.exe -B scripts/backfill_local_asr.py
 
 # Benchmark End-to-End Local trên Tune 200q (Cấu hình E2E RTX 3060 6GB chốt: 61/200, p99=2.79s)
 .\.venv\Scripts\python.exe -B scripts/benchmark_local_unified.py --skip-llm-chunking --rules-only-eval --grounder-dir work/activitynet_videocomp_20261124/vpg_sota_v4/rl --multibackbone-features-dir work/activitynet_videocomp_20261124/features/tune --multibackbone-dense128-dir work/activitynet_videocomp_20261124/features/tune_dense128 --lean-vpg-cascade --coarse-to-fine-top-k 5 --grounder-vpg-alpha 0.25 --grounder-vpg-rerank-weight 0.35 --run-vlm-slice 200 --vlm-margin-gate 0.32 --vlm-batch-size 1 --out-json benchmark/vpg_sota_v4_upgrade_results.json --out-md benchmark/vpg_sota_v4_upgrade_results.md

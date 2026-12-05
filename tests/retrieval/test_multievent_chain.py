@@ -284,3 +284,38 @@ def test_exact_segment_dp_and_three_axis_videocomp_disruptions() -> None:
     neg_seg = score_videocomp_order(sliced_ts, curves[:, :14], beta_global=0.0)
     assert pos_seg["active_clause_coverage"] > neg_seg["active_clause_coverage"]
     assert pos_seg["combined_score"] > neg_seg["combined_score"]
+
+
+def test_split_event_clauses_after_b1_and_b2_and_trailing_conjunction() -> None:
+    from videntra.query.rules import split_event_clauses_with_relations
+
+    q16 = (
+        "The athlete crashes hard onto the ground after spinning around several times "
+        "and throwing a heavy ball inside a green netted circle"
+    )
+    clauses_16, _ = split_event_clauses_with_relations(q16)
+    texts_16 = [c.text.lower() for c in clauses_16]
+    assert len(texts_16) == 3
+    assert "spinning" in texts_16[0]
+    assert "throwing" in texts_16[1]
+    assert "crashes hard onto the ground" in texts_16[2]
+
+    # Backward compatibility: "A after B, then C" must still order [B, A, C]
+    clauses_abc, _ = split_event_clauses_with_relations(
+        "He stops running after locking the door, then turns off the lights"
+    )
+    texts_abc = [c.text.lower() for c in clauses_abc]
+    assert len(texts_abc) == 3
+    assert "locking the door" in texts_abc[0]
+    assert "stops running" in texts_abc[1]
+    assert "turns off the lights" in texts_abc[2]
+
+    q04 = (
+        "A lady seated on a stone pulls wet clothes from a pail, "
+        "then scrubs the fabric with a cloth while grinning at the lens, "
+        "and afterwards slams the garment onto concrete to rinse it"
+    )
+    clauses_04, _ = split_event_clauses_with_relations(q04)
+    for clause_obj in clauses_04:
+        clause = clause_obj.text
+        assert not clause.rstrip().lower().endswith((", and", " and"))

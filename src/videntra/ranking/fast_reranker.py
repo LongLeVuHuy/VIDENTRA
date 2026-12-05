@@ -374,6 +374,31 @@ def compute_local_k_reciprocal_scores(
     return ((1.0 - float(alpha)) * b_z + float(alpha) * g_z).astype(np.float64)
 
 
+def score_narration_visual_faithfulness(
+    narration_emb: np.ndarray,
+    frame_embs: np.ndarray,
+) -> float:
+    """Measure visual faithfulness of an offline VLM narration embedding against video frames."""
+    q = np.asarray(narration_emb, dtype=np.float32).reshape(-1)
+    f = np.asarray(frame_embs, dtype=np.float32)
+    if q.size == 0 or f.size == 0:
+        return 0.0
+    if f.ndim == 1:
+        f = f.reshape(1, -1)
+    if f.shape[1] != q.shape[0]:
+        return 0.0
+    qn = float(np.linalg.norm(q))
+    if qn <= 1e-8:
+        return 0.0
+    q_unit = q / qn
+    fn = np.linalg.norm(f, axis=1, keepdims=True)
+    valid = (fn[:, 0] > 1e-8)
+    if not np.any(valid):
+        return 0.0
+    f_unit = f[valid] / fn[valid]
+    return float(np.max(f_unit @ q_unit))
+
+
 def score_offline_narrations(
     query: str,
     candidate_vids: Sequence[str],
@@ -381,13 +406,15 @@ def score_offline_narrations(
     db_path: Path | str | None = None,
     dense_npz_path: Path | str | None = None,
     query_vec: np.ndarray | None = None,
+    faithfulness_thresh: float = 0.14,
 ) -> dict[str, float]:
-    """Score candidates using Offline VLM Dense Narrations (SQLite FTS5 BM25 + optional dense cosine)."""
+    """Score candidates using Offline VLM Dense Narrations (SQLite FTS5 BM25 + optional dense cosine & faithfulness gate)."""
     vids = [str(v) for v in candidate_vids]
     out: dict[str, float] = {v: 0.0 for v in vids}
     if not vids or not query.strip():
         return out
 
+    faith_map: dict[str, float] = {}
     bm25_raw: dict[str, float] = {}
     if db_path is not None and Path(db_path).is_file():
         tokens = [
@@ -413,6 +440,19 @@ def score_offline_narrations(
                     for vid, bsc in rows:
                         # SQLite FTS5 bm25() is negative (more negative = better match)
                         bm25_raw[str(vid)] = max(0.0, -float(bsc))
+                cols = {
+                    str(r[1])
+                    for r in con.execute("PRAGMA table_info(OfflineVideoNarrations)").fetchall()
+                }
+                if "faithfulness_score" in cols:
+                    placeholders = ",".join("?" for _ in vids)
+                    frows = con.execute(
+                        f"SELECT video_id, faithfulness_score FROM OfflineVideoNarrations WHERE video_id IN ({placeholders})",
+                        vids,
+                    ).fetchall()
+                    for vid, fsc in frows:
+                        if fsc is not None:
+                            faith_map[str(vid)] = float(fsc)
             finally:
                 con.close()
 
@@ -424,9 +464,13 @@ def score_offline_narrations(
             v_idx = {v: i for i, v in enumerate(vid_arr)}
             qn = l2_normalize_np(np.asarray(query_vec, dtype=np.float32))
             vecs = npz["vecs"]
+            faith_npz = npz["faithfulness"] if "faithfulness" in npz else None
             for v in vids:
                 if v in v_idx:
-                    dense_raw[v] = float(np.dot(vecs[v_idx[v]], qn))
+                    idx_v = v_idx[v]
+                    dense_raw[v] = float(np.dot(vecs[idx_v], qn))
+                    if v not in faith_map and faith_npz is not None and np.isfinite(faith_npz[idx_v]):
+                        faith_map[v] = float(faith_npz[idx_v])
 
     if bm25_raw and dense_raw:
         max_b = max(1e-6, max(bm25_raw.values()))
@@ -439,6 +483,13 @@ def score_offline_narrations(
     elif dense_raw:
         for v in vids:
             out[v] = dense_raw.get(v, 0.0)
+
+    eff_thresh = float(faithfulness_thresh)
+    if eff_thresh > 0.0 and faith_map:
+        for v in vids:
+            fsc = faith_map.get(v)
+            if fsc is not None and fsc < eff_thresh:
+                out[v] = 0.0
     return out
 
 

@@ -1,8 +1,11 @@
 """Speech transcription interfaces with PhoWhisper and deterministic mock implementations."""
+from __future__ import annotations
+
 from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
+from typing import Any
 import numpy as np
 
 from videntra.evidence.normalize import normalize_text
@@ -130,3 +133,140 @@ class PhoWhisperTranscriber(ASRTranscriber):
                 language="vi",
                 status="error",
             )
+
+
+def detect_non_latin_script_drift(
+    text: str,
+    *,
+    expected_lang: str | None = None,
+    min_alpha_chars: int = 4,
+    non_latin_ratio_thresh: float = 0.25,
+) -> bool:
+    """Detect ASR script hallucinations (e.g. Devanagari/CJK drift) when expecting Latin-script output."""
+    if expected_lang is not None and str(expected_lang).strip().lower() not in ("", "en", "vi", "auto"):
+        return False
+    import unicodedata
+
+    alpha_total = 0
+    non_latin = 0
+    for ch in str(text or ""):
+        if ch.isalpha():
+            alpha_total += 1
+            uname = unicodedata.name(ch, "")
+            if not uname.startswith("LATIN"):
+                non_latin += 1
+    if alpha_total < int(min_alpha_chars):
+        return False
+    return (non_latin / float(alpha_total)) >= float(non_latin_ratio_thresh)
+
+
+class FasterWhisperTranscriber:
+    """Faster-Whisper ASR wrapper with automatic non-Latin script-drift retry to English."""
+
+    def __init__(
+        self,
+        model_dir: str | Path = "models/asr/faster-whisper-small",
+        *,
+        device: str = "auto",
+        compute_type: str | None = None,
+        local_files_only: bool = True,
+        model: Any | None = None,
+    ) -> None:
+        self.model_dir = Path(model_dir)
+        self.device_pref = str(device or "auto").lower()
+        self.compute_type = compute_type
+        self.local_files_only = bool(local_files_only)
+        self._model = model
+        self.device_used: str = "custom" if model is not None else "unloaded"
+
+    def _ensure_loaded(self) -> Any:
+        if self._model is not None:
+            return self._model
+        from faster_whisper import WhisperModel
+
+        use_cuda = False
+        if self.device_pref in ("auto", "cuda"):
+            try:
+                import torch
+                use_cuda = bool(torch.cuda.is_available())
+            except Exception:
+                use_cuda = False
+        attempts = (
+            [("cuda", self.compute_type or "float16"), ("cuda", "int8_float16"), ("cpu", "int8")]
+            if use_cuda
+            else [("cpu", self.compute_type or "int8")]
+        )
+        for dev_try, ct_try in attempts:
+            try:
+                self._model = WhisperModel(
+                    str(self.model_dir),
+                    device=dev_try,
+                    compute_type=ct_try,
+                    local_files_only=self.local_files_only,
+                )
+                self.device_used = f"{dev_try}:{ct_try}"
+                return self._model
+            except Exception:
+                self._model = None
+        raise RuntimeError(f"Failed to load Faster-Whisper model from {self.model_dir}")
+
+    def _collect_segments(self, segs_iter: Any, det_lang: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for s_idx, seg in enumerate(segs_iter):
+            txt = normalize_text(getattr(seg, "text", ""))
+            st_ms = int(round(float(getattr(seg, "start", 0.0)) * 1000.0))
+            et_ms = int(round(float(getattr(seg, "end", 0.0)) * 1000.0))
+            if txt and et_ms > st_ms:
+                out.append(
+                    {
+                        "seg_idx": s_idx,
+                        "start_ms": st_ms,
+                        "end_ms": et_ms,
+                        "raw_text": txt,
+                        "language": det_lang,
+                        "confidence": round(float(getattr(seg, "avg_logprob", -0.5)), 4),
+                    }
+                )
+        return out
+
+    def transcribe_array(
+        self,
+        audio_arr: np.ndarray,
+        *,
+        expected_lang: str | None = "en",
+        beam_size: int = 1,
+        vad_filter: bool = True,
+    ) -> tuple[list[dict[str, Any]], str, float]:
+        """Transcribe 16kHz mono float32 audio and retry with `language='en'` if script drift occurs."""
+        model = self._ensure_loaded()
+        segs_iter, info = model.transcribe(
+            audio_arr,
+            beam_size=beam_size,
+            vad_filter=vad_filter,
+            temperature=0.0,
+        )
+        det_lang = str(getattr(info, "language", "unknown") or "unknown")
+        lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+        segs = self._collect_segments(segs_iter, det_lang)
+        joined = " ".join(s["raw_text"] for s in segs)
+        has_drift = detect_non_latin_script_drift(
+            joined, expected_lang=expected_lang, non_latin_ratio_thresh=0.05
+        ) or any(
+            detect_non_latin_script_drift(s["raw_text"], expected_lang=expected_lang)
+            for s in segs
+        )
+        if det_lang not in ("en", "vi") and has_drift:
+            segs_en_iter, info_en = model.transcribe(
+                audio_arr,
+                language="en",
+                beam_size=beam_size,
+                vad_filter=vad_filter,
+                temperature=0.0,
+            )
+            det_lang = str(getattr(info_en, "language", "en") or "en")
+            lang_prob = float(getattr(info_en, "language_probability", lang_prob) or lang_prob)
+            segs = self._collect_segments(segs_en_iter, det_lang)
+        return segs, det_lang, lang_prob
+
+    def unload(self) -> None:
+        self._model = None

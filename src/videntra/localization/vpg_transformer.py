@@ -871,6 +871,21 @@ def compute_temporal_wasserstein_reward(
     return torch.exp(-w1 / (dur_g + float(eps)))
 
 
+def compute_temporal_w1_reward(
+    pred_s: float,
+    pred_e: float,
+    gt_s: float,
+    gt_e: float,
+    *,
+    alpha: float = 6.0,
+) -> float:
+    """Symmetric bounded 1D Wasserstein-1 interval reward `exp(-alpha * W1)` in `(0, 1]`."""
+    p = torch.tensor([[[float(pred_s), max(float(pred_s) + 1e-6, float(pred_e))]]], dtype=torch.float32)
+    g = torch.tensor([[[float(gt_s), max(float(gt_s) + 1e-6, float(gt_e))]]], dtype=torch.float32)
+    w1 = float(compute_1d_wasserstein_distance(p, g).item())
+    return float(np.exp(-float(alpha) * w1))
+
+
 def compute_worst_clause_chain_loss(
     pred_spans: torch.Tensor,
     gt_spans: torch.Tensor,
@@ -1511,6 +1526,92 @@ def _expand_peak_and_blend_single_event(
     if extra_meta:
         meta.update(extra_meta)
     return out, meta
+
+
+def calibrate_overlength_spans_with_peak_support(
+    spans: np.ndarray | Sequence[Sequence[float]],
+    dense_curves: np.ndarray | None,
+    video_dur: float,
+    *,
+    timestamps_sec: np.ndarray | Sequence[float] | None = None,
+    relations_to_prev: Sequence[str] | None = None,
+    min_video_dur: float = 90.0,
+    min_pred_dur: float = 25.0,
+    min_k: int = 3,
+    min_z_peak: float = 1.6,
+    c_thresh: float = 0.50,
+    blend_alpha: float = 0.70,
+    min_dur_sec: float = 1.0,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Selectively tighten hedged wide spans (>25s) on long videos (>90s, K>=3) around sharp curve peaks."""
+    base = np.asarray(spans, dtype=np.float64).copy()
+    dur = max(1e-3, float(video_dur))
+    if base.ndim != 2 or base.shape[1] != 2:
+        return base, {"applied": False, "reason": "invalid_spans"}
+    k_ev = int(base.shape[0])
+    if k_ev < int(min_k) or dur <= float(min_video_dur) or dense_curves is None:
+        return base, {"applied": False, "reason": "skip_guard"}
+    curves = np.asarray(dense_curves, dtype=np.float64)
+    if curves.ndim != 2 or curves.shape[0] < k_ev or curves.shape[1] < 4:
+        return base, {"applied": False, "reason": "invalid_curves"}
+
+    m_pts = int(curves.shape[1])
+    if timestamps_sec is not None and len(timestamps_sec) == m_pts:
+        ts = np.asarray(timestamps_sec, dtype=np.float64)
+    else:
+        ts = (np.arange(m_pts, dtype=np.float64) + 0.5) * (dur / float(m_pts))
+    le_list, re_list = _voronoi_frame_edges(ts.tolist(), v_dur_sec=dur)
+
+    out = base.copy()
+    cal_indices: list[int] = []
+    alpha = float(np.clip(blend_alpha, 0.0, 1.0))
+    for k in range(k_ev):
+        s_k, e_k = float(out[k, 0]), float(out[k, 1])
+        pred_dur = e_k - s_k
+        if pred_dur <= float(min_pred_dur):
+            continue
+        win_idx = np.where((ts >= s_k) & (ts <= e_k))[0]
+        if win_idx.size < 4:
+            continue
+        w_sc = curves[k, win_idx]
+        if not np.all(np.isfinite(w_sc)):
+            continue
+        mu = float(np.mean(w_sc))
+        sd = float(np.std(w_sc))
+        if sd < 1e-6:
+            continue
+        pk_local = int(np.argmax(w_sc))
+        pk_val = float(w_sc[pk_local])
+        if (pk_val - mu) / sd < float(min_z_peak):
+            continue
+        med = float(np.median(w_sc))
+        thresh = med + float(np.clip(c_thresh, 0.0, 1.0)) * (pk_val - med)
+        l_loc, r_loc = pk_local, pk_local
+        while l_loc > 0 and float(w_sc[l_loc - 1]) >= thresh:
+            l_loc -= 1
+        while r_loc + 1 < win_idx.size and float(w_sc[r_loc + 1]) >= thresh:
+            r_loc += 1
+        tight_s = float(le_list[int(win_idx[l_loc])])
+        tight_e = max(tight_s + float(min_dur_sec), float(re_list[int(win_idx[r_loc])]))
+        if (tight_e - tight_s) >= 0.75 * pred_dur:
+            continue
+        cand_s = (1.0 - alpha) * s_k + alpha * tight_s
+        cand_e = max(cand_s + float(min_dur_sec), (1.0 - alpha) * e_k + alpha * tight_e)
+        out[k, 0] = max(0.0, min(dur - float(min_dur_sec), cand_s))
+        out[k, 1] = min(dur, max(out[k, 0] + float(min_dur_sec), cand_e))
+        cal_indices.append(k)
+
+    if not cal_indices:
+        return base, {"applied": False, "reason": "no_sharp_overlength_peak"}
+
+    out = enforce_monotonic_start_order(
+        out,
+        dur,
+        relations_to_prev=relations_to_prev,
+        min_dur_sec=float(min_dur_sec),
+    )
+    out = np.round(out, 4)
+    return out, {"applied": True, "calibrated_indices": cal_indices}
 
 
 def compute_anchor_frame_self_similarity(

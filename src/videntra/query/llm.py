@@ -363,6 +363,10 @@ _EXPLICIT_MODAL_CUE_RE = re.compile(
     r"bên trái|bên phải|phía trên|phía dưới|bên trong|phía sau|đằng sau|phía trước|left of|right of|above|below|inside|behind|in front of)\b",
     re.IGNORECASE,
 )
+_FAST_BYPASS_MODAL_RE = re.compile(
+    r"\b(chữ|biển|tiêu đề|logo|text|sign|caption|subtitle|title|nói|hét|kể|phỏng vấn|giảng|say|says|said|speak|speaking|talk|talking)\b",
+    re.IGNORECASE,
+)
 _ACRONYM_OR_NUMBER_RE = re.compile(r"(?:\b[A-Z]{2,}[0-9]*\b|\d+%?)")
 
 
@@ -2283,6 +2287,37 @@ class AdaptiveQueryDecomposer:
                     for c in raw_chunks
                 ]
                 chunks = [c for c in chunks if c][:24]
+                if (
+                    len(chunks) >= 2
+                    and expected_k == 0
+                    and len(norm_query.split()) <= 14
+                    and len(split_query_sentences(norm_query)) <= 1
+                    and not _TEMPORAL_CLAUSE_RE.search(norm_query)
+                    and "," not in norm_query
+                    and ";" not in norm_query
+                    and not re.search(
+                        r"\b(?:and|while|then|after|before|until|once)\b",
+                        norm_query,
+                        flags=re.IGNORECASE,
+                    )
+                ):
+                    chunks = [norm_query]
+                q_tokens = _meaningful_grounding_tokens(norm_query)
+                if len(q_tokens) >= 6:
+                    c_tokens: set[str] = set()
+                    for ch in chunks:
+                        c_tokens.update(_meaningful_grounding_tokens(ch))
+                    c_prefixes = {tok[:4] for tok in c_tokens if len(tok) >= 4}
+                    matched = sum(
+                        1
+                        for tok in q_tokens
+                        if (tok in c_tokens) or (len(tok) >= 4 and tok[:4] in c_prefixes)
+                    )
+                    coverage = matched / float(len(q_tokens))
+                    if coverage < 0.82:
+                        raise ValueError(
+                            f"Low LLM chunk content coverage ({coverage:.2f} < 0.82)"
+                        )
                 if expected_k >= 2 and len(chunks) != expected_k:
                     raise ValueError(f"Expected {expected_k} aligned events, got {len(chunks)}")
                 data = {
@@ -2464,7 +2499,7 @@ class AdaptiveQueryDecomposer:
         """Return clean multi-sentence clauses if English query can bypass LLM chunking safely."""
         if not norm_query or has_vietnamese_diacritics(norm_query):
             return None
-        if _QUOTED_RE.search(norm_query) or _EXPLICIT_MODAL_CUE_RE.search(norm_query):
+        if _QUOTED_RE.search(norm_query) or _FAST_BYPASS_MODAL_RE.search(norm_query):
             return None
         if cls._FAST_BYPASS_GUARD_RE.search(norm_query):
             return None

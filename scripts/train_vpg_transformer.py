@@ -652,6 +652,7 @@ def _rl_posttrain_seed(
     group_size: int = 12,
     sigma: float = 0.035,
     lr: float = 2e-4,
+    w1_reward_weight: float = 1.0,
     device: torch.device,
 ) -> dict[str, Any]:
     """GIRL-DETR Gradient-Isolated RL Post-Training directly optimizing Full-Chain Hit@1 & min tIoU."""
@@ -768,7 +769,8 @@ def _rl_posttrain_seed(
                 min_iou = tious.min(dim=-1).values
                 mean_iou = tious.mean(dim=-1)
                 chain_hit = ((min_iou >= 0.5).to(torch.float32) * order_ok)
-                rewards = 1.0 * chain_hit + 0.50 * min_iou + 0.25 * mean_iou + 0.40 * min_tw + 0.20 * mean_tw
+                w1_w = float(w1_reward_weight)
+                rewards = 1.0 * chain_hit + 0.50 * min_iou + 0.25 * mean_iou + w1_w * (0.40 * min_tw + 0.20 * mean_tw)
 
                 r_mean = rewards.mean(dim=0, keepdim=True)
                 r_std = torch.clamp(rewards.std(dim=0, keepdim=True, unbiased=False), min=1e-3)
@@ -1374,6 +1376,7 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--rl-posttrain", action="store_true")
     parser.add_argument("--rl-epochs", type=int, default=8)
+    parser.add_argument("--w1-reward-weight", type=float, default=1.0, help="Multiplier on TimeLens2 W1 RL reward.")
     parser.add_argument("--train-span2d-only", action="store_true", help="Freeze axial VPG and train only span2d_head from --init-from-dir.")
     parser.add_argument("--skip-train", action="store_true")
     parser.add_argument("--extra-model-dirs", default="")
@@ -1507,6 +1510,7 @@ def main() -> None:
                     rl_epochs=args.rl_epochs,
                     batch_size=args.batch_size,
                     bk_cap=args.bk_cap,
+                    w1_reward_weight=float(args.w1_reward_weight),
                     device=device,
                 )
                 rl_reports.append(r_rep)

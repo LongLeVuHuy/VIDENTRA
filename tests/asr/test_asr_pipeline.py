@@ -87,3 +87,58 @@ def test_timeline_alignment_reversible():
     # Reverse lookup from frame 9 (outside segment)
     outside = aligner.reverse_lookup(9, [aligned])
     assert len(outside) == 0
+
+
+def test_detect_non_latin_script_drift_and_faster_whisper_retry() -> None:
+    from videntra.asr.transcription import FasterWhisperTranscriber, detect_non_latin_script_drift
+
+    # Devanagari drift like broken -q9qwqV7onA ASR
+    assert detect_non_latin_script_drift("चिकन दोसा मसाला और चावल", expected_lang="en") is True
+    assert detect_non_latin_script_drift("Hello everyone today we cook vegetable biryani", expected_lang="en") is False
+    assert detect_non_latin_script_drift("Hôm nay chúng ta nấu phở bò", expected_lang="vi") is False
+
+    calls: list[str | None] = []
+
+    class _FakeSeg:
+        def __init__(self, text: str, start: float, end: float, avg_logprob: float = -0.2) -> None:
+            self.text = text
+            self.start = start
+            self.end = end
+            self.avg_logprob = avg_logprob
+
+    class _FakeInfo:
+        def __init__(self, language: str, language_probability: float = 0.85) -> None:
+            self.language = language
+            self.language_probability = language_probability
+
+    class _FakeFWModel:
+        def transcribe(self, audio, language=None, **kw):
+            calls.append(language)
+            if language is None:
+                return [_FakeSeg("चिकन दोसा मसाला", 0.0, 2.0)], _FakeInfo("hi", 0.65)
+            return [_FakeSeg("Cook vegetable biryani in the pot", 0.0, 2.0)], _FakeInfo("en", 0.92)
+
+    tr = FasterWhisperTranscriber(model=_FakeFWModel())
+    segs, det_lang, det_prob = tr.transcribe_array(np.zeros(16000, dtype=np.float32))
+    assert calls == [None, "en"]
+    assert det_lang == "en"
+    assert segs and "vegetable biryani" in segs[0]["raw_text"].lower()
+
+    # Segment-level drift hidden inside a mostly-English long video must still trigger retry
+    calls_mixed: list[str | None] = []
+
+    class _MixedFWModel:
+        def transcribe(self, audio, language=None, **kw):
+            calls_mixed.append(language)
+            if language is None:
+                return [
+                    _FakeSeg("नमस्ते, अई मन्जला", 0.0, 2.0),
+                    _FakeSeg("Add one cup water and boil it gently with spices and rice for twenty minutes", 2.0, 8.0),
+                ], _FakeInfo("hi", 0.65)
+            return [_FakeSeg("Namaste. I am Manjula. Welcome to my kitchen.", 0.0, 2.0)], _FakeInfo("en", 0.95)
+
+    tr_mix = FasterWhisperTranscriber(model=_MixedFWModel())
+    segs_mix, lang_mix, _ = tr_mix.transcribe_array(np.zeros(16000, dtype=np.float32))
+    assert calls_mixed == [None, "en"]
+    assert lang_mix == "en"
+    assert segs_mix and "manjula" in segs_mix[0]["raw_text"].lower()

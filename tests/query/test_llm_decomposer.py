@@ -1557,3 +1557,84 @@ def test_validated_llm_compact_preserves_simultaneous_unknown_and_nonadjacent_ed
     assert t_preds[0].roles == {"event_a": "e1_vis", "event_b": "e2_vis"}
     assert t_preds[1].roles == {"event_a": "e1_vis", "event_b": "e3_vis"}
     assert t_preds[2].roles == {"event_a": "e2_vis", "event_b": "e3_vis"}
+
+
+def test_fast_bypass_allows_prepositional_inside_but_blocks_strict_cues() -> None:
+    q03 = (
+        "A surfer waits on his board in the sea. "
+        "Next he leaps over an approaching wave. "
+        "Finally he rides inside the barrel of another wave."
+    )
+    bypassed = AdaptiveQueryDecomposer._can_fast_bypass_punctuated_sentences(q03)
+    assert bypassed is not None
+    assert len(bypassed) == 3
+
+    assert (
+        AdaptiveQueryDecomposer._can_fast_bypass_punctuated_sentences(
+            'A man walks in. Next a sign saying "EXIT" appears.'
+        )
+        is None
+    )
+    assert (
+        AdaptiveQueryDecomposer._can_fast_bypass_punctuated_sentences(
+            "A cat sits on a rug. A dog stands left of the sofa."
+        )
+        is None
+    )
+    assert (
+        AdaptiveQueryDecomposer._can_fast_bypass_punctuated_sentences(
+            "A man enters the room. He does not speak."
+        )
+        is None
+    )
+
+
+def test_llm_response_coverage_guard_and_single_clause_oversplit(tmp_path: Path) -> None:
+    q16 = (
+        "The athlete crashes hard onto the ground after spinning around several times "
+        "and throwing a heavy ball inside a green netted circle"
+    )
+    trunc_resp = json.dumps(
+        [
+            "The athlete spins around several times",
+            "The athlete throws a heavy ball inside a green netted circle",
+        ]
+    )
+    decomp_trunc = AdaptiveQueryDecomposer(
+        llm_backend=LocalSmallLLMBackend(generate_fn=lambda _q, **_kw: trunc_resp),
+        cache_path=tmp_path / "cache_trunc.jsonl",
+        enable_disk_cache=False,
+        prompt_version="event-chunk-aligned-v2",
+    )
+    plan_q16 = decomp_trunc.decompose(q16, mode="accurate")
+    assert plan_q16.routing_mode == "fallback"
+    assert any("crashes" in c.lower() for c in plan_q16.visual_clauses)
+
+    valid_inflected_resp = json.dumps(
+        [
+            "The athlete spins around several times",
+            "The athlete throws a heavy ball inside a green netted circle",
+            "The athlete crashes hard onto the ground",
+        ]
+    )
+    decomp_ok = AdaptiveQueryDecomposer(
+        llm_backend=LocalSmallLLMBackend(generate_fn=lambda _q, **_kw: valid_inflected_resp),
+        cache_path=tmp_path / "cache_ok.jsonl",
+        enable_disk_cache=False,
+        prompt_version="event-chunk-aligned-v2",
+    )
+    plan_ok = decomp_ok.decompose(q16, mode="accurate")
+    assert plan_ok.routing_mode == "llm_compact"
+    assert len(plan_ok.visual_clauses) == 3
+
+    q01 = "mounted policeman slowly patrolling a city street on horseback"
+    oversplit_resp = json.dumps(["mounted policeman", "slowly patrolling a city street on horseback"])
+    decomp_q01 = AdaptiveQueryDecomposer(
+        llm_backend=LocalSmallLLMBackend(generate_fn=lambda _q, **_kw: oversplit_resp),
+        cache_path=tmp_path / "cache_q01.jsonl",
+        enable_disk_cache=False,
+        prompt_version="event-chunk-aligned-v2",
+    )
+    plan_q01 = decomp_q01.decompose(q01, mode="accurate")
+    assert len(plan_q01.visual_clauses) == 1
+    assert "mounted policeman" in plan_q01.visual_clauses[0].lower()

@@ -114,3 +114,21 @@ def test_evidence_temporal_lookup():
     instant_hits = EvidenceStore.lookup_evidence("v1", 4.8, 5.2, tracks, segments)
     assert len(instant_hits) == 1
     assert instant_hits[0]["text"] == "EXIT"
+
+
+def test_normalize_ocr_text_for_index_splits_camel_dots_and_digits() -> None:
+    from videntra.evidence.normalize import normalize_ocr_text_for_index
+
+    s1 = normalize_ocr_text_for_index("HowtoProtect MateoBervejillo")
+    assert "howto protect" in s1
+    assert "mateo bervejillo" in s1
+    assert "howtoprotect" in s1
+
+    s2 = normalize_ocr_text_for_index("H.o.oka FIFA2008")
+    assert "hooka" in s2
+    assert "fifa 2008" in s2
+
+    # Preserves Vietnamese diacritics alongside normal spacing
+    s3 = normalize_ocr_text_for_index("Bánh Mì SàiGòn 2026")
+    assert "sài gòn" in s3
+    assert "2026" in s3

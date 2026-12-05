@@ -1211,3 +1211,59 @@ def test_anchor_frame_boundary_refinement_edge_cases_and_zero_leakage() -> None:
     assert meta_ov["anchor_mode"] == "anchor_frame_cosine"
     assert np.array_equal(out_ov[0], base_ov[0])
     assert np.array_equal(out_ov[2], base_ov[2])
+
+
+def test_compute_temporal_w1_reward_exact_and_overlength_sensitive() -> None:
+    from videntra.localization.vpg_transformer import compute_temporal_w1_reward
+
+    r_same = compute_temporal_w1_reward(0.20, 0.40, 0.20, 0.40)
+    assert r_same == pytest.approx(1.0, abs=1e-6)
+
+    # Symmetric & matches closed-form 1D W1 = |dur_p - dur_g| / 4 when centers match (0.35)
+    r_wide = compute_temporal_w1_reward(0.10, 0.60, 0.30, 0.40)
+    r_sym = compute_temporal_w1_reward(0.30, 0.40, 0.10, 0.60)
+    r_mod = compute_temporal_w1_reward(0.25, 0.45, 0.30, 0.40)
+    assert r_wide == pytest.approx(r_sym, abs=1e-6)
+    assert 0.0 < r_wide < r_mod < 1.0
+
+
+def test_calibrate_overlength_spans_with_peak_support_preserves_order_and_short_videos() -> None:
+    from videntra.localization.vpg_transformer import calibrate_overlength_spans_with_peak_support
+
+    dur = 225.0
+    m_pts = 128
+    ts = (np.arange(m_pts, dtype=np.float64) + 0.5) * (dur / m_pts)
+    curves = np.full((4, m_pts), 0.10, dtype=np.float64)
+    # Sharp localized peak for event 1 inside wide [25s, 110s] span
+    curves[1, (ts >= 60.0) & (ts <= 66.0)] = 0.92
+    # Normal flat-ish event spans elsewhere
+    spans = np.array(
+        [[5.0, 22.0], [25.0, 110.0], [112.0, 125.0], [140.0, 158.0]],
+        dtype=np.float64,
+    )
+
+    cal, meta = calibrate_overlength_spans_with_peak_support(
+        spans,
+        curves,
+        dur,
+        timestamps_sec=ts,
+        relations_to_prev=["start", "before", "before", "before"],
+    )
+    assert meta["applied"] is True
+    assert 1 in meta["calibrated_indices"]
+    assert (cal[1, 1] - cal[1, 0]) < 45.0
+    assert cal[1, 0] <= 63.0 <= cal[1, 1]
+    # Normal-length spans (dur <= 25s) remain unchanged
+    assert np.allclose(cal[0], spans[0], atol=1e-3)
+    assert np.allclose(cal[2], spans[2], atol=1e-3)
+    # Monotonic order preserved
+    assert all(cal[i, 0] <= cal[i + 1, 0] + 1e-5 for i in range(3))
+
+    # Short video (<= 90s) is untouched
+    short_out, short_meta = calibrate_overlength_spans_with_peak_support(
+        np.array([[2.0, 12.0], [10.0, 42.0], [45.0, 58.0]], dtype=np.float64),
+        curves[:3],
+        60.0,
+    )
+    assert short_meta["applied"] is False
+    assert np.allclose(short_out, [[2.0, 12.0], [10.0, 42.0], [45.0, 58.0]])
