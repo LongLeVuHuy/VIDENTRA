@@ -7,21 +7,20 @@
 *Hệ thống truy xuất và định vị chuỗi đa sự kiện trên video dài (**ActivityNet Captions**, **YouCook2** & **VideoComp**), chống rò rỉ dữ liệu theo `source_group_id`, tối ưu **Local-First cho RTX 3060 6GB VRAM** với tốc độ phản hồi dưới `1.5s` và khả năng tìm kiếm Open-Vocabulary trực tuyến.*
 
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Video Hit@1](https://img.shields.io/badge/Video%20Hit%401-94.00%25%20(E2E%20Tune)-brightgreen)](benchmark/vpg_sota_v4_upgrade_results.md)
-[![Full-Chain Hit@1](https://img.shields.io/badge/Full--Chain%20Hit%401-30.50%25%20E2E%20%7C%2034.00%25%203--BB-blue)](benchmark/vpg_chain_upgrade_ablation_20261203.md)
+[![Video Hit@1](https://img.shields.io/badge/Video%20Hit%401-92.50%25%20VLM--Free%20%7C%2094.00%25%20VLM-brightgreen)](benchmark/vlm_free_reranking_and_translation_20261205.md)
+[![Full-Chain Hit@1](https://img.shields.io/badge/Full--Chain%20Hit%401-29.00%25%20E2E%20%7C%2034.25%25%203--BB-blue)](benchmark/vlm_free_reranking_and_translation_20261205.md)
 [![VideoComp All](https://img.shields.io/badge/VideoComp%20All-47.97%25%20(Sealed)-blueviolet)](benchmark/activitynet_videocomp_benchmark_results.json)
-[![Latency RTX 3060](https://img.shields.io/badge/Latency%20RTX%203060-336ms%20med%20%7C%201.34s%20mean-success)](benchmark/vpg_sota_v4_upgrade_results.md)
+[![Latency RTX 3060](https://img.shields.io/badge/Latency%20RTX%203060-359ms%20med%20%7C%20437ms%20p99-success)](benchmark/vlm_free_reranking_and_translation_20261205.md)
 [![Protocol](https://img.shields.io/badge/Protocol-40%2F40%2F20%20Zero%20Leakage-informational)](AGENTS.md)
 
 </div>
 
 ---
 
-> **Điểm nhấn VIDENTRA (Cập nhật Kiến trúc Lean 3-Stage VPG Cascade + Online Open-Vocabulary):**
-> - **Hiệu năng End-to-End Local trên RTX 3060 6GB (`Tune 200q`):** Đạt **`94.00%` Video Hit@1 (`188/200`)**, **`0.9632` MRR@20**, **`30.50%` Full-Chain Hit@1 (`tIoU ≥ 0.5` đồng thời cho cả chuỗi)**, **`58.34%` Per-Event `tIoU ≥ 0.5`** (`70.16%` với `K=3`), tốc độ trung vị **`336.4 ms`** (trung bình **`1,339.0 ms`**, **`p95 = 2,866.0 ms`**, **`p99 = 3,885.9 ms`**, peak VRAM **`3,053.7 MiB`** alloc) với cấu hình **Lean 3-Stage VPG Cascade** + **Temporal Motion Tokens + Multi-Res (`48f <-> 128f`)** + **Coarse-to-Fine Top-5 (`48f -> 128f`)** + **Weakest-Event VLM Storyboard & Boundary Refinement (`Qwen2.5-VL-3B NF4`)**.
-> - **Đối chứng 3-Backbone Độc Lập (`Tune 400q` & `Valid-Confirm 400q`):** **CrossModalVPGTransformer (`9.2K` + PR-DETR + CCL + Frozen-Grid 2D-IoU-Gated `g=0.20`, `48f`)** nâng Champion 3-BB lên **`34.00%` (`136/400`, `+3/-0`)** trên `Tune 400q` (`GV = 37.75%`) và **`31.00%` (`124/400`, `+1/-0`)** trên `Valid-Confirm 400q` (`VH@1 = 92.75%`, `K≥4: 31/194`, `p99 = 133.7 ms`, `286.7 MiB` VRAM). Kết hợp **Temporal Motion Tokens + Seed-Consensus `48f+128f`** đẩy chuỗi dài `K ≥ 4` trên `Tune 400q` lên **`20.10%` (`42/209`)** và `GV` lên **`151/400`**.
-> - **Sealed Test (Zero Leakage `seed = 20261124`):** Baseline 2D Semi-Markov DP đạt **`24.50%` Full-Chain Hit@1 (`49/200`)** trên ActivityNet Captions (`100.00%` Recall@20) và **3-Axis Compositional Scorer** đạt **`47.97%` `All`** (**`64.64%` `YouCook2-Comp`**, **`71.89%` Temporal Reordering**, **`85.65%` Segment Mismatch**) trên **VideoComp** (`628` cặp). Tập `Test` và `fresh_test` được niêm phong tuyệt đối theo quy tắc Zero Leakage.
-> - **Truy vấn Open-Vocabulary Trực Tuyến & Web Workstation Chuẩn VBS/HCMC:** Tích hợp **OnlineMultiBackboneTextEncoder** (`google/siglip2-so400m-patch14-384` `1152-d`, parity **`mean cosine = 0.999999`**) cho phép người dùng gõ bất kỳ câu truy vấn đa sự kiện tự nhiên nào chưa từng có trong từ điển offline, duyệt lưới `N×N`, nhảy nhanh theo chuỗi `E1..EK` và xuất CSV chuẩn **`AIC TRAKE`** / **`VBS CSV`**.
+> **Điểm nhấn VIDENTRA (Kiến trúc Production Chốt — VLM-Free Fast Reranker + Dịch VI→EN + Interactive Feedback):**
+> - **VLM-Free Champion (`LightGBM LambdaRank` 31 đặc trưng + Query Bank Hubness `CSLS/DIS` + Temporal DP/Sinkhorn OT + Tắt VLM mặc định):** Đạt **`92.50%` Video Hit@1 (`185/200`, `93.00%` trên pool 24)**, **`99.00%` Hit@5**, **`0.9553` MRR@20**, **`29.00%` Full-Chain Hit@1** trên E2E `Tune 200q` RTX 3060 6GB với độ trễ **trung vị `358.95 ms` (`p99 = 437.26 ms`, nhanh gấp ~7.8× so với VLM `p99`)** và chỉ **`851.02 MiB` VRAM** (`vlm_rerank=False`). Trên **Single-Shot `Valid-Confirm 400q`**, đạt **`85.50%` Hit@1 (`+4.25%` so với baseline `81.25%`, 95% CI `[+1.50%, +7.00%]`)** và **`99.00%` Hit@5**.
+> - **Dịch Thuật `VI→EN` (`Helsinki-NLP/opus-mt-vi-en`, `Apache-2.0`) & Phản Hồi Tức Thì (`< 2 ms`):** Tự động nhận diện & dịch truy vấn tiếng Việt sang tiếng Anh (`88.89%` Hit@1 trên `VI 18q`, `151.49 MiB` VRAM, bypass `0 ms` cho tiếng Anh, LRU cache 512 câu), kết hợp **Rocchio/Bayesian Relevance Feedback (`1.4 ms` trên UI, cứu `73.68%` chỉ-loại / `100%` pos+neg ca hạng 2–5)** và **MMR Diversity** trên Web Workstation.
+> - **Định vị Chuỗi Sự kiện (`CrossModalVPGTransformer`):** Bản 3-BB (`9.2K` + PR-DETR + Frozen-Grid 2D-IoU-Gated `g=0.20`) đạt **`34.00%` Full-Chain Hit@1 (`136/400`)** trên `Tune 400q` và **`31.00%` (`124/400`)** trên `Valid-Confirm 400q`; bản **Sealed `Test` & `fresh_test`** được niêm phong tuyệt đối theo quy tắc Zero Leakage `40/40/20`.
 
 ---
 
@@ -99,7 +98,9 @@ Hệ thống chạy mặc định **Local-First** trên **CPU + `NVIDIA GeForce 
 | **`OnlineMultiBackboneTextEncoder`** (`SigLIP2-SO400M`) | Text tower `float16` CUDA | `~850 MiB` *(độc lập)* | Mã hóa live mọi truy vấn *open-vocabulary* (`~58–223 ms` CUDA, cache RAM) |
 | **`CrossModalVPGTransformer` (`3 seeds`)** | Tensor `bfloat16/float32` CUDA | **`181.5–336.5 MiB`** | Định vị toàn chuỗi `K × M` + Coarse-to-Fine `48f->128f` (`~239–721 ms` E2E sau preload `dense128`) |
 | **Query Decomposer LLM** (`Qwen2.5-1.5B-Instruct`) | `bitsandbytes` **4-bit NF4** (`event-chunk-aligned-v2`, `sdpa`) | **`1,145.9 MiB`** *(cộng dồn NF4)* / `3,796.6 MB` *(FP16)* | Tự nạp sẵn cùng VLM ở `videntra serve`; bật `fast_sentence_bypass` (`< 5 ms`) cho câu có dấu chấm, LLM NF4 tách câu dài liền mạch |
-| **Stage-2 VLM Reranker** (`Qwen2.5-VL-3B-Instruct`) | `bitsandbytes` **4-bit NF4** (`top_k=3`, `gate=0.32`, `max_pixels=256*28^2`, `sdpa`) | **`4,827 MiB`** *(tổng cộng dồn đầy đủ cả LLM + VLM + Sig400 + VPG trên `6,144 MiB`)* | Nạp sẵn qua `--preload-all` (`57.2s` boot); dựng storyboard đa luồng CPU + suy luận `~1.24–1.47s`, phát SSE tức thì trước khi rerank |
+| **LightGBM LambdaRank + Query Bank Hubness** | CPU NumPy / LightGBM | **`0 MiB` GPU** | Tái xếp hạng 31 đặc trưng trong `< 1 ms`, thay thế hoàn toàn VLM online (`enable_vlm = False`) |
+| **Dịch thuật Truy vấn `VI→EN`** (`Helsinki-NLP/opus-mt-vi-en`, `Apache-2.0`) | Float16 CUDA *(hoặc CPU)* | **`151.49 MiB`** | Tự động dịch tiếng Việt sang tiếng Anh, bỏ qua `0 ms` cho câu tiếng Anh, cache LRU 512 câu |
+| **Stage-2 VLM Reranker (Tùy chọn `--vlm-rerank`)** (`Qwen2.5-VL-3B-Instruct`) | `bitsandbytes` **4-bit NF4** (`top_k=3`, `gate=0.32`, `sdpa`) | **`~3.5 GiB` bổ sung** | Tắt mặc định (`vlm_enabled=False`); tổng VRAM khi không VLM (kèm cả LLM 1.5B + Opus-MT + Sig400 + VPG) chỉ **`3,072–3,211 / 6,144 MiB`** (`851 MiB` khi rules-only) |
 
 ---
 
@@ -190,9 +191,33 @@ Chạy lại trên cùng 200 truy vấn Tune cho kết quả v3 đúng 55 chuỗ
 | **Champion Grounder 128-frame + Clause-Frame Boundary Refine** | `Tune` (`400q`) | 90.00% | 33.75% (`135/400`, `-1`) | 37.50% | — | 17.22% | 286.9 MiB |
 | **Champion Grounder 128-frame + Anchor-Frame Boundary Refine** | `Tune` (`400q`) | 90.00% | 34.00% (`136/400`, `net=0`) | 37.75% | — | 17.22% | 286.9 MiB |
 
-- **Kết luận Promotion Gate:** Không có biến thể mới nào vượt Champion `vpg_sota_v3_span2d` (`net > 0` không đạt), nên giữ nguyên Champion, **không** mở `Valid-Confirm` và tiếp tục niêm phong `Test` / `fresh_test`. Xem chi tiết cả 4 bản vá regression, benchmark SSE hàng đợi (`c=1/2/4`, hủy TCP thực và chặn quá tải `429`), kiểm toán 18 bộ EN/VI và số liệu đầy đủ tại [Báo cáo 03/12/2026](benchmark/event_routing_grounding_20261203.md).
+- **Kết luận Promotion Gate:** Không có biến thể biên nào vượt Champion `vpg_sota_v3_span2d`. Xem chi tiết 4 bản vá regression, hàng đợi SSE và kiểm toán tại [Báo cáo 03/12/2026](benchmark/event_routing_grounding_20261203.md).
 
-### 5.3. ActivityNet Captions & VideoComp — Sealed Test (`Zero Leakage`, `seed = 20261124`)
+### 5.3. Benchmark VLM-Free Reranking, Phản Hồi Tương Tác & Dịch Thuật `VI→EN` (`05/12/2026`)
+
+Loại bỏ bước VLM trực tuyến giúp giữ độ trễ ổn định dưới `440 ms` ở `p99` trên RTX 3060 6GB trong khi vẫn đẩy video đúng lên Top-1 nhờ khử hubness không đối xứng, tối ưu thứ tự/vận chuyển tối ưu và học xếp hạng theo danh sách (`train_clean` Zero Leakage). Chi tiết đầy đủ tại [Báo cáo 05/12/2026](benchmark/vlm_free_reranking_and_translation_20261205.md):
+
+| Phương pháp | Phân vùng | Video Hit@1 | Hit@5 | MRR@20 | Full-Chain@1 | Độ trễ Median / `p99` | Ghi chú & CI 95% |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Baseline không VLM (3-Backbone thô + VPG z-score)** | `Tune` (`200q` pool) | 89.00% | 98.50% | 0.9360 | 28.00% | 181.3 / — ms | Điểm chuẩn so sánh cùng pool 24 |
+| **Khử Hubness (CSLS/DIS) + Cross-Modal Pooling (`X-Pool` & `Spaced-Top2`)** | `Tune` (`200q` pool) | 89.00% | 99.00% | 0.9371 | 28.00% | 181.2 / — ms | `Hit@10 = 100.0%` |
+| **Quy hoạch động Thứ tự Thời gian + Vận chuyển Tối ưu (`Sinkhorn Partial OT`)** | `Tune` (`200q` pool) | 91.00% | 99.00% | 0.9470 | 28.50% | 181.4 / — ms | `+2.00%` so với baseline |
+| **Tổng hợp Không Huấn Luyện (Hubness + Quy hoạch động + Sinkhorn OT + Độ tự tin VPG)** | `Tune` (`200q` pool) | 90.50% | 99.00% | 0.9458 | 28.00% | 181.4 / — ms | Dự phòng tự động cho truy vấn 1-backbone |
+| **Tổng hợp Không Huấn Luyện + Mô tả VLM Ngoại tuyến (`0 ms` VLM trực tuyến)** | `Tune` (`200q` pool) | 92.00% | **99.50%** | 0.9513 | **29.50%** | 181.3 / — ms | Chỉ mục FTS5 + dense trên 220 video |
+| **LightGBM LambdaRank 31 đặc trưng (Không VLM — Champion)** | `Tune` (`200q` pool) | **93.00%** | 99.00% | **0.9580** | 29.00% | 181.8 / — ms | `+4.00%`, CI `[+1.00%, +7.50%]` |
+| **Pipeline Production Hoàn Chỉnh: Baseline không VLM** | `Tune` (`200q` E2E) | 88.00% | 99.00% | 0.9286 | 28.50% | 1,126.0 / 2,234.9 ms | Trước khi tích hợp xếp hạng mới |
+| **Pipeline Production Hoàn Chỉnh: LightGBM LambdaRank (Không VLM — Champion)** | `Tune` (`200q` E2E) | **92.50%** | **99.00%** | **0.9553** | **29.00%** | **359.0 / 437.3 ms** | **`+4.50%`**, VRAM **`851.0 MiB`** |
+| **Baseline không VLM (Kho 3-Backbone độc lập)** | `Tune` (`400q`) | 78.25% | 97.25% | 0.8666 | 30.75% | — | Kho 400 video khó |
+| **Tổng hợp Không Huấn Luyện (Kho 3-Backbone độc lập)** | `Tune` (`400q`) | 80.25% | 98.00% | 0.8845 | 31.25% | — | `+2.00%` không cần huấn luyện |
+| **LightGBM LambdaRank 31 đặc trưng (Kho 3-Backbone — Champion)** | `Tune` (`400q`) | **86.25%** | **98.50%** | **0.9149** | **34.25%** | — | **`+8.00%`**, CI `[+5.00%, +11.00%]` |
+| **Baseline không VLM (Single-Shot Chống Rò Rỉ)** | `Valid-Confirm` (`400q`) | 81.25% | 98.00% | 0.8824 | **30.50%** | — | Mở duy nhất 1 lần |
+| **LightGBM LambdaRank 31 đặc trưng (Single-Shot Champion)** | `Valid-Confirm` (`400q`) | **85.50%** | **99.00%** | **0.9129** | 30.25% | — | **`+4.25%`**, CI `[+1.50%, +7.00%]` |
+| **Dịch Truy vấn Tiếng Việt `Helsinki-NLP Opus-MT VI→EN` (CUDA FP16 — Mặc định)** | `Tune VI` (`18q`) | **88.89%** | 88.89% | **0.8974** | 5.56% | 461.2 ms *(cache `0 ms`)* | **`16/18`** khớp EN, `151.5 MiB` VRAM (`Apache-2.0`) |
+| **Dịch Truy vấn Tiếng Việt `Qwen2.5-1.5B-Instruct NF4` (Tùy chọn)** | `Tune VI` (`18q`) | **94.44%** | **100.00%** | **0.9556** | 5.56% | 2,990.9 ms | `17/18` khớp EN, `1,201.6 MiB` VRAM (`Apache-2.0`) |
+| **Dịch Truy vấn Tiếng Việt `VinAI Translate v2` (Tùy chọn)** | `Tune VI` (`18q`) | 83.33% | 94.44% | 0.8968 | 5.56% | 817.4 ms | `834.3 MiB` VRAM (`AGPL-3.0`) |
+| **Phản Hồi Tương Tác Rocchio/Bayesian (`+ Giống` / `− Loại`) & MMR** | `Tune` (`19` ca Hạng 2–5) | **100.0%** *(pos+neg)* / **73.7%** *(chỉ loại)* | — | — | — | **1.03–1.4 ms** | Tái xếp hạng tức thì trên CPU |
+
+### 5.4. ActivityNet Captions & VideoComp — Sealed Test (`Zero Leakage`, `seed = 20261124`)
 
 Chi tiết lưu tại [benchmark/activitynet_videocomp_benchmark_results.md](benchmark/activitynet_videocomp_benchmark_results.md) và [`.json`](benchmark/activitynet_videocomp_benchmark_results.json):
 
@@ -220,7 +245,7 @@ Chi tiết lưu tại [benchmark/activitynet_videocomp_benchmark_results.md](ben
 
 *(Bootstrap 95% CI vượt Global `+19.59 pp` `[+15.02, +24.09]` trên `300` source groups.)*
 
-### 5.4. Benchmark 5 Chiến Lược Trích Xuất Keyframes (`Tier 2` & `Tier 3`)
+### 5.5. Benchmark 5 Chiến Lược Trích Xuất Keyframes (`Tier 2` & `Tier 3`)
 
 | Phương pháp | T3 Hit@1 | T3 MRR | T3 Peak Cosine | T2 Rep Score | T2 Cut Recall | T2 Blank Rate | T2 Redundancy | Vi Phạm Max-Gap | Composite Score | Đủ ĐK Mặc Định |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -287,11 +312,15 @@ pip install --no-build-isolation --no-deps -e .
 .\.venv\Scripts\python.exe -B -m videntra dataset verify
 .\.venv\Scripts\python.exe -B -m pytest -q
 
-# Mặc định tự nạp nền (co-resident) Query Chunking LLM (Qwen2.5-1.5B NF4) + VLM Reranker (Qwen2.5-VL-3B NF4) + vpg_sota_v3_span2d (48f/128f) + Sig400 CUDA, kèm màn hình chờ, SSE streaming và hàng đợi hữu hạn dùng chung (1 lượt GPU/lần, trả 429 khi đầy):
+# Mặc định chạy chế độ VLM-free tốc độ cao: LightGBM LambdaRank + Dịch VI→EN (Opus-MT Apache-2.0) + Query Chunking LLM (Qwen2.5-1.5B NF4) + vpg_sota_v3_span2d (48f/128f) + Sig400 CUDA (không nạp VLM 3B):
 .\.venv\Scripts\python.exe -B -m videntra serve --backend unified --host 127.0.0.1 --port 8000
 
-# Tùy chọn khởi động nhanh không nạp sẵn VLM/LLM nền (chế độ tối giản CPU rules):
-.\.venv\Scripts\python.exe -B -m videntra serve --backend unified --no-preload-all --rules-only --no-vlm-rerank --host 127.0.0.1 --port 8000
+# Tùy chọn chuyển chế độ Fast Reranker (`training_free` / `off`) hoặc mô hình dịch (`qwen_llm` / `vinai_v2` / `off`):
+.\.venv\Scripts\python.exe -B -m videntra serve --backend unified --fast-reranker training_free --translator opus_mt --host 127.0.0.1 --port 8000
+
+# Tùy chọn bật lại VLM Reranker 3B NF4 (tốn ~3.5 GiB VRAM thêm) hoặc chạy tối giản CPU rules:
+.\.venv\Scripts\python.exe -B -m videntra serve --backend unified --vlm-rerank --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -B -m videntra serve --backend unified --no-preload-all --rules-only --host 127.0.0.1 --port 8000
 
 # Tùy chọn chạy với vpg_sota_v4 RL (mạnh cho chuỗi dài K>=4) + Seed-Consensus Multi-Scale Fusion 48f+128f:
 .\.venv\Scripts\python.exe -B -m videntra serve --backend unified --grounder-dir work/activitynet_videocomp_20261124/vpg_sota_v4/rl --coarse-to-fine-top-k 5 --c2f-multiscale-fusion --llm-quant auto --host 127.0.0.1 --port 8000

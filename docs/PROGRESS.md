@@ -1,5 +1,25 @@
 # Tiến độ triển khai VIDENTRA
 
+## 05/12/2026 — Chuyển Kiến trúc Sang VLM-Free Fast Reranking, Interactive Feedback & Dịch Thuật `VI→EN`
+
+- **Loại bỏ VLM Rerank Mặc định (`Qwen2.5-VL-3B` online) & Chống Rò rỉ Dữ liệu Tuyệt đối:**
+  - Chẩn đoán 24 ca rớt Top-1 của baseline không VLM (`88.00% -> 94.00%` khi dùng VLM): `22/24` video mục tiêu đã nằm sẵn ở hạng `2–4` (`99.00%` Hit@5) nhưng bị đẩy xuống bởi *hubness* và thiếu ràng buộc thứ tự sự kiện ở bộ chấm điểm Stage-2 tuyến tính.
+  - Xây dựng Query Bank sạch trên `train_clean` (`2,400` video, `8,858` mệnh đề, `work/activitynet_videocomp_20261124/query_bank_train_clean.npz`, xác minh `0` giao `source_group_id` với `Tune`, `Valid-Confirm`, `Test`, `fresh_test`).
+- **Triển khai Toàn bộ Các Phương pháp Nâng cấp Reranking, Diversity & Translation theo TDD:**
+  - [`src/videntra/ranking/fast_reranker.py`](../src/videntra/ranking/fast_reranker.py): CSLS/DIS Query-Bank Hubness Suppression, Global Paragraph Cosine + X-Pool + Spaced-Top2, Monotonic Temporal DP + Order Margin, Unbalanced Sinkhorn Partial OT, VPG ABRR Sharpness + Seed Consensus + Local k-Reciprocal, Offline VLM Dense Narration (`OfflineVideoNarrations` FTS5 + `sig400` dense), `LightGBMLambdaRankReranker` (native `lgb.train`, 31 đặc trưng), `CrossVideoSetReranker` (2-layer Set Transformer) và `extract_runtime_pool_features`. Sửa giới hạn `maxItems=32` trong [`src/videntra/query/llm.py`](../src/videntra/query/llm.py).
+  - [`scripts/build_offline_vlm_narrations.py`](../scripts/build_offline_vlm_narrations.py): tối ưu batched VLM `bs=4`, `6` frame `2×3`, `max_new_tokens=48` — đạt **`1,070.0 ms/video`** (`peak VRAM = 2,434.27 MiB`), lập chỉ mục đủ `220/220` video cục bộ vào `offline_narrations_tune.npz` (`0 ms` VLM trực tuyến).
+  - [`src/videntra/ranking/relevance_feedback.py`](../src/videntra/ranking/relevance_feedback.py): `apply_mmr_rerank` và `apply_rocchio_bayesian_feedback`.
+  - [`src/videntra/query/translator.py`](../src/videntra/query/translator.py): `detect_query_language` (bỏ qua `0 ms` cho tiếng Anh, hỗ trợ tiếng Việt có/không dấu) + `VietnameseToEnglishTranslator` (`opus_mt` `Helsinki-NLP/opus-mt-vi-en` `Apache-2.0`, `vinai_v2` `vinai/vinai-translate-vi2en-v2` `AGPL-3.0`, `qwen_llm` NF4), cập nhật [`models/MODEL_WEIGHTS_RECEIPT.json`](../models/MODEL_WEIGHTS_RECEIPT.json) và [`requirements.txt`](../requirements.txt) (`sentencepiece==0.2.3`, `sacremoses==0.2.0`).
+  - [`src/videntra/retrieval/unified_pipeline.py`](../src/videntra/retrieval/unified_pipeline.py), [`src/videntra/cli.py`](../src/videntra/cli.py), [`src/videntra/api/search.py`](../src/videntra/api/search.py), [`src/videntra/api/app.py`](../src/videntra/api/app.py), [`src/videntra/api/ui_html.py`](../src/videntra/api/ui_html.py): tích hợp `fast_reranker_mode="lgbm_lambdarank"` (fallback `training_free` cho 1-backbone online), `apply_relevance_feedback` (`/v1/search/feedback`), MMR Diversity, dịch `opus_mt`, tắt `enable_vlm` theo mặc định (`--vlm-rerank` tùy chọn), thêm thanh timeline `E1..EK`, banner dịch `VI→EN`, nút `+ Giống` / `− Loại`.
+- **Số đo Benchmark & Kiểm chứng Thực tế (RTX 3060 6GB):**
+  - `Tune 200q` (`vlm_free_reranking_final.json`): `baseline_no_vlm = 89.00%` → `m2_temporal_ot = 91.00%`, `m1_m2_m3 = 90.50%`, `m1_m2_m3_plus_m4 = 92.00% (VH@5 99.50%, FC@1 29.50%)`, Champion **`m5a_lgbm = 93.00%` (`186/200`, `+4.00%`, 95% CI `[+1.00%, +7.50%]`, `MRR = 0.9580`)** ở `181.8 ms`.
+  - **Production E2E `UnifiedMultimodalSearchPipeline` (`champion_lgbm_e2e_tune200.json`)**: **`92.50%` VH@1 (`185/200`, `+4.50%` vs `88.00%` baseline)**, `VH@5 = 99.00%`, `MRR@20 = 0.9553`, `FC@1 = 29.00%`, `PE = 56.73%`, latency **median `358.95 ms` / p99 `437.26 ms`**, peak VRAM **`851.02 MiB`**.
+  - `Tune 400q` (3-BB): `78.25%` → **`m5a_lgbm = 86.25%` (`+8.00%`, CI `[+5.00%, +11.00%]`, `FC@1 = 34.25%`)**.
+  - **Single-Shot `Valid-Confirm 400q`:** `81.25%` → **`m5a_lgbm = 85.50%` (`+4.25%`, CI `[+1.50%, +7.00%]`, `VH@5 = 99.00%`, `MRR = 0.9129`)**.
+  - **RF & MMR (`Tune 200q`):** `neg_only` cứu `73.68%` (`14/19`), `pos+neg` cứu **`100.00%` (`19/19`)** trong `1.03 ms` median (`1.4 ms` trên Web UI).
+  - **Dịch `VI 18q`:** `en_ref = 94.44%`, `vi_no_trans = 83.33%`, **`opus_mt_cuda = 88.89%` (`16/18` khớp EN, `461.17 ms`, `151.49 MiB` VRAM, `Apache-2.0`)**, `vinai_v2_cuda = 83.33%` (`817.37 ms`, `834.27 MiB`, `AGPL-3.0`), `qwen_15b_nf4 = 94.44%` (`2,990.91 ms`, `1,201.59 MiB`).
+  - **Live `/browser` QA (`http://127.0.0.1:8000`):** Xác minh `VLM: Off`, `FastRerank(lgbm_lambdarank)`, `Translator: opus_mt Ready`, `VRAM = 3,072–3,211 MiB`, dịch tiếng Việt + Feedback `1.4 ms` HTTP 200, `0` lỗi JS, `0` tràn ngang. Báo cáo chi tiết tại [`benchmark/vlm_free_reranking_and_translation_20261205.md`](../benchmark/vlm_free_reranking_and_translation_20261205.md).
+
 ## 03/12/2026 — Hoàn tất sửa regression Event Routing / SSE và 3 thử nghiệm Grounding trên Tune
 
 - **4 bản vá regression (`src/videntra/` + `tests/` + `scripts/`):**

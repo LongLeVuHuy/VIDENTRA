@@ -275,6 +275,10 @@ def create_app(
             vlm_enabled = bool(vlm_obj is not None and getattr(vlm_obj, "enabled", False))
             vlm_loaded = bool(vlm_enabled and getattr(vlm_obj, "is_loaded", False))
             vlm_model = getattr(vlm_obj, "model_id", None) if vlm_enabled else None
+            fast_reranker_mode = getattr(pipeline_obj, "fast_reranker_mode", None) or "off"
+            tr_obj = getattr(pipeline_obj, "translator", None)
+            translator_backend = getattr(tr_obj, "backend", None) if tr_obj is not None else None
+            translator_loaded = bool(tr_obj is not None and getattr(tr_obj, "is_loaded", False))
             backend = "unified"
         else:
             vec_count = len(engine_obj.index_store) if has_engine else 0
@@ -291,6 +295,9 @@ def create_app(
             vlm_enabled = False
             vlm_loaded = False
             vlm_model = None
+            fast_reranker_mode = "off"
+            translator_backend = None
+            translator_loaded = False
             backend = "visual" if has_engine else ("loading" if startup_snap["status"] == "loading" else "none")
         active_device = (
             getattr(pipeline_obj, "device", None)
@@ -321,6 +328,9 @@ def create_app(
             "vlm_enabled": vlm_enabled,
             "vlm_loaded": vlm_loaded,
             "vlm_model": vlm_model,
+            "fast_reranker_mode": fast_reranker_mode,
+            "translator_backend": translator_backend,
+            "translator_loaded": translator_loaded,
             "vram_allocated_mib": startup_snap["vram_allocated_mib"],
             "vram_reserved_mib": startup_snap["vram_reserved_mib"],
             "vram_total_mib": startup_snap["vram_total_mib"],

@@ -1987,6 +1987,7 @@ class JointVPGTransformerGrounder:
         clause_ids: Sequence[str] | None = None,
         clause_texts: Sequence[str] | None = None,
         relations_to_prev: Sequence[str] | None = None,
+        extra_signals_out: list[dict[str, float]] | None = None,
     ) -> list[tuple[EventChainLocalizationResult, float, float]]:
         """Batch-localize multiple candidate videos sharing the same query clauses in one GPU pass per seed."""
         if not items:
@@ -2019,6 +2020,7 @@ class JointVPGTransformerGrounder:
 
         results: list[tuple[EventChainLocalizationResult, float, float] | None] = [None] * len(items)
         batch_cons_out: list[np.ndarray | None] = [None] * len(items)
+        batch_extra_out: list[dict[str, float] | None] = [None] * len(items)
         n_m = float(len(self.models))
 
         for (m_v, bb_sig), grp_idxs in groups.items():
@@ -2068,6 +2070,7 @@ class JointVPGTransformerGrounder:
             tb_np: np.ndarray | None = None
             clause_score_acc = np.zeros((b_sz, k_ev), dtype=np.float64)
             vid_score_acc = np.zeros((b_sz,), dtype=np.float64)
+            prec_batch_acc = np.zeros((b_sz,), dtype=np.float64)
             prec_acc = 0.0
 
             durs_arr = np.asarray(durs, dtype=np.float64)[:, None, None]
@@ -2096,7 +2099,9 @@ class JointVPGTransformerGrounder:
                 clause_score_acc += torch.sigmoid(out["clause_match_logits"]).detach().cpu().numpy().astype(np.float64)
                 vid_score_acc += torch.sigmoid(out["video_match_logit"]).detach().cpu().numpy().astype(np.float64)
                 if "boundary_precision" in out:
-                    prec_acc += float(out["boundary_precision"].mean().item())
+                    bp_vec = out["boundary_precision"].detach().cpu().numpy().astype(np.float64)
+                    prec_batch_acc += bp_vec
+                    prec_acc += float(bp_vec.mean())
 
             self.last_boundary_precision = float(prec_acc / n_m)
             cons_batch = compute_seed_consensus_scores(seed_spans_list)
@@ -2106,6 +2111,7 @@ class JointVPGTransformerGrounder:
             p05_probs_batch = (p05_prob_acc / n_m) if p05_prob_acc is not None else None
             clause_scores_batch = clause_score_acc / n_m
             vid_scores_batch = vid_score_acc / n_m
+            prec_batch = prec_batch_acc / n_m
 
             for bi, idx in enumerate(grp_idxs):
                 it = items[idx]
@@ -2135,10 +2141,32 @@ class JointVPGTransformerGrounder:
                 )
                 results[idx] = (res, float(vid_scores_batch[bi]), sp_align)
                 batch_cons_out[idx] = cons_batch[bi]
+                c_sc_row = clause_scores_batch[bi]
+                cons_row = cons_batch[bi]
+                batch_extra_out[idx] = {
+                    "abrr_sharpness": float(prec_batch[bi]),
+                    "seed_consensus_mean": float(np.mean(cons_row)) if cons_row.size > 0 else 1.0,
+                    "seed_consensus_min": float(np.min(cons_row)) if cons_row.size > 0 else 1.0,
+                    "clause_min_match": float(np.min(c_sc_row)) if c_sc_row.size > 0 else 0.0,
+                    "clause_std_match": float(np.std(c_sc_row)) if c_sc_row.size > 0 else 0.0,
+                }
 
         self.last_batch_seed_consensus = [
             c if c is not None else np.ones((k_ev,), dtype=np.float64) for c in batch_cons_out
         ]
+        self.last_batch_extra_signals = [
+            e if e is not None else {
+                "abrr_sharpness": 0.0,
+                "seed_consensus_mean": 1.0,
+                "seed_consensus_min": 1.0,
+                "clause_min_match": 0.0,
+                "clause_std_match": 0.0,
+            }
+            for e in batch_extra_out
+        ]
+        if extra_signals_out is not None:
+            extra_signals_out.clear()
+            extra_signals_out.extend(self.last_batch_extra_signals)
         return [r for r in results if r is not None]
 
     @torch.no_grad()

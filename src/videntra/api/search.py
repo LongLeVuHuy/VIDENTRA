@@ -30,6 +30,18 @@ class SearchRequest(BaseModel):
     verify_relations: bool = False
     rerank_with_relations: bool = False
     lean_vpg: bool | None = Field(default=None, description="Optional override for Lean 3-Stage VPG Cascade")
+    diversity_lambda: float | None = Field(default=None, ge=0.0, le=1.0, description="Optional MMR diversity lambda")
+    translate_vi: bool = Field(default=True, description="Automatically translate Vietnamese queries to English")
+
+
+class RelevanceFeedbackRequest(BaseModel):
+    query: str = Field(..., min_length=1, description="Original search query")
+    positive_video_ids: list[str] = Field(default_factory=list, description="Positive feedback video IDs")
+    negative_video_ids: list[str] = Field(default_factory=list, description="Negative feedback video IDs")
+    candidate_video_ids: list[str] = Field(default_factory=list, description="Optional candidate shortlist video IDs")
+    candidate_scores: dict[str, float] = Field(default_factory=dict, description="Optional base ranking scores")
+    top_k: int = Field(default=10, ge=1, le=50)
+    diversity_lambda: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class SimilarSearchRequest(BaseModel):
@@ -207,11 +219,21 @@ def _check_startup_ready(request: Request) -> None:
 
 def _prepare_pipeline_query_context(req: SearchRequest, pipeline: Any) -> tuple[dict[str, Any], str, list[str]]:
     warnings = ["Snapshot provenance and frame timestamp mappings are not verified by this endpoint."]
+    eff_query = req.query
+    translator = getattr(pipeline, "translator", None)
+    if getattr(req, "translate_vi", True) and translator is not None and hasattr(translator, "translate_query"):
+        try:
+            tr_res = translator.translate_query(req.query)
+            tr_txt = getattr(tr_res, "translated_text", None)
+            if getattr(tr_res, "applied", False) is True and isinstance(tr_txt, str) and tr_txt.strip():
+                eff_query = tr_txt
+        except Exception:
+            pass
     decomposer = getattr(pipeline, "query_decomposer", None)
     if decomposer is not None and hasattr(decomposer, "decompose") and req.mode == "accurate":
-        query_graph = decomposer.decompose(req.query, mode=req.mode).query_graph
+        query_graph = decomposer.decompose(eff_query, mode=req.mode).query_graph
     else:
-        query_graph = RuleBasedQueryParser().parse(req.query)
+        query_graph = RuleBasedQueryParser().parse(eff_query)
     if req.mode == "accurate" and not req.verify_relations:
         warnings.append("Relation verifier was not requested.")
     if req.mode != "accurate" and req.verify_relations:
@@ -252,6 +274,8 @@ def _format_pipeline_search_payload(
         "vlm_rerank_stats": diag_raw.get("vlm_rerank_stats"),
         "vlm_pending": bool(diag_raw.get("vlm_pending", False)),
         "candidate_count": len(diag_raw.get("union_candidate_ids") or ()),
+        "translation": diag_raw.get("translation"),
+        "fast_reranker": diag_raw.get("fast_reranker"),
     }
     video_durations_out: dict[str, float] = {}
     vid_durs = getattr(pipeline, "video_durations", {}) or {}
@@ -375,6 +399,8 @@ def execute_search_stream(req: SearchRequest, request: Request) -> StreamingResp
                 filters=req.filters,
                 lean_vpg=req.lean_vpg,
                 stage_callback=_on_stage,
+                translate_vi=req.translate_vi,
+                diversity_lambda=req.diversity_lambda,
             )
             if stream_state["first_event_type"] is None:
                 stream_state["first_event_type"] = "final"
@@ -489,6 +515,8 @@ def execute_search(req: SearchRequest, request: Request) -> SearchResponse:
                 ranking_mode=req.ranking_mode,
                 filters=req.filters,
                 lean_vpg=req.lean_vpg,
+                translate_vi=req.translate_vi,
+                diversity_lambda=req.diversity_lambda,
             )
             payload = _format_pipeline_search_payload(
                 req_id=req_id,
@@ -720,3 +748,22 @@ def execute_similar_search(req: SimilarSearchRequest, request: Request) -> Searc
         truncated=len(results) >= req.top_k,
         synthetic=False,
     )
+
+
+@router.post("/search/feedback")
+def execute_relevance_feedback(req: RelevanceFeedbackRequest, request: Request) -> dict[str, Any]:
+    """Zero-latency Rocchio/Bayesian relevance feedback reranking (<10ms CPU)."""
+    _check_startup_ready(request)
+    pipeline = getattr(request.app.state, "pipeline", None)
+    if pipeline is None:
+        raise HTTPException(status_code=503, detail="Pipeline not available for relevance feedback")
+    if hasattr(pipeline, "apply_relevance_feedback"):
+        return pipeline.apply_relevance_feedback(
+            query=req.query,
+            positive_video_ids=req.positive_video_ids,
+            negative_video_ids=req.negative_video_ids,
+            candidate_video_ids=req.candidate_video_ids,
+            top_k=req.top_k,
+            diversity_lambda=req.diversity_lambda,
+        )
+    raise HTTPException(status_code=501, detail="Pipeline does not support relevance feedback")

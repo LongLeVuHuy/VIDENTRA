@@ -325,6 +325,31 @@ UI_HTML = r"""<!DOCTYPE html>
       display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap;
     }
 
+    /* Multi-Event Keyframe Strip & Interactive Feedback */
+    .card-kf-strip {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; margin-top: 4px;
+    }
+    .card-kf-tile {
+      position: relative; aspect-ratio: 16 / 9; border-radius: 4px; overflow: hidden;
+      background: #070B14; border: 1px solid var(--border); cursor: pointer;
+    }
+    .card-kf-tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .card-kf-tag {
+      position: absolute; bottom: 2px; left: 2px; font-family: var(--font-mono); font-size: 9px;
+      font-weight: 700; padding: 0 4px; border-radius: 3px; background: rgba(2, 6, 23, 0.86); color: #F8FAFC;
+    }
+    .banner-translation {
+      background: rgba(56, 189, 248, 0.10); border-color: rgba(56, 189, 248, 0.35); color: #BAE6FD;
+      display: none; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+    }
+    .feedback-tray {
+      background: rgba(15, 23, 42, 0.92); border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 10px; padding: 9px 14px; margin-bottom: 12px; display: none;
+      justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12px;
+    }
+    .btn-rf-pos.active { background: rgba(34, 197, 94, 0.22); border-color: #22C55E; color: #86EFAC; }
+    .btn-rf-neg.active { background: rgba(239, 68, 68, 0.22); border-color: #EF4444; color: #FCA5A5; }
+
     /* Modal Inspector (preserving required geometry selectors) */
     .modal-overlay {
       position: fixed; inset: 0; background: rgba(2, 6, 23, 0.88);
@@ -527,7 +552,7 @@ UI_HTML = r"""<!DOCTYPE html>
           <div id="startupSpinner" class="startup-spinner" aria-hidden="true"></div>
           <div>
             <div id="startupTitle" class="startup-title">Đang khởi tạo mô hình VIDENTRA</div>
-            <div id="startupMessage" class="startup-sub">Nạp sẵn Query Chunking LLM + VLM Reranker vào GPU (RTX 3060 6GB)...</div>
+            <div id="startupMessage" class="startup-sub">Nạp sẵn Fast Reranker + Dịch thuật VI→EN + VPG Grounder (RTX 3060 6GB)...</div>
           </div>
         </div>
         <span id="startupElapsed" class="startup-elapsed">0.0s</span>
@@ -584,6 +609,7 @@ UI_HTML = r"""<!DOCTYPE html>
       <span class="health-pill" id="healthCascadePill">Cascade: --</span>
       <span class="health-pill" id="healthLlmPill">LLM: --</span>
       <span class="health-pill" id="healthVlmPill">VLM: --</span>
+      <span class="health-pill" id="healthTranslatorPill">Translator: --</span>
       <span class="health-pill" id="healthVramPill">VRAM: --</span>
     </div>
 
@@ -650,6 +676,14 @@ UI_HTML = r"""<!DOCTYPE html>
           <input type="checkbox" id="leanVpgChk" checked>
           <span>Lean VPG Cascade</span>
         </label>
+        <label class="checkbox-ctl" title="Tăng đa dạng kết quả Top-10 bằng Maximal Marginal Relevance">
+          <input type="checkbox" id="mmrDiversityChk">
+          <span>MMR Diversity</span>
+        </label>
+        <label class="checkbox-ctl" title="Tự động dịch truy vấn tiếng Việt sang tiếng Anh trước khi tìm kiếm">
+          <input type="checkbox" id="translateViChk" checked>
+          <span>Dịch VI→EN</span>
+        </label>
         <label class="checkbox-ctl">
           <input type="checkbox" id="verifyRelationsChk">
           <span>Verify relations</span>
@@ -672,6 +706,19 @@ UI_HTML = r"""<!DOCTYPE html>
     </div>
     <div id="errorBanner" class="banner banner-error"></div>
     <div id="degradedBanner" class="banner banner-degraded"></div>
+    <div id="translationBanner" class="banner banner-translation"></div>
+
+    <!-- Active Relevance Feedback Tray -->
+    <div id="feedbackTray" class="feedback-tray">
+      <div>
+        <strong style="color:var(--primary);">Interactive Feedback (&lt;10 ms):</strong>
+        <span id="feedbackSummaryText" style="color:var(--text-muted);">Chưa chọn phản hồi</span>
+      </div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm" onclick="submitRelevanceFeedback()">Tái xếp hạng tức thì</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="clearFeedbackSelections()">Đặt lại</button>
+      </div>
+    </div>
 
     <!-- QueryGraph Inspector -->
     <div class="graph-panel" id="graphPanel">
@@ -822,6 +869,9 @@ UI_HTML = r"""<!DOCTYPE html>
     let seekAbortController = null;
     let activeEvidenceFilter = "all";
     const pinnedMap = new Map();
+    let lastSearchedQuery = "";
+    const feedbackPosSet = new Set();
+    const feedbackNegSet = new Set();
 
     function escapeHtml(text) {
       return String(text || "")
@@ -957,6 +1007,7 @@ UI_HTML = r"""<!DOCTYPE html>
       const casP = document.getElementById("healthCascadePill");
       const llmP = document.getElementById("healthLlmPill");
       const vlmP = document.getElementById("healthVlmPill");
+      const trP = document.getElementById("healthTranslatorPill");
       const vramP = document.getElementById("healthVramPill");
       try {
         let h = dataOpt;
@@ -984,6 +1035,7 @@ UI_HTML = r"""<!DOCTYPE html>
         if (h.multibackbone_ready) feats.push("3-BB");
         if (h.dense128_ready) feats.push("+128f");
         if (h.lean_vpg_cascade) feats.push("Lean-Cascade");
+        if (h.fast_reranker_mode && h.fast_reranker_mode !== "off") feats.push(`FastRerank(${h.fast_reranker_mode})`);
         casP.textContent = `Grounding: ${feats.length ? feats.join(" + ") : "Base"}`;
         if (llmP) {
           if (h.llm_enabled) {
@@ -996,7 +1048,14 @@ UI_HTML = r"""<!DOCTYPE html>
           if (h.vlm_enabled) {
             vlmP.textContent = h.vlm_loaded ? "VLM: Qwen2.5-VL-3B NF4 Loaded" : "VLM: Qwen2.5-VL-3B Pending";
           } else {
-            vlmP.textContent = "VLM: Off (Fast Stage 1+2)";
+            vlmP.textContent = "VLM: Off (Low-Latency)";
+          }
+        }
+        if (trP) {
+          if (h.translator_backend && h.translator_backend !== "off") {
+            trP.textContent = `Translator: ${h.translator_backend}${h.translator_loaded ? " Ready" : ""}`;
+          } else {
+            trP.textContent = "Translator: Off";
           }
         }
         if (vramP) {
@@ -1230,7 +1289,21 @@ UI_HTML = r"""<!DOCTYPE html>
       bar.style.display = "flex";
     }
 
+    function renderTranslationBanner(data) {
+      const el = document.getElementById("translationBanner");
+      if (!el) return;
+      const tr = data && data.diagnostics && data.diagnostics.translation;
+      if (!tr || !tr.applied || !tr.translated_text) {
+        el.style.display = "none";
+        el.innerHTML = "";
+        return;
+      }
+      el.innerHTML = `<div><strong>VI → EN (${escapeHtml(tr.backend || "translator")}):</strong> <span style="font-family:var(--font-mono);">${escapeHtml(tr.translated_text)}</span></div><span style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted);">${Number(tr.latency_ms || 0).toFixed(1)} ms${tr.cache_hit ? " (cache)" : ""}</span>`;
+      el.style.display = "flex";
+    }
+
     function applySearchPayload(query, data, isPartial = false, ttfrMs = null) {
+      lastSearchedQuery = query;
       const durMap = data.video_durations || {};
       currentResults = (data.results || []).map((r) => (
         r.video_duration_seconds == null && durMap[r.video_id] != null
@@ -1238,6 +1311,7 @@ UI_HTML = r"""<!DOCTYPE html>
           : r
       ));
       renderDegradedBanner(data);
+      renderTranslationBanner(data);
       const statusText = isPartial
         ? `${currentResults.length} kết quả cho "${query}" • ⚡ Kết quả tức thì (${Math.round(ttfrMs || 0)} ms) — Đang tinh chỉnh bằng VLM...`
         : `${currentResults.length} kết quả cho "${query}" • Status: ${data.status}`;
@@ -1268,6 +1342,8 @@ UI_HTML = r"""<!DOCTYPE html>
       const backend = document.getElementById("backendSelect").value;
       const verifyRelations = document.getElementById("verifyRelationsChk").checked;
       const leanVpg = document.getElementById("leanVpgChk").checked;
+      const mmrChecked = document.getElementById("mmrDiversityChk")?.checked || false;
+      const translateVi = document.getElementById("translateViChk")?.checked ?? true;
 
       const filters = {};
       if (dataset) filters.dataset = dataset;
@@ -1281,6 +1357,8 @@ UI_HTML = r"""<!DOCTYPE html>
         filters,
         verify_relations: verifyRelations,
         lean_vpg: leanVpg,
+        diversity_lambda: mmrChecked ? 0.85 : null,
+        translate_vi: translateVi,
       });
 
       showErrorBanner("");
@@ -1403,6 +1481,96 @@ UI_HTML = r"""<!DOCTYPE html>
       if (counts.asr > 0) badges.push(`<span class="badge badge-asr">ASR ×${counts.asr}</span>`);
       if (counts.other > 0) badges.push(`<span class="badge badge-unknown">Evidence ×${counts.other}</span>`);
       return badges.join("");
+    }
+
+    function buildCardKeyframeStripHtml(item, cardIdx) {
+      const spans = Array.isArray(item.event_spans) ? item.event_spans : [];
+      const tiles = [];
+      for (let i = 0; i < Math.min(4, spans.length); i++) {
+        const sp = spans[i];
+        let ord = sp.anchor_ordinal;
+        if (ord == null && sp.start_ordinal != null && sp.end_ordinal != null) {
+          ord = Math.round(0.5 * (Number(sp.start_ordinal) + Number(sp.end_ordinal)));
+        }
+        if (ord != null) {
+          const url = `/v1/frames/${encodeURIComponent(item.video_id)}/${ord}`;
+          const col = EVENT_COLORS[i % EVENT_COLORS.length];
+          tiles.push(`<div class="card-kf-tile" onclick="openInspector(${cardIdx}); event.stopPropagation();" title="E${i + 1}: ${escapeHtml(sp.clause_text || '')}"><img src="${url}" loading="lazy" alt="E${i + 1}"><span class="card-kf-tag" style="border-left:2px solid ${col};">E${i + 1}</span></div>`);
+        }
+      }
+      if (tiles.length === 0 && Array.isArray(item.evidence_frame_indices)) {
+        const evIdx = item.evidence_frame_indices.slice(0, 4);
+        evIdx.forEach((ord, i) => {
+          const url = `/v1/frames/${encodeURIComponent(item.video_id)}/${ord}`;
+          tiles.push(`<div class="card-kf-tile" onclick="openInspector(${cardIdx}); event.stopPropagation();"><img src="${url}" loading="lazy" alt="F${i + 1}"><span class="card-kf-tag">#${i + 1}</span></div>`);
+        });
+      }
+      return tiles.length > 0 ? `<div class="card-kf-strip">${tiles.join("")}</div>` : "";
+    }
+
+    function updateFeedbackTray() {
+      const tray = document.getElementById("feedbackTray");
+      const summary = document.getElementById("feedbackSummaryText");
+      if (!tray || !summary) return;
+      if (feedbackPosSet.size === 0 && feedbackNegSet.size === 0) {
+        tray.style.display = "none";
+        return;
+      }
+      tray.style.display = "flex";
+      summary.textContent = `+ Giống: ${feedbackPosSet.size} • − Loại: ${feedbackNegSet.size}`;
+    }
+
+    function toggleFeedbackMark(videoId, kind) {
+      if (kind === "pos") {
+        feedbackNegSet.delete(videoId);
+        if (feedbackPosSet.has(videoId)) feedbackPosSet.delete(videoId);
+        else feedbackPosSet.add(videoId);
+      } else {
+        feedbackPosSet.delete(videoId);
+        if (feedbackNegSet.has(videoId)) feedbackNegSet.delete(videoId);
+        else feedbackNegSet.add(videoId);
+      }
+      updateFeedbackTray();
+      renderGrid(currentResults);
+    }
+
+    function clearFeedbackSelections() {
+      feedbackPosSet.clear();
+      feedbackNegSet.clear();
+      updateFeedbackTray();
+      renderGrid(currentResults);
+    }
+
+    async function submitRelevanceFeedback() {
+      const q = lastSearchedQuery || document.getElementById("queryInput").value.trim();
+      if (!q) return;
+      const topK = parseInt(document.getElementById("topKSelect").value, 10) || 10;
+      const mmrChecked = document.getElementById("mmrDiversityChk")?.checked || false;
+      const candIds = currentResults.map((r) => r.video_id);
+      try {
+        const resp = await fetch("/v1/search/feedback", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query: q,
+            positive_video_ids: Array.from(feedbackPosSet),
+            negative_video_ids: Array.from(feedbackNegSet),
+            candidate_video_ids: candIds,
+            top_k: topK,
+            diversity_lambda: mmrChecked ? 0.85 : null,
+          }),
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+        if (Array.isArray(data.results)) {
+          currentResults = data.results;
+          document.getElementById("timingsMeta").textContent = `Feedback ${Number(data.latency_ms || 0).toFixed(1)} ms`;
+          renderGrid(currentResults);
+          showToast(`Đã tái xếp hạng trong ${Number(data.latency_ms || 0).toFixed(1)} ms`);
+        }
+      } catch (err) {
+        showErrorBanner(`Lỗi feedback: ${err.message}`);
+      }
     }
 
     function buildCardEventTimelineHtml(item) {
@@ -1534,6 +1702,9 @@ UI_HTML = r"""<!DOCTYPE html>
 
         const evidenceBadges = summarizeEvidenceBadges(item);
         const eventTimelineHtml = buildCardEventTimelineHtml(item);
+        const kfStripHtml = buildCardKeyframeStripHtml(item, idx);
+        const isPos = feedbackPosSet.has(item.video_id);
+        const isNeg = feedbackNegSet.has(item.video_id);
         const rankShortcutHtml = idx < 9 ? `<span class="rank-shortcut-badge">#${idx + 1}</span>` : `<span class="rank-shortcut-badge">#${idx + 1}</span>`;
 
         card.innerHTML = `
@@ -1546,6 +1717,7 @@ UI_HTML = r"""<!DOCTYPE html>
             <div class="vid-title" title="${escapeHtml(item.video_id)}">${escapeHtml(item.video_id)}</div>
             <div class="time-info">${startSec}s → ${endSec}s (${durSec}s)</div>
             <div class="frame-info">Frame ordinal: ${item.start_original_frame_index ?? 0} → ${item.end_original_frame_index ?? 0} (rep: ${repOrd})</div>
+            ${kfStripHtml}
             ${eventTimelineHtml}
             <div class="score-badge">
               <span class="badge ${badgeClass}">${escapeHtml(item.match_status || "unknown")}</span>
@@ -1557,6 +1729,8 @@ UI_HTML = r"""<!DOCTYPE html>
           <div class="card-footer">
             <button class="btn btn-sm" onclick="openInspector(${idx})">Mở Inspector</button>
             <button class="btn btn-secondary btn-sm btn-pin ${isPinned ? "pinned" : ""}" onclick="togglePin(${idx})">${isPinned ? "Đã ghim" : "Ghim"}</button>
+            <button type="button" class="btn btn-secondary btn-sm btn-rf-pos ${isPos ? "active" : ""}" onclick='toggleFeedbackMark(${JSON.stringify(item.video_id)}, "pos")'>+ Giống</button>
+            <button type="button" class="btn btn-secondary btn-sm btn-rf-neg ${isNeg ? "active" : ""}" onclick='toggleFeedbackMark(${JSON.stringify(item.video_id)}, "neg")'>− Loại</button>
             <button class="btn btn-secondary btn-sm" onclick='searchSimilar(${JSON.stringify(item.video_id)}, ${startVal}, ${repOrd})'>Tương tự</button>
             <button class="btn btn-secondary btn-sm" onclick='copySingle(${JSON.stringify(item.video_id)}, ${repOrd})'>Copy ID</button>
           </div>

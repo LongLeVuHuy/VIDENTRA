@@ -392,6 +392,8 @@ def _resolve_unified_serve_runtime(args, resolved_device: str) -> dict[str, obje
     llm_quant = str(getattr(args, "llm_quant", "auto") or "auto")
     rules_only_arg = getattr(args, "rules_only", None)
     vlm_arg = getattr(args, "vlm_rerank", None)
+    fr_arg = getattr(args, "fast_reranker", None)
+    tr_arg = getattr(args, "translator", None)
 
     cuda_ok = False
     total_vram_gb = 0.0
@@ -406,7 +408,8 @@ def _resolve_unified_serve_runtime(args, resolved_device: str) -> dict[str, obje
             cuda_ok = False
 
     has_local_llm = LocalSmallLLMBackend(enabled=True, quant=llm_quant)._discover_model_path() is not None
-    has_local_vlm = Path("models/llm/qwen2.5-vl-3b-instruct/config.json").is_file()
+    has_lgbm_fr = Path("work/activitynet_videocomp_20261124/fast_rerankers/lgbm_lambdarank.txt").is_file()
+    has_opus_tr = Path("models/translation/opus-mt-vi-en/config.json").is_file()
 
     if rules_only_arg is not None:
         enable_llm = not bool(rules_only_arg)
@@ -416,7 +419,17 @@ def _resolve_unified_serve_runtime(args, resolved_device: str) -> dict[str, obje
     if vlm_arg is not None:
         enable_vlm = bool(vlm_arg)
     else:
-        enable_vlm = bool(preload_all and cuda_ok and has_local_vlm)
+        enable_vlm = False
+
+    if fr_arg is not None:
+        fast_reranker_mode = str(fr_arg).strip().lower()
+    else:
+        fast_reranker_mode = "lgbm_lambdarank" if has_lgbm_fr else "training_free"
+
+    if tr_arg is not None:
+        translator_backend = str(tr_arg).strip().lower()
+    else:
+        translator_backend = "opus_mt" if has_opus_tr else "off"
 
     text_enc_device = "cpu" if (cuda_ok and enable_llm and enable_vlm and total_vram_gb <= 8.5) else resolved_device
     sig400_device = resolved_device if (cuda_ok and total_vram_gb >= 5.5) else "cpu"
@@ -427,6 +440,8 @@ def _resolve_unified_serve_runtime(args, resolved_device: str) -> dict[str, obje
         "total_vram_gb": total_vram_gb,
         "enable_llm": enable_llm,
         "enable_vlm": enable_vlm,
+        "fast_reranker_mode": fast_reranker_mode,
+        "translator_backend": translator_backend,
         "rules_only": not enable_llm,
         "text_enc_device": text_enc_device,
         "sig400_device": sig400_device,
@@ -437,6 +452,7 @@ def _build_unified_serve_pipeline(args, resolved_device: str, rt: dict[str, obje
     """Construct UnifiedMultimodalSearchPipeline and online encoder for unified serving."""
     from .encoders.multibackbone_text import OnlineMultiBackboneTextEncoder, resolve_local_sig400_dir
     from .query.llm import AdaptiveQueryDecomposer, LocalSmallLLMBackend
+    from .query.translator import VietnameseToEnglishTranslator
     from .ranking.vlm_reranker import Qwen25VLReranker, VLMFusionConfig
     from .retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
 
@@ -503,6 +519,13 @@ def _build_unified_serve_pipeline(args, resolved_device: str, rt: dict[str, obje
         storyboard_workers=4,
     )
 
+    translator_bk = str(rt.get("translator_backend") or "off")
+    translator_obj = (
+        VietnameseToEnglishTranslator(backend=translator_bk, device=resolved_device)
+        if translator_bk != "off"
+        else None
+    )
+
     pipeline = UnifiedMultimodalSearchPipeline(
         db_path=db_path,
         faiss_path=faiss_path,
@@ -511,6 +534,8 @@ def _build_unified_serve_pipeline(args, resolved_device: str, rt: dict[str, obje
         text_encoder_device=text_enc_device,
         use_disk_cache=False,
         vlm_reranker=vlm_reranker,
+        translator=translator_obj,
+        fast_reranker_mode=str(rt.get("fast_reranker_mode") or "lgbm_lambdarank"),
         **decomp_kwargs,
         enable_grounder_v2=bool(grounder_dir is not None),
         grounder_v2_dir=grounder_dir,
@@ -572,6 +597,7 @@ def handle_serve(args):
             stages = [
                 {"id": "index", "label": "Corpus Index & VPG Stores"},
                 {"id": "encoders_vpg", "label": f"SigLIP2 ({rt['text_enc_device']}) + Sig400 ({rt['sig400_device']}) + VPG 48f/128f"},
+                {"id": "fast_reranker", "label": f"Fast Reranker ({rt['fast_reranker_mode']}) + VI→EN ({rt['translator_backend']})"},
                 {"id": "llm_chunker", "label": "Query Chunking LLM (Qwen2.5-1.5B NF4)"},
                 {"id": "vlm_reranker", "label": "VLM Reranker (Qwen2.5-VL-3B NF4)"},
                 {"id": "warmup", "label": "Pipeline Warmup & Self-Check"},
@@ -604,6 +630,25 @@ def handle_serve(args):
                 except Exception as exc:
                     degraded = True
                     st.finish_stage("encoders_vpg", "degraded", str(exc)[:120])
+
+                st.start_stage("fast_reranker", "Nạp Fast Reranker + Hubness Bank + VI→EN Translator...")
+                try:
+                    if getattr(pipe, "fast_reranker_mode", "off") != "off":
+                        pipe._ensure_fast_reranker()
+                        if getattr(pipe, "_mb_store", None) is not None and (pipe._mb_store.get("tvecs") or {}):
+                            pipe._shortlist_3bb_candidates(pipe._mb_store, (0,), None, top_k=1)
+                            pipe._ensure_mb_packed_and_hubness(pipe._mb_store)
+                    tr_ok = False
+                    if getattr(pipe, "translator", None) is not None:
+                        tr_ok = bool(pipe.translator.preload())
+                    st.finish_stage(
+                        "fast_reranker",
+                        "ready",
+                        f"FR={rt['fast_reranker_mode']}, VI→EN={rt['translator_backend']} ({'ok' if tr_ok else 'off'})",
+                    )
+                except Exception as exc:
+                    degraded = True
+                    st.finish_stage("fast_reranker", "degraded", str(exc)[:120])
 
                 if bool(rt["enable_llm"]):
                     st.start_stage("llm_chunker", "Đang nạp Qwen2.5-1.5B 4-bit NF4 lên GPU...")
@@ -1037,7 +1082,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--vlm-rerank",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable Qwen2.5-VL reranker (default auto-enables on CUDA during --preload-all if local weights exist)",
+        help="Enable optional Qwen2.5-VL reranker (default False; VLM-free Fast Reranker is used by default)",
+    )
+    serve_parser.add_argument(
+        "--fast-reranker",
+        type=str,
+        default=None,
+        choices=("lgbm_lambdarank", "training_free", "off"),
+        help="VLM-free fast reranker mode (default lgbm_lambdarank when trained checkpoint exists)",
+    )
+    serve_parser.add_argument(
+        "--translator",
+        type=str,
+        default=None,
+        choices=("opus_mt", "vinai_v2", "qwen_llm", "off"),
+        help="Vietnamese-to-English query translator backend (default opus_mt Apache-2.0)",
     )
     serve_parser.add_argument(
         "--llm-quant",

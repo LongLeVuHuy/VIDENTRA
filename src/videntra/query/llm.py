@@ -2117,7 +2117,11 @@ class AdaptiveQueryDecomposer:
                                 modality_options=[["visual"]],
                             )
                         )
-                    graph.predicates = preserved + fb_actions + fb_temporals
+                    max_predicates = 32
+                    if len(preserved) + len(fb_actions) > max_predicates:
+                        fb_actions = fb_actions[: max(1, max_predicates - len(preserved))]
+                    max_fb_temp = max(0, max_predicates - len(preserved) - len(fb_actions))
+                    graph.predicates = preserved + fb_actions + fb_temporals[:max_fb_temp]
                     if graph.logic:
                         root_node = next((l for l in graph.logic if l.id == graph.root_id), graph.logic[0])
                         root_node.children = [p.id for p in graph.predicates]

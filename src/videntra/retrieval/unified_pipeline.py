@@ -654,6 +654,10 @@ class UnifiedMultimodalSearchPipeline:
         disable_mb_text_store_lookup: bool = False,
         grounder_vpg_abrr_weight: float = 0.0,
         text_encoder_device: str | None = None,
+        translator: Any | None = None,
+        fast_reranker_mode: str = "lgbm_lambdarank",
+        fast_reranker_dir: Path | str | None = None,
+        query_bank_path: Path | str | None = None,
     ):
         self.db_path = resolve_env_db_path(db_path)
         self.faiss_path = resolve_env_faiss_path(faiss_path)
@@ -938,6 +942,22 @@ class UnifiedMultimodalSearchPipeline:
         self.online_mb_text_encoder = online_mb_text_encoder
         self.disable_mb_text_store_lookup = bool(disable_mb_text_store_lookup)
         self.grounder_vpg_abrr_weight = float(grounder_vpg_abrr_weight)
+        self.translator = translator
+        self.last_translation_info: dict[str, Any] | None = None
+        self.fast_reranker_mode: str = str(fast_reranker_mode or "off").strip().lower()
+        self.fast_reranker_dir: Path = (
+            Path(fast_reranker_dir)
+            if fast_reranker_dir is not None
+            else Path("work/activitynet_videocomp_20261124/fast_rerankers")
+        )
+        self.query_bank_path: Path = (
+            Path(query_bank_path)
+            if query_bank_path is not None
+            else Path("work/activitynet_videocomp_20261124/query_bank_train_clean.npz")
+        )
+        self._fast_reranker: Any | None = None
+        self._fast_reranker_attempted: bool = False
+        self._last_rf_state: dict[str, Any] | None = None
         self.multibackbone_features_dir: Path | None = (
             Path(multibackbone_features_dir) if multibackbone_features_dir is not None else None
         )
@@ -1660,6 +1680,93 @@ class UnifiedMultimodalSearchPipeline:
                 "relation_assessments": relation_assessments,
             }
 
+    def apply_relevance_feedback(
+        self,
+        *,
+        query: str,
+        positive_video_ids: Sequence[str] = (),
+        negative_video_ids: Sequence[str] = (),
+        candidate_video_ids: Sequence[str] | None = None,
+        top_k: int = 10,
+        diversity_lambda: float | None = None,
+    ) -> dict[str, Any]:
+        """Instantaneous CPU Rocchio/Bayesian relevance feedback reranking over candidate pool."""
+        from videntra.ranking.relevance_feedback import apply_mmr_rerank, apply_rocchio_bayesian_feedback
+        from videntra.ranking.vedje_reranker import l2_normalize_np
+
+        t0 = time.perf_counter()
+        state = self._last_rf_state or {}
+        moments_by_vid: dict[str, RankedMoment] = dict(state.get("moments_by_vid") or {})
+        base_scores: dict[str, float] = dict(state.get("base_scores") or {})
+        vid_embs: dict[str, np.ndarray] = dict(state.get("video_embs") or {})
+        q_vec = state.get("query_vec")
+
+        pool_vids = list(candidate_video_ids) if candidate_video_ids else list(base_scores.keys())
+        for idx, vid in enumerate(pool_vids):
+            if vid not in base_scores:
+                base_scores[vid] = max(0.0, 1.0 - 0.02 * float(idx))
+            if vid not in vid_embs and vid in self.video_kf_matrix and self.video_kf_matrix[vid].shape[0] > 0:
+                vid_embs[vid] = l2_normalize_np(self.video_kf_matrix[vid].mean(axis=0))
+
+        if q_vec is None or getattr(q_vec, "size", 0) == 0:
+            first_emb = next((vid_embs[v] for v in pool_vids if v in vid_embs), None)
+            q_vec = first_emb if first_emb is not None else np.ones((1,), dtype=np.float32)
+
+        sub_scores = {v: base_scores[v] for v in pool_vids if v in base_scores}
+        rf_ranked = apply_rocchio_bayesian_feedback(
+            sub_scores,
+            q_vec,
+            vid_embs,
+            positive_ids=list(positive_video_ids),
+            negative_ids=list(negative_video_ids),
+        )
+        rf_score_map = {v: float(sc) for v, sc in rf_ranked}
+        ordered_vids = [v for v, _ in rf_ranked]
+        if diversity_lambda is not None and 0.0 <= float(diversity_lambda) < 1.0 and ordered_vids:
+            ordered_vids = apply_mmr_rerank(
+                ordered_vids,
+                rf_score_map,
+                vid_embs,
+                diversity_lambda=float(diversity_lambda),
+                top_k=max(1, int(top_k)),
+            )
+
+        snap_id = str(state.get("snapshot_id") or "corpus_current")
+        results_out: list[dict[str, Any]] = []
+        for idx, vid in enumerate(ordered_vids[: max(1, int(top_k))]):
+            sc_val = round(float(rf_score_map.get(vid, 0.0)), 5)
+            mom = moments_by_vid.get(vid)
+            if mom is not None:
+                mom_adj = dataclass_replace(
+                    mom,
+                    ranking_score=sc_val,
+                    score_type="rocchio_bayesian_feedback",
+                    match_status="feedback_reranked",
+                )
+                results_out.append(unified_result_dict(mom_adj, snap_id))
+            else:
+                v_dur = float(self.video_durations.get(vid, 60.0))
+                results_out.append({
+                    "moment_id": f"{vid}_0.0_{round(min(v_dur, 10.0), 1)}",
+                    "video_id": vid,
+                    "moment_start_seconds": 0.0,
+                    "moment_end_seconds": round(min(v_dur, 10.0), 2),
+                    "representative_timestamp_seconds": round(min(v_dur * 0.5, 5.0), 2),
+                    "ranking_score": sc_val,
+                    "score_type": "rocchio_bayesian_feedback",
+                    "match_status": "feedback_reranked",
+                    "event_spans": [],
+                })
+
+        lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "query": query,
+            "results": results_out,
+            "latency_ms": lat_ms,
+            "positive_count": len(positive_video_ids),
+            "negative_count": len(negative_video_ids),
+        }
+
     @staticmethod
     def _build_ranked_videos(
         moments: Sequence[RankedMoment],
@@ -2050,6 +2157,84 @@ class UnifiedMultimodalSearchPipeline:
             "tvecs": tvecs,
         }
 
+    def _ensure_fast_reranker(self) -> Any | None:
+        """Lazily load LightGBM LambdaRank reranker checkpoint if configured and present."""
+        if self.fast_reranker_mode != "lgbm_lambdarank":
+            return None
+        if self._fast_reranker is not None:
+            return self._fast_reranker
+        if self._fast_reranker_attempted:
+            return None
+        self._fast_reranker_attempted = True
+        ckpt = self.fast_reranker_dir / "lgbm_lambdarank.txt"
+        if not ckpt.is_file():
+            return None
+        try:
+            from videntra.ranking.fast_reranker import LightGBMLambdaRankReranker
+
+            self._fast_reranker = LightGBMLambdaRankReranker.load(ckpt)
+            return self._fast_reranker
+        except Exception as exc:
+            self._degraded_channels["fast_reranker"] = str(exc)
+            logger.warning("Failed to load fast reranker from %s: %s", ckpt, exc)
+            return None
+
+    def _ensure_mb_packed_and_hubness(self, mb: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Ensure packed gallery arrays include hubness radii & mean vectors for fast reranking."""
+        cache = mb.get("_packed_cache")
+        if cache is None or not cache.get("vids"):
+            return None
+        if cache.get("_hub_ready"):
+            return cache
+
+        from videntra.ranking.fast_reranker import compute_gallery_hubness_radii
+        from videntra.ranking.vedje_reranker import l2_normalize_np
+
+        fd_map = mb["frame_data"]
+        starts = list(cache["reduce_starts"].tolist())
+        n_rows = int(next(iter(cache[b].shape[0] for b in ("pe_bigg", "pe_l", "sig400") if b in cache), 0))
+        lengths: list[int] = []
+        for idx_s, st in enumerate(starts):
+            nxt = starts[idx_s + 1] if (idx_s + 1) < len(starts) else n_rows
+            lengths.append(max(0, int(nxt - st)))
+
+        pts_list: list[np.ndarray] = []
+        for cvid in cache["vids"]:
+            fd_mb = fd_map.get(f"full::{cvid}") or fd_map.get(cvid) or {}
+            pts_raw = fd_mb.get("pts_sec")
+            pts_list.append(np.asarray([] if pts_raw is None else pts_raw, dtype=np.float64))
+
+        frames_dict = {b: cache[b] for b in ("pe_bigg", "pe_l", "sig400") if b in cache}
+        vid_means: dict[str, np.ndarray] = {}
+        for b, f_mat in frames_dict.items():
+            v_chunks = [l2_normalize_np(f_mat[st: st + ln].mean(axis=0)) for st, ln in zip(starts, lengths)]
+            vid_means[b] = np.ascontiguousarray(np.vstack(v_chunks)) if v_chunks else np.zeros((0, 1), dtype=np.float32)
+
+        hub_radii: dict[str, dict[str, np.ndarray]] = {}
+        if self.query_bank_path is not None and self.query_bank_path.is_file():
+            try:
+                qb_npz = np.load(str(self.query_bank_path), allow_pickle=False)
+                for b, f_mat in frames_dict.items():
+                    q_key = next(
+                        (k for k in (f"{b}_clauses", f"{b}_queries", b) if k in qb_npz.files),
+                        None,
+                    )
+                    if q_key is not None and f_mat.shape[0] > 0:
+                        hub_radii[b] = compute_gallery_hubness_radii(
+                            f_mat, qb_npz[q_key], k_hub=20, tau=0.05
+                        )
+            except Exception as exc:
+                self._degraded_channels["query_bank_hubness"] = str(exc)
+
+        cache["vid_to_idx"] = {str(v): i for i, v in enumerate(cache["vids"])}
+        cache["lengths"] = np.asarray(lengths, dtype=np.int64)
+        cache["pts_list"] = pts_list
+        cache["frames"] = frames_dict
+        cache["vid_means"] = vid_means
+        cache["hub_radii"] = hub_radii
+        cache["_hub_ready"] = True
+        return cache
+
     def _ensure_multibackbone_store(self) -> dict[str, Any] | None:
         """Lazily load optional precomputed 3-backbone feature shards (`pe_bigg`, `pe_l`, `sig400`)."""
         if self.multibackbone_features_dir is None:
@@ -2153,6 +2338,7 @@ class UnifiedMultimodalSearchPipeline:
         cl_embs_override: Mapping[str, np.ndarray] | None = None,
         active_backbones: Sequence[str] | None = None,
         seed_consensus_out: dict[str, np.ndarray] | None = None,
+        extra_signals_out: dict[str, dict[str, float]] | None = None,
     ) -> dict[str, EventChainLocalizationResult]:
         """Batch-localize multiple candidate videos in one GPU pass via `JointVPGTransformerGrounder`."""
         if not cvids or len(sub_clauses) < 2 or self.multibackbone_features_dir is None:
@@ -2204,12 +2390,14 @@ class UnifiedMultimodalSearchPipeline:
             return {}
 
         try:
+            extra_batch: list[dict[str, float]] = []
             batch_out = grounder.localize_batch_with_signals(
                 batch_items,
                 cl_embs_mb,
                 clause_ids=sub_clause_ids,
                 clause_texts=sub_clauses,
                 relations_to_prev=sub_clause_rels,
+                extra_signals_out=extra_batch,
             )
         except Exception as exc:
             self._degraded_channels["grounder_mb_batch_infer"] = str(exc)
@@ -2223,6 +2411,8 @@ class UnifiedMultimodalSearchPipeline:
                 vpg_signals_out[cvid] = (float(v_match), float(sp_align))
             if seed_consensus_out is not None and idx_v < len(batch_cons_list):
                 seed_consensus_out[cvid] = batch_cons_list[idx_v]
+            if extra_signals_out is not None and idx_v < len(extra_batch):
+                extra_signals_out[cvid] = dict(extra_batch[idx_v])
             tel_entry = {
                 "stage": stage_tag,
                 "rank_hint": int(rank_hints[cvid]) if (rank_hints and cvid in rank_hints) else -1,
@@ -2650,6 +2840,7 @@ class UnifiedMultimodalSearchPipeline:
         t_parse_end: float,
         t_encode_end: float,
         stage_callback: Callable[[str, dict[str, Any]], None] | None = None,
+        diversity_lambda: float | None = None,
     ) -> list[RankedMoment] | None:
         """Lean 3-stage cascade: 3-BB shortlist -> Adaptive 48f/128f VPG -> Weakest-Event VLM."""
         def _abort(reason: str) -> None:
@@ -2718,6 +2909,7 @@ class UnifiedMultimodalSearchPipeline:
         grounder_backend_telemetry: list[dict[str, Any]] = []
         grounder_traces: dict[str, dict[str, Any]] = {}
         vpg_signals: dict[str, tuple[float, float]] = {}
+        vpg_extras: dict[str, dict[str, float]] = {}
         coarse_cons_map: dict[str, np.ndarray] = {}
         rank_hints = {cvid: i for i, cvid in enumerate(cand_vids)}
 
@@ -2736,6 +2928,7 @@ class UnifiedMultimodalSearchPipeline:
             cl_embs_override=cl_embs_mb,
             active_backbones=active_bbs,
             seed_consensus_out=coarse_cons_map if self.c2f_multiscale_fusion else None,
+            extra_signals_out=vpg_extras,
         )
         if not vpg_chains:
             return _abort("empty_vpg_chains")
@@ -2781,6 +2974,7 @@ class UnifiedMultimodalSearchPipeline:
                     cl_embs_override=cl_embs_mb,
                     active_backbones=active_bbs,
                     seed_consensus_out=fine_cons_map if self.c2f_multiscale_fusion else None,
+                    extra_signals_out=vpg_extras,
                 )
                 if refined:
                     if self.c2f_multiscale_fusion:
@@ -2889,6 +3083,118 @@ class UnifiedMultimodalSearchPipeline:
 
         final_results.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
         cand_moments.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
+
+        t_fast_rerank_ms = 0.0
+        fast_rerank_info: dict[str, Any] = {
+            "mode": self.fast_reranker_mode,
+            "applied": False,
+            "mmr_applied": False,
+            "active_backbones": list(active_bbs),
+        }
+        rf_vid_embs: dict[str, np.ndarray] = {}
+        rf_q_vec: np.ndarray | None = None
+        if self.fast_reranker_mode != "off" and final_results:
+            from videntra.ranking.fast_reranker import (
+                compute_training_free_pool_scores,
+                extract_runtime_pool_features,
+                score_offline_narrations,
+            )
+            from videntra.ranking.relevance_feedback import apply_mmr_rerank
+
+            t_fr0 = time.perf_counter()
+            packed_hub = self._ensure_mb_packed_and_hubness(mb48)
+            if packed_hub is not None:
+                nar_scores: dict[str, float] | None = None
+                if self.db_conn is not None:
+                    try:
+                        has_fts = self.db_conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fts_narrations'"
+                        ).fetchone()
+                        if has_fts is not None:
+                            dense_nar_p = self.fast_reranker_dir.parent / "offline_narrations_tune.npz"
+                            q_sig = cl_embs_mb["sig400"].mean(axis=0) if "sig400" in cl_embs_mb else None
+                            nar_scores = score_offline_narrations(
+                                query,
+                                cand_vids,
+                                db_path=self.db_path,
+                                dense_npz_path=dense_nar_p if dense_nar_p.is_file() else None,
+                                query_vec=q_sig,
+                            )
+                    except Exception:
+                        nar_scores = None
+
+                base_cand_scores = [base_3bb_map.get(v, 0.0) for v in cand_vids]
+                pool_mat, rf_vid_embs, rf_q_vec = extract_runtime_pool_features(
+                    cand_vids=cand_vids,
+                    base_scores=base_cand_scores,
+                    clause_embs=cl_embs_mb,
+                    rels=sub_clause_rels,
+                    packed=packed_hub,
+                    vpg_signals=vpg_signals,
+                    vpg_extras=vpg_extras,
+                    narration_scores=nar_scores,
+                )
+                has_full_3bb = all(b in active_bbs for b in ("pe_bigg", "pe_l", "sig400"))
+                lgbm_mdl = self._ensure_fast_reranker() if has_full_3bb else None
+                if lgbm_mdl is not None:
+                    raw_fr = lgbm_mdl.predict_pool(pool_mat)
+                    eff_fr_mode = "lgbm_lambdarank"
+                else:
+                    raw_fr = compute_training_free_pool_scores(pool_mat)
+                    eff_fr_mode = "training_free"
+
+                mu_fr = float(np.mean(raw_fr)) if raw_fr.size else 0.0
+                sd_fr = max(1e-5, float(np.std(raw_fr))) if raw_fr.size else 1.0
+                fr_map = {
+                    vid: round(0.50 + 0.15 * float((sc - mu_fr) / sd_fr), 5)
+                    for vid, sc in zip(cand_vids, raw_fr.tolist())
+                }
+                mom_by_vid = {m.video_id: m for m in final_results}
+                ordered_fr = sorted(cand_vids, key=lambda v: (-fr_map.get(v, 0.0), v))
+                mmr_applied = False
+                if diversity_lambda is not None and 0.0 <= float(diversity_lambda) < 1.0 and rf_vid_embs:
+                    ordered_fr = apply_mmr_rerank(
+                        ordered_fr,
+                        fr_map,
+                        rf_vid_embs,
+                        diversity_lambda=float(diversity_lambda),
+                        top_k=len(ordered_fr),
+                    )
+                    mmr_applied = True
+                    # Preserve MMR selection rank deterministically via tiny tie-preserving offset
+                    fr_map = {
+                        vid: round(0.95 - 0.015 * float(pos), 5)
+                        for pos, vid in enumerate(ordered_fr)
+                    }
+
+                new_moms = [
+                    dataclass_replace(
+                        mom_by_vid[vid],
+                        ranking_score=fr_map[vid],
+                        match_status=f"visual+lean_vpg+{eff_fr_mode}",
+                    )
+                    for vid in ordered_fr
+                    if vid in mom_by_vid
+                ]
+                if new_moms:
+                    final_results = new_moms
+                    cand_moments = list(new_moms)
+                    fast_rerank_info = {
+                        "mode": eff_fr_mode,
+                        "applied": True,
+                        "mmr_applied": mmr_applied,
+                        "diversity_lambda": float(diversity_lambda) if diversity_lambda is not None else None,
+                        "active_backbones": list(active_bbs),
+                    }
+            t_fast_rerank_ms = round((time.perf_counter() - t_fr0) * 1000.0, 2)
+
+        self._last_rf_state = {
+            "snapshot_id": "corpus_current",
+            "moments_by_vid": {m.video_id: m for m in cand_moments},
+            "base_scores": {m.video_id: float(m.ranking_score) for m in cand_moments},
+            "video_embs": rf_vid_embs,
+            "query_vec": rf_q_vec,
+        }
         t_s2_end = time.perf_counter()
 
         if stage_callback is not None:
@@ -2949,6 +3255,7 @@ class UnifiedMultimodalSearchPipeline:
             "t_fusion_ms": 0.0,
             "t_boundary_ms": t_s2_vpg_ms + t_vlm_ms,
             "t_vpg_ms": t_s2_vpg_ms,
+            "t_fast_rerank_ms": t_fast_rerank_ms,
             "t_vlm_ms": t_vlm_ms,
             "t_non_neural_ms": t_s1_ms + t_s2_vpg_ms + t_vlm_ms,
             "t_total_ms": t_total_ms,
@@ -2985,10 +3292,12 @@ class UnifiedMultimodalSearchPipeline:
             "grounder_backend_telemetry": grounder_backend_telemetry,
             "vlm_rerank_enabled": bool(self.vlm_reranker is not None and self.vlm_reranker.enabled),
             "vlm_rerank_stats": vlm_rerank_stats,
+            "fast_reranker": fast_rerank_info,
             "query_plan_mode": routing_plan.routing_mode if routing_plan is not None else None,
             "query_plan_cache_hit": routing_plan.cache_hit if routing_plan is not None else None,
             "llm_enabled": bool(getattr(getattr(self.query_decomposer, "llm_backend", None), "enabled", False)),
             "degraded": self._build_degraded_diagnostics(ablation_config),
+            "translation": dict(self.last_translation_info) if self.last_translation_info else None,
             "feature_flags": {
                 "lean_vpg_cascade": True,
                 "grounder_vpg_alpha": self.grounder_vpg_alpha,
@@ -4693,16 +5002,27 @@ class UnifiedMultimodalSearchPipeline:
         ablation_config: str = "A5",
         lean_vpg: bool | None = None,
         stage_callback: Callable[[str, dict[str, Any]], None] | None = None,
+        translate_vi: bool = True,
+        diversity_lambda: float | None = None,
     ) -> list[RankedMoment]:
         """Execute full 7-stage multimodal search pipeline."""
         if not query.strip() or self.augmented_embeddings is None or len(self.augmented_embeddings) == 0:
             self.last_timings = {}
             self.last_diagnostics = {}
+            self.last_translation_info = None
             self._last_clip_score_res = None
             self._last_primary_q_768 = None
             return []
 
         t_start = time.perf_counter()
+        original_query = query
+        self.last_translation_info = None
+        if translate_vi and self.translator is not None:
+            tr_res = self.translator.translate_query(original_query)
+            self.last_translation_info = tr_res.to_dict()
+            if tr_res.applied and tr_res.translated_text:
+                query = tr_res.translated_text
+
         video_curve_cache: dict[str, tuple[list[float], np.ndarray]] = {}
         viterbi_availability: dict[str, dict[str, str]] = {}
         grounder_traces: dict[str, dict[str, Any]] = {}
@@ -4773,7 +5093,7 @@ class UnifiedMultimodalSearchPipeline:
                     req["canonical_class"] = COCO_SYNONYM_MAP.get(rc, rc)
 
         fts_query, quoted_phrases, high_spec_tokens, low_spec_tokens, proper_nouns_lower = (
-            self.prepare_fts5_query_and_tokens(query)
+            self.prepare_fts5_query_and_tokens(original_query)
         )
 
         p1 = query
@@ -4869,6 +5189,7 @@ class UnifiedMultimodalSearchPipeline:
                 t_parse_end=t_parse_end,
                 t_encode_end=t_encode_end,
                 stage_callback=stage_callback,
+                diversity_lambda=diversity_lambda,
             )
             if lean_out is not None:
                 return lean_out
@@ -7443,6 +7764,7 @@ class UnifiedMultimodalSearchPipeline:
             "temporal_rerank_stats": temporal_rerank_stats,
             "vlm_rerank_enabled": bool(self.vlm_reranker is not None and self.vlm_reranker.enabled),
             "vlm_rerank_stats": vlm_rerank_stats,
+            "fast_reranker": {"mode": self.fast_reranker_mode, "applied": False, "fallback": True},
             "query_plan_mode": routing_plan.routing_mode if routing_plan is not None else None,
             "parser_status": str(
                 getattr(getattr(getattr(routing_plan, "query_graph", None), "parser", None), "status", None)
@@ -7466,6 +7788,7 @@ class UnifiedMultimodalSearchPipeline:
                 else None
             ),
             "degraded": self._build_degraded_diagnostics(ablation_config),
+            "translation": dict(self.last_translation_info) if self.last_translation_info else None,
         }
 
         # =========================================================================
