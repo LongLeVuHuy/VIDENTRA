@@ -296,6 +296,64 @@ def _resolve_moment_frame_indices(
     )
     return start_orig_idx, end_orig_idx, rep_orig_idx, evidence_indices
 
+
+def _select_best_scoring_keyframe(
+    kf_list: Sequence[Mapping[str, Any]],
+    start_sec: float,
+    end_sec: float,
+    *,
+    mb_pts: np.ndarray | None = None,
+    mb_frame_scores: np.ndarray | None = None,
+    kf_matrix: np.ndarray | None = None,
+    query_vec_768: np.ndarray | None = None,
+) -> tuple[int, float, float]:
+    """Select the highest-scoring representative keyframe within [start_sec, end_sec]."""
+    if not kf_list:
+        return 0, 0.5 * (float(start_sec) + float(end_sec)), 0.0
+
+    win_indices = [
+        i for i, k in enumerate(kf_list)
+        if float(start_sec) - 1e-6 <= float(k.get("pts_time", 0.0)) <= float(end_sec) + 1e-6
+    ]
+    if not win_indices:
+        mid_t = 0.5 * (float(start_sec) + float(end_sec))
+        best_i = min(range(len(kf_list)), key=lambda i: abs(float(kf_list[i].get("pts_time", 0.0)) - mid_t))
+        win_indices = [best_i]
+
+    has_mb = (
+        mb_pts is not None
+        and mb_frame_scores is not None
+        and len(mb_pts) > 0
+        and len(mb_frame_scores) == len(mb_pts)
+    )
+    has_768 = (
+        kf_matrix is not None
+        and query_vec_768 is not None
+        and len(kf_matrix) == len(kf_list)
+        and query_vec_768.shape[-1] == kf_matrix.shape[-1]
+    )
+    sims_768 = (kf_matrix @ query_vec_768) if has_768 else None  # type: ignore[operator]
+
+    if not has_mb and sims_768 is None:
+        mid_t = 0.5 * (float(start_sec) + float(end_sec))
+        best_i = min(win_indices, key=lambda i: abs(float(kf_list[i].get("pts_time", 0.0)) - mid_t))
+        return best_i, float(kf_list[best_i].get("pts_time", mid_t)), 0.0
+
+    best_i = win_indices[0]
+    best_sc = -1e18
+    for idx in win_indices:
+        pts_k = float(kf_list[idx].get("pts_time", 0.0))
+        sc = 0.0
+        if has_mb:
+            nearest_mb = int(np.argmin(np.abs(mb_pts - pts_k)))  # type: ignore[operator]
+            sc += float(mb_frame_scores[nearest_mb])  # type: ignore[index]
+        if sims_768 is not None:
+            sc += 0.35 * float(sims_768[idx]) if has_mb else float(sims_768[idx])
+        if sc > best_sc:
+            best_sc = sc
+            best_i = idx
+    return best_i, float(kf_list[best_i].get("pts_time", 0.0)), float(best_sc)
+
 _MID_SENTENCE_COMMON_WORDS: frozenset[str] = frozenset({
     "a", "an", "the", "two", "three", "four", "five", "one", "several", "multiple", "some",
     "woman", "women", "man", "men", "girl", "girls", "boy", "boys", "person", "people",
@@ -2858,13 +2916,14 @@ class UnifiedMultimodalSearchPipeline:
             return _abort("clause_encoding_unavailable")
 
         t_s1_start = time.perf_counter()
+        shortlist_k = max(24, int(top_k))
         shortlist_3bb = self._shortlist_3bb_candidates(
             mb48,
             (),
             filters,
             cl_embs_override=cl_embs_mb,
             active_backbones=active_bbs,
-            top_k=24,
+            top_k=shortlist_k,
         )
         base_3bb_map = {cvid: sc for cvid, sc in shortlist_3bb}
         cand_vids = [cvid for cvid, _ in shortlist_3bb[:20]]
@@ -3031,6 +3090,27 @@ class UnifiedMultimodalSearchPipeline:
 
         final_results: list[RankedMoment] = []
         cand_moments: list[RankedMoment] = []
+        q_vec_768_1d = primary_q_864_mat[0, :768] if (primary_q_864_mat is not None and primary_q_864_mat.shape[-1] >= 768) else None
+
+        def _mb_frame_scores_for_video(vid_key: str) -> tuple[np.ndarray | None, np.ndarray | None]:
+            fd_m = mb48["frame_data"].get(f"full::{vid_key}") or mb48["frame_data"].get(vid_key)
+            if fd_m is None or "pts_sec" not in fd_m:
+                return None, None
+            pts_m = np.asarray(fd_m["pts_sec"], dtype=np.float64)
+            s_acc = np.zeros((len(active_bbs), len(pts_m)), dtype=np.float32)
+            used_cnt = 0
+            for b in active_bbs:
+                if b in fd_m and b in cl_embs_mb:
+                    f_m = np.asarray(fd_m[b], dtype=np.float32)
+                    f_m = f_m / np.maximum(np.linalg.norm(f_m, axis=1, keepdims=True), 1e-8)
+                    q_m = np.asarray(cl_embs_mb[b], dtype=np.float32)
+                    q_m = q_m / np.maximum(np.linalg.norm(q_m, axis=1, keepdims=True), 1e-8)
+                    s_acc[used_cnt] = np.max(q_m @ f_m.T, axis=0)
+                    used_cnt += 1
+            if used_cnt == 0:
+                return pts_m, None
+            return pts_m, np.mean(s_acc[:used_cnt], axis=0)
+
         for cvid in cand_vids:
             z_3bb = (base_3bb_map.get(cvid, 0.0) - mu_3bb) / sd_3bb
             chain_obj = vpg_chains.get(cvid)
@@ -3047,21 +3127,29 @@ class UnifiedMultimodalSearchPipeline:
             if chain_obj is not None:
                 start_sec = max(0.0, min(v_dur, float(chain_obj.overall_start_sec)))
                 end_sec = max(start_sec + 0.25, min(v_dur, float(chain_obj.overall_end_sec)))
-                best_sp = max(chain_obj.spans, key=lambda s: float(s.score)) if chain_obj.spans else None
-                rep_t = 0.5 * (best_sp.start_sec + best_sp.end_sec) if best_sp is not None else 0.5 * (start_sec + end_sec)
                 ev_spans_tuple = chain_obj.to_dict_list()
             else:
-                rep_t = float(kf_list[0]["pts_time"]) if kf_list else 0.5 * v_dur
-                start_sec = max(0.0, rep_t - 4.0)
-                end_sec = min(v_dur, rep_t + 4.0)
+                rep_fallback = float(kf_list[0]["pts_time"]) if kf_list else 0.5 * v_dur
+                start_sec = max(0.0, rep_fallback - 4.0)
+                end_sec = min(v_dur, rep_fallback + 4.0)
                 ev_spans_tuple = ()
 
+            mb_pts_v, mb_fscores_v = _mb_frame_scores_for_video(cvid)
             if kf_list:
-                best_idx = min(range(len(kf_list)), key=lambda i: abs(float(kf_list[i]["pts_time"]) - rep_t))
+                best_idx, rep_t, _ = _select_best_scoring_keyframe(
+                    kf_list,
+                    start_sec,
+                    end_sec,
+                    mb_pts=mb_pts_v,
+                    mb_frame_scores=mb_fscores_v,
+                    kf_matrix=self.video_kf_matrix.get(cvid),
+                    query_vec_768=q_vec_768_1d,
+                )
                 s_orig_idx, e_orig_idx, rep_orig_idx, ev_indices = _resolve_moment_frame_indices(
                     kf_list, start_sec, end_sec, best_idx
                 )
             else:
+                rep_t = 0.5 * (start_sec + end_sec)
                 s_orig_idx, e_orig_idx, rep_orig_idx, ev_indices = 0, 0, 0, ()
 
             mom = RankedMoment(
@@ -3195,6 +3283,68 @@ class UnifiedMultimodalSearchPipeline:
             "video_embs": rf_vid_embs,
             "query_vec": rf_q_vec,
         }
+        # Extend beyond Top-24 using ranked shortlist videos (e.g. Top-100 AI Challenge) without disturbing Top-24 order
+        if int(top_k) > len(final_results):
+            seen_top = {m.video_id for m in final_results}
+            min_top_sc = min((float(m.ranking_score) for m in final_results), default=0.5)
+            extra_offset = 0
+            for cvid, _s1_sc in shortlist_3bb:
+                if len(final_results) >= int(top_k):
+                    break
+                if cvid in seen_top:
+                    continue
+                seen_top.add(cvid)
+                extra_offset += 1
+                v_dur = float(self.video_durations.get(cvid, 60.0))
+                kf_list = self.video_keyframes.get(cvid, [])
+                mb_pts_v, mb_fscores_v = _mb_frame_scores_for_video(cvid)
+                if kf_list:
+                    best_idx, rep_t, _ = _select_best_scoring_keyframe(
+                        kf_list,
+                        0.0,
+                        v_dur,
+                        mb_pts=mb_pts_v,
+                        mb_frame_scores=mb_fscores_v,
+                        kf_matrix=self.video_kf_matrix.get(cvid),
+                        query_vec_768=q_vec_768_1d,
+                    )
+                    start_sec = max(0.0, rep_t - 4.0)
+                    end_sec = min(v_dur, max(start_sec + 1.0, rep_t + 4.0))
+                    s_orig_idx, e_orig_idx, rep_orig_idx, ev_indices = _resolve_moment_frame_indices(
+                        kf_list, start_sec, end_sec, best_idx
+                    )
+                else:
+                    rep_t = 0.5 * v_dur
+                    start_sec, end_sec = max(0.0, rep_t - 4.0), min(v_dur, rep_t + 4.0)
+                    s_orig_idx, e_orig_idx, rep_orig_idx, ev_indices = 0, 0, 0, ()
+
+                ext_sc = round(min_top_sc - 0.01 - 0.001 * float(extra_offset), 5)
+                mom_ext = RankedMoment(
+                    moment_id=f"{cvid}_{round(start_sec, 1)}_{round(end_sec, 1)}",
+                    video_id=cvid,
+                    moment_start_seconds=round(start_sec, 2),
+                    moment_end_seconds=round(end_sec, 2),
+                    start_original_frame_index=s_orig_idx,
+                    end_original_frame_index=e_orig_idx,
+                    representative_original_frame_index=rep_orig_idx,
+                    representative_timestamp_seconds=round(rep_t, 2),
+                    ranking_score=ext_sc,
+                    match_status="visual+shortlist_top_kf",
+                    evidence_frame_indices=ev_indices,
+                    event_spans=(),
+                )
+                final_results.append(mom_ext)
+                cand_moments.append(mom_ext)
+                self._last_rf_state["moments_by_vid"][cvid] = mom_ext
+                self._last_rf_state["base_scores"][cvid] = float(ext_sc)
+                if mb_fscores_v is not None:
+                    fd_e = mb48["frame_data"].get(f"full::{cvid}") or mb48["frame_data"].get(cvid) or {}
+                    if "sig400" in fd_e:
+                        arr_e = np.asarray(fd_e["sig400"], dtype=np.float32)
+                        nrm_e = np.linalg.norm(arr_e.mean(axis=0))
+                        if nrm_e > 1e-8:
+                            self._last_rf_state["video_embs"][cvid] = (arr_e.mean(axis=0) / nrm_e).astype(np.float32)
+
         t_s2_end = time.perf_counter()
 
         if stage_callback is not None:

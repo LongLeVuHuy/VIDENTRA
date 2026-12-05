@@ -22,7 +22,7 @@ from videntra.ranking.ranker import RelationAwareRanker
 
 class SearchRequest(BaseModel):
     query: str = Field(..., min_length=1, description="Natural language search query")
-    top_k: int = Field(default=10, ge=1, le=50, description="Max moments to return")
+    top_k: int = Field(default=10, ge=1, le=200, description="Max moments to return")
     mode: Literal["fast", "accurate"] = Field(default="fast", description="Search mode")
     ranking_mode: Literal["moment", "diverse_video"] = Field(default="moment")
     filters: dict[str, Any] = Field(default_factory=dict, description="Optional filters")
@@ -40,7 +40,7 @@ class RelevanceFeedbackRequest(BaseModel):
     negative_video_ids: list[str] = Field(default_factory=list, description="Negative feedback video IDs")
     candidate_video_ids: list[str] = Field(default_factory=list, description="Optional candidate shortlist video IDs")
     candidate_scores: dict[str, float] = Field(default_factory=dict, description="Optional base ranking scores")
-    top_k: int = Field(default=10, ge=1, le=50)
+    top_k: int = Field(default=10, ge=1, le=200)
     diversity_lambda: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
@@ -48,7 +48,7 @@ class SimilarSearchRequest(BaseModel):
     video_id: str = Field(..., min_length=1, description="Reference video ID")
     timestamp_seconds: float | None = Field(default=None, ge=0.0, description="Reference moment timestamp")
     frame_index: int | None = Field(default=None, ge=0, description="Reference frame ordinal")
-    top_k: int = Field(default=10, ge=1, le=50, description="Max similar moments to return")
+    top_k: int = Field(default=10, ge=1, le=200, description="Max similar moments to return")
     ranking_mode: Literal["moment", "diverse_video"] = Field(default="diverse_video")
     filters: dict[str, Any] = Field(default_factory=dict, description="Optional filters")
     exclude_self: bool = Field(default=False, description="Optionally exclude reference video")

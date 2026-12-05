@@ -72,14 +72,23 @@ def export_results(req: ExportRequest):
         )
 
     if fmt == "aic_kis":
+        seen_vids: set[str] = set()
+        emitted = 0
         for item in req.results:
+            vid = str(item.get("video_id") or "").strip()
+            if not vid or vid in seen_vids:
+                continue
+            seen_vids.add(vid)
             frame_idx = item.get("representative_original_frame_index")
             if frame_idx is None:
                 frame_idx = item.get("start_original_frame_index", 0)
             writer.writerow([
-                _safe_escape_csv_cell(item.get("video_id")),
+                _safe_escape_csv_cell(vid),
                 _safe_escape_csv_cell(frame_idx),
             ])
+            emitted += 1
+            if emitted >= 100:
+                break
         return Response(
             content=output.getvalue(),
             media_type="text/csv",

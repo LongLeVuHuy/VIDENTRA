@@ -594,7 +594,7 @@ UI_HTML = r"""<!DOCTYPE html>
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           Export AIC TRAKE
         </button>
-        <button class="btn btn-secondary btn-sm" onclick="exportData('aic_kis')">Export AIC KIS</button>
+        <button id="exportAicKisBtn" class="btn btn-secondary btn-sm" onclick="exportData('aic_kis')">Export AIC KIS (Top-100)</button>
         <button class="btn btn-secondary btn-sm" onclick="exportData('vbs_csv')">Export VBS CSV</button>
         <button class="btn btn-secondary btn-sm" onclick="exportData('csv')">Export CSV</button>
         <button class="btn btn-secondary btn-sm" onclick="exportData('json')">Export JSON</button>
@@ -643,6 +643,7 @@ UI_HTML = r"""<!DOCTYPE html>
             <option value="10" selected>10</option>
             <option value="20">20</option>
             <option value="50">50</option>
+            <option value="100">100 (AI Challenge)</option>
           </select>
         </label>
         <label class="control-item">Chế độ:
@@ -808,6 +809,7 @@ UI_HTML = r"""<!DOCTYPE html>
 
             <div class="inspector-controls">
               <button class="btn btn-sm" onclick="replayMoment()">Replay Moment (<span class="kbd">R</span>)</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="expandClipContext(5)">Mở rộng ±5s</button>
               <button class="btn btn-secondary btn-sm" onclick="seekRelative(-5)">−5s (<span class="kbd">←</span>)</button>
               <button class="btn btn-secondary btn-sm" onclick="seekRelative(5)">+5s (<span class="kbd">→</span>)</button>
               <label class="control-item" style="font-size:12px; color:var(--text-muted);">Tốc độ:
@@ -821,6 +823,7 @@ UI_HTML = r"""<!DOCTYPE html>
               <button class="btn btn-secondary btn-sm" onclick="stepFrame(-1)">−1 Frame (<span class="kbd">,</span>)</button>
               <button class="btn btn-secondary btn-sm" onclick="stepFrame(1)">+1 Frame (<span class="kbd">.</span>)</button>
               <button class="btn btn-secondary btn-sm" onclick="copyInfo()">Copy Video + Frame</button>
+              <button type="button" id="promoteRepKfBtn" class="btn btn-accent-green btn-sm" onclick="promoteActiveOrdinalAsRep()">Đặt làm Keyframe xuất</button>
               <span class="shortcuts-hint">
                 <span class="kbd">Space</span> Play/Pause • <span class="kbd">←</span>/<span class="kbd">→</span> ±5s • <span class="kbd">[</span>/<span class="kbd">]</span> Ứng viên • <span class="kbd">P</span> Ghim • <span class="kbd">F</span> Phóng to
               </span>
@@ -867,6 +870,9 @@ UI_HTML = r"""<!DOCTYPE html>
     let currentFrameObjectUrl = null;
     let inspectorToken = 0;
     let seekAbortController = null;
+    let clipWindowStartSec = 0;
+    let clipWindowEndSec = 0;
+    let clipWindowPadSec = 0;
     let activeEvidenceFilter = "all";
     const pinnedMap = new Map();
     let lastSearchedQuery = "";
@@ -1168,11 +1174,11 @@ UI_HTML = r"""<!DOCTYPE html>
       const winEl = document.getElementById("timelineMomentWindow");
       const segsEl = document.getElementById("timelineEventSegments");
 
-      const metaDur = activeMoment && Number(activeMoment.video_duration_seconds) > 0
-        ? Number(activeMoment.video_duration_seconds) : 0;
-      const dur = (Number.isFinite(player.duration) && player.duration > 0) ? player.duration : metaDur;
+      const clipSpan = Math.max(0.5, clipWindowEndSec - clipWindowStartSec);
+      const dur = (Number.isFinite(player.duration) && player.duration > 0) ? player.duration : clipSpan;
       const cur = Number.isFinite(player.currentTime) ? player.currentTime : 0;
-      timeDisplay.textContent = `${formatTimeSec(cur)} / ${formatTimeSec(dur)}`;
+      const absCur = clipWindowStartSec + cur;
+      timeDisplay.textContent = `${formatTimeSec(absCur)} / ${formatTimeSec(clipWindowStartSec + dur)} (Clip ${formatTimeSec(cur)})`;
 
       playhead.style.left = dur > 0 ? `${Math.min(100, Math.max(0, (cur / dur) * 100))}%` : "0%";
       segsEl.innerHTML = "";
@@ -1180,10 +1186,9 @@ UI_HTML = r"""<!DOCTYPE html>
       if (activeMoment) {
         const startSec = Number(activeMoment.moment_start_seconds || 0);
         const endSec = Number(activeMoment.moment_end_seconds || startSec);
-        momentDisplay.textContent = `Khoảnh khắc: ${startSec.toFixed(2)}s – ${endSec.toFixed(2)}s`;
-        const effDur = dur > 0 ? dur : Math.max(endSec, 1);
-        const leftPct = Math.min(100, Math.max(0, (startSec / effDur) * 100));
-        const rightPct = Math.min(100, Math.max(leftPct, (endSec / effDur) * 100));
+        momentDisplay.textContent = `Đoạn clip: ${clipWindowStartSec.toFixed(2)}s – ${clipWindowEndSec.toFixed(2)}s (Yêu cầu: ${startSec.toFixed(2)}s – ${endSec.toFixed(2)}s)`;
+        const leftPct = Math.min(100, Math.max(0, ((startSec - clipWindowStartSec) / dur) * 100));
+        const rightPct = Math.min(100, Math.max(leftPct, ((endSec - clipWindowStartSec) / dur) * 100));
         winEl.style.left = `${leftPct}%`;
         winEl.style.width = `${Math.max(1.5, rightPct - leftPct)}%`;
 
@@ -1191,8 +1196,10 @@ UI_HTML = r"""<!DOCTYPE html>
         spans.forEach((sp, i) => {
           const s = Number(sp.start_sec || 0);
           const e = Number(sp.end_sec || s);
-          const lPct = Math.min(100, Math.max(0, (s / effDur) * 100));
-          const wPct = Math.max(1.5, Math.min(100 - lPct, ((e - s) / effDur) * 100));
+          const relStart = Math.max(0, s - clipWindowStartSec);
+          const relEnd = Math.min(dur, Math.max(relStart, e - clipWindowStartSec));
+          const lPct = Math.min(100, Math.max(0, (relStart / dur) * 100));
+          const wPct = Math.max(1.5, Math.min(100 - lPct, ((relEnd - relStart) / dur) * 100));
           const seg = document.createElement("div");
           seg.className = "timeline-event-seg";
           seg.style.left = `${lPct}%`;
@@ -1201,7 +1208,7 @@ UI_HTML = r"""<!DOCTYPE html>
           segsEl.appendChild(seg);
         });
       } else {
-        momentDisplay.textContent = "Khoảnh khắc: --";
+        momentDisplay.textContent = "Đoạn clip: --";
         winEl.style.left = "0%";
         winEl.style.width = "0%";
       }
@@ -1210,12 +1217,14 @@ UI_HTML = r"""<!DOCTYPE html>
     function seekFromTimeline(event) {
       const player = document.getElementById("player");
       const track = document.getElementById("timelineTrack");
-      const dur = Number.isFinite(player.duration) && player.duration > 0 ? player.duration : 0;
+      const dur = Number.isFinite(player.duration) && player.duration > 0
+        ? player.duration
+        : Math.max(0.5, clipWindowEndSec - clipWindowStartSec);
       if (dur <= 0) return;
       const rect = track.getBoundingClientRect();
       if (!rect || rect.width <= 0) return;
       const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
-      seekPlayerSafely(ratio * dur, false);
+      seekPlayerSafely(clipWindowStartSec + ratio * dur, false);
     }
 
     function toggleTheaterMode() {
@@ -1739,10 +1748,11 @@ UI_HTML = r"""<!DOCTYPE html>
       });
     }
 
-    function seekPlayerSafely(targetSeconds, autoPlay = false) {
+    function seekPlayerSafely(absTargetSeconds, autoPlay = false) {
       const player = document.getElementById("player");
       const token = inspectorToken;
-      const safeTarget = Number.isFinite(targetSeconds) ? Math.max(0, targetSeconds) : 0;
+      const rawAbs = Number.isFinite(absTargetSeconds) ? Math.max(0, absTargetSeconds) : clipWindowStartSec;
+      const safeLocal = Math.max(0, rawAbs - clipWindowStartSec);
 
       if (seekAbortController) {
         seekAbortController.abort();
@@ -1752,7 +1762,7 @@ UI_HTML = r"""<!DOCTYPE html>
       const applySeek = () => {
         if (token !== inspectorToken) return;
         const maxDur = Number.isFinite(player.duration) && player.duration > 0 ? player.duration : null;
-        const clamped = maxDur !== null ? Math.min(safeTarget, Math.max(0, maxDur - 0.05)) : safeTarget;
+        const clamped = maxDur !== null ? Math.min(safeLocal, Math.max(0, maxDur - 0.05)) : safeLocal;
         try {
           player.currentTime = clamped;
         } catch (_) {}
@@ -1857,36 +1867,76 @@ UI_HTML = r"""<!DOCTYPE html>
       }
     }
 
+    function loadActiveClipSegment(padSec = 0) {
+      if (!activeMoment) return;
+      const startSec = Number.isFinite(activeMoment.start_ms)
+        ? activeMoment.start_ms / 1000.0
+        : Number(activeMoment.moment_start_seconds || 0);
+      const endSec = Number.isFinite(activeMoment.end_ms)
+        ? activeMoment.end_ms / 1000.0
+        : Number(activeMoment.moment_end_seconds || startSec);
+      const vidDur = Number(activeMoment.video_duration_seconds) > 0 ? Number(activeMoment.video_duration_seconds) : null;
+      clipWindowPadSec = Math.max(0, Number(padSec) || 0);
+      clipWindowStartSec = Math.max(0, startSec - clipWindowPadSec);
+      clipWindowEndSec = Math.max(clipWindowStartSec + 1.0, endSec + clipWindowPadSec);
+      if (vidDur !== null) {
+        clipWindowEndSec = Math.min(vidDur, clipWindowEndSec);
+      }
+      document.getElementById("modalTiming").textContent =
+        `Chỉ phát đoạn yêu cầu: ${clipWindowStartSec.toFixed(2)}s → ${clipWindowEndSec.toFixed(2)}s | Score: ${Number(activeMoment.ranking_score || 0).toFixed(4)} | Rep KF: #${currentOrdinal}`;
+
+      const player = document.getElementById("player");
+      const speedSel = document.getElementById("playbackSpeedSelect");
+      player.playbackRate = parseFloat(speedSel.value || "1");
+      const stEl = document.getElementById("playerStatus");
+      stEl.textContent = "Đang cắt & chuẩn hóa H.264 đoạn yêu cầu...";
+      stEl.style.display = "block";
+      player.src = `/v1/media/${encodeURIComponent(activeMoment.video_id)}/clip?start=${clipWindowStartSec.toFixed(2)}&end=${clipWindowEndSec.toFixed(2)}`;
+      seekPlayerSafely(clipWindowStartSec, false);
+      updateTimelineUI();
+    }
+
+    function expandClipContext(deltaSec = 5) {
+      if (!activeMoment) return;
+      loadActiveClipSegment(clipWindowPadSec + Number(deltaSec || 5));
+      showToast(`Đã mở rộng đoạn clip thêm ±${deltaSec}s`);
+    }
+
+    function promoteActiveOrdinalAsRep() {
+      if (!activeMoment) return;
+      activeMoment.representative_original_frame_index = currentOrdinal;
+      if (activeResultIndex >= 0 && currentResults[activeResultIndex]) {
+        currentResults[activeResultIndex].representative_original_frame_index = currentOrdinal;
+      }
+      if (pinnedMap.has(activeMoment.video_id)) {
+        const p = pinnedMap.get(activeMoment.video_id);
+        p.representative_original_frame_index = currentOrdinal;
+      }
+      document.getElementById("modalTiming").textContent =
+        `Chỉ phát đoạn yêu cầu: ${clipWindowStartSec.toFixed(2)}s → ${clipWindowEndSec.toFixed(2)}s | Score: ${Number(activeMoment.ranking_score || 0).toFixed(4)} | Rep KF: #${currentOrdinal}`;
+      renderGrid(currentResults);
+      showToast(`Đã đặt Frame #${currentOrdinal} làm Keyframe đại diện Export AIC KIS cho ${activeMoment.video_id}`);
+    }
+
     function openInspector(idx) {
       const item = currentResults[idx];
       if (!item) return;
       inspectorToken += 1;
       activeResultIndex = idx;
       activeMoment = item;
-      currentOrdinal = item.representative_original_frame_index || item.start_original_frame_index || 0;
+      currentOrdinal = item.representative_original_frame_index ?? item.start_original_frame_index ?? 0;
 
       document.getElementById("modalVideoId").textContent = `#${idx + 1} • ${item.video_id}`;
-      const startSec = Number(item.moment_start_seconds || 0);
-      const endSec = Number(item.moment_end_seconds || startSec);
-      document.getElementById("modalTiming").textContent =
-        `Khoảnh khắc: ${startSec.toFixed(2)}s → ${endSec.toFixed(2)}s | Score: ${Number(item.ranking_score || 0).toFixed(4)} | Match: ${item.match_status || "unknown"}`;
-
       updateModalPinBtn();
       renderJumpPills(item);
       setEvidenceFilter("all");
+      loadActiveClipSegment(0);
 
-      const player = document.getElementById("player");
-      const speedSel = document.getElementById("playbackSpeedSelect");
-      player.playbackRate = parseFloat(speedSel.value || "1");
-      document.getElementById("playerStatus").style.display = "none";
-
-      const targetStart = Number.isFinite(item.start_ms) ? item.start_ms / 1000.0 : startSec;
-      player.src = `/v1/media/${encodeURIComponent(item.video_id)}`;
-      seekPlayerSafely(targetStart, false);
-      updateTimelineUI();
-
+      const repTime = Number.isFinite(item.representative_timestamp_seconds)
+        ? Number(item.representative_timestamp_seconds)
+        : Number(item.moment_start_seconds || 0);
       loadExactFrame(item.video_id, currentOrdinal);
-      loadNeighborKeyframes(item.video_id, targetStart);
+      loadNeighborKeyframes(item.video_id, repTime);
       document.getElementById("modalOverlay").style.display = "flex";
     }
 
@@ -1922,7 +1972,7 @@ UI_HTML = r"""<!DOCTYPE html>
 
     function seekRelative(deltaSeconds) {
       const player = document.getElementById("player");
-      seekPlayerSafely(Math.max(0, (player.currentTime || 0) + deltaSeconds), false);
+      seekPlayerSafely(clipWindowStartSec + Math.max(0, (player.currentTime || 0) + deltaSeconds), false);
     }
 
     function setPlaybackSpeed(rate) {
@@ -1932,10 +1982,7 @@ UI_HTML = r"""<!DOCTYPE html>
 
     function replayMoment() {
       if (!activeMoment) return;
-      const targetStart = Number.isFinite(activeMoment.start_ms)
-        ? activeMoment.start_ms / 1000.0
-        : Number(activeMoment.moment_start_seconds || 0);
-      seekPlayerSafely(targetStart, true);
+      seekPlayerSafely(clipWindowStartSec, true);
     }
 
     function stepFrame(delta) {

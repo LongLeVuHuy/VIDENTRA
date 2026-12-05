@@ -387,3 +387,109 @@ def test_cli_serve_defaults_disable_vlm_and_select_fast_reranker() -> None:
     ns_vlm = parser.parse_args(["serve", "--backend", "unified", "--vlm-rerank"])
     rt_vlm = _resolve_unified_serve_runtime(ns_vlm, "cpu")
     assert rt_vlm["enable_vlm"] is True
+
+
+def test_select_best_scoring_keyframe_prefers_peak_over_midpoint() -> None:
+    from videntra.retrieval.unified_pipeline import _select_best_scoring_keyframe
+
+    kf_list = [
+        {"pts_time": 2.0, "source_frame_index": 20},
+        {"pts_time": 15.0, "source_frame_index": 150},   # geometric midpoint, low score
+        {"pts_time": 22.0, "source_frame_index": 220},   # peak frame inside window
+        {"pts_time": 28.0, "source_frame_index": 280},
+    ]
+    mb_pts = np.array([2.0, 15.0, 22.0, 28.0], dtype=np.float64)
+    mb_scores = np.array([0.20, 0.12, 0.91, 0.35], dtype=np.float32)
+
+    best_idx, best_t, best_sc = _select_best_scoring_keyframe(
+        kf_list,
+        start_sec=0.0,
+        end_sec=30.0,
+        mb_pts=mb_pts,
+        mb_frame_scores=mb_scores,
+    )
+    assert best_idx == 2
+    assert best_t == 22.0
+    assert best_sc > 0.85
+
+
+def test_lean_vpg_cascade_top_k_above_24_returns_unique_videos_with_best_keyframe(tmp_path: Path) -> None:
+    import json
+    import faiss
+    from videntra.localization.vpg_transformer import CrossModalVPGTransformer, save_vpg_checkpoint
+    from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
+
+    rng = np.random.default_rng(77)
+    vpg_dir = tmp_path / "vpg"
+    mdl = CrossModalVPGTransformer(
+        backbone_dims={"pe_bigg": 8, "pe_l": 8, "sig400": 8},
+        d_model=16,
+        d_grid=16,
+        n_heads=2,
+        n_dec_layers=1,
+    )
+    save_vpg_checkpoint(mdl, vpg_dir / "vpg_transformer_s42.pt")
+
+    n_vids = 30
+    n_f = 12
+    mb_48 = tmp_path / "mb_48"
+    mb_48.mkdir(parents=True, exist_ok=True)
+    clauses = ["man plays guitar", "man stands up"]
+    (mb_48 / "text_vocab.json").write_text(
+        json.dumps([{"text_id": f"t_{i}", "text": t} for i, t in enumerate(clauses)]),
+        encoding="utf-8",
+    )
+    t_vec = _norm((2, 8), seed=5)
+    f_arr = _norm((n_vids * n_f, 8), seed=6)
+    vids = [f"v_{i:02d}" for i in range(n_vids)]
+    np.savez(
+        mb_48 / "shard_s000.npz",
+        video_item_ids=np.array([f"full::{v}" for v in vids]),
+        video_frame_counts=np.array([n_f] * n_vids, dtype=np.int32),
+        video_durations_sec=np.array([40.0] * n_vids, dtype=np.float32),
+        video_frame_ordinals=np.stack([np.arange(n_f, dtype=np.int32)] * n_vids),
+        video_frame_pts_sec=np.stack([np.linspace(1.0, 39.0, n_f, dtype=np.float32)] * n_vids),
+        text_ids=np.array(["t_0", "t_1"]),
+        pe_bigg_frames=f_arr,
+        pe_l_frames=f_arr,
+        sig400_frames=f_arr,
+        pe_bigg_texts=t_vec,
+        pe_l_texts=t_vec,
+        sig400_texts=t_vec,
+    )
+
+    pipe = UnifiedMultimodalSearchPipeline(
+        lazy_load=True,
+        rules_only=True,
+        device="cpu",
+        vlm_rerank_enabled=False,
+        enable_grounder_v2=True,
+        grounder_v2_dir=vpg_dir,
+        multibackbone_features_dir=mb_48,
+        lean_vpg_cascade=True,
+        fast_reranker_mode="training_free",
+    )
+    raw_768 = _norm((n_vids * 2, 768), seed=10)
+    aug_864 = np.zeros((n_vids * 2, 864), dtype=np.float32)
+    aug_864[:, :768] = raw_768
+    pipe.all_embeddings = raw_768
+    pipe.augmented_embeddings = aug_864
+    pipe.index = faiss.IndexFlatIP(768); pipe.index.add(raw_768)
+    pipe.aug_index = faiss.IndexFlatIP(864); pipe.aug_index.add(aug_864)
+    pipe.keyframe_map = {}
+    pipe.video_keyframes = {}
+    pipe.video_durations = {v: 40.0 for v in vids}
+    for vi, v in enumerate(vids):
+        kfs = []
+        for kj, pts_t in enumerate(np.linspace(1.0, 39.0, n_f).tolist()):
+            fid = vi * 2 + (kj % 2)
+            pipe.keyframe_map[fid] = {"video_id": v, "pts_time": float(pts_t), "source_frame_index": kj * 10}
+            kfs.append({"faiss_id": fid, "pts_time": float(pts_t), "source_frame_index": kj * 10})
+        pipe.video_keyframes[v] = kfs
+    pipe.encode_texts = lambda texts, **kw: np.tile(raw_768[0:1], (len(texts), 1))  # type: ignore[method-assign]
+
+    res = pipe.search_with_metadata(snapshot_id="s100", query="man plays guitar. man stands up.", top_k=30, mode="accurate")
+    out_vids = [m.video_id for m in res["moments"]]
+    assert len(out_vids) == 30
+    assert len(set(out_vids)) == 30
+    assert all(m.representative_original_frame_index >= 0 for m in res["moments"])
