@@ -320,7 +320,10 @@ def handle_search(args):
     resolved_device = resolve_device(getattr(args, "device", None), default="auto")
 
     if args.backend == "unified":
-        from .retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
+        from .retrieval.pipeline_factory import (
+            build_unified_pipeline,
+            resolve_unified_pipeline_config,
+        )
         db_path = resolve_env_db_path(args.db_path)
         faiss_path = resolve_env_faiss_path(args.faiss_path)
         model_path = args.model_path or os.environ.get("VIDENTRA_MODEL_DIR") or "models/siglip2"
@@ -334,16 +337,23 @@ def handle_search(args):
             search_warnings.append("Relation verifier was not requested.")
         elif args.mode != "accurate" and verify_relations:
             search_warnings.append("Relation verifier requires accurate mode and was not run.")
-        with UnifiedMultimodalSearchPipeline(db_path=db_path, faiss_path=faiss_path,
-                                             model_dir=model_path, device=resolved_device,
-                                             use_disk_cache=False) as pipeline:
-            response = pipeline.search_with_metadata(snapshot_id=args.snapshot_id,
-                                                     verify_relations=run_verifier,
-                                                     query=args.query,
-                                                     top_k=args.top_k, mode=args.mode,
-                                                     ranking_mode=args.ranking_mode)
-            moments = response["moments"]
-            assessments = response.get("relation_assessments", [])
+        cfg = resolve_unified_pipeline_config(args, resolved_device)
+        pipeline, online_mb_enc, _ = build_unified_pipeline(cfg)
+        try:
+            with pipeline:
+                response = pipeline.search_with_metadata(
+                    snapshot_id=args.snapshot_id,
+                    verify_relations=run_verifier,
+                    query=args.query,
+                    top_k=args.top_k,
+                    mode=args.mode,
+                    ranking_mode=args.ranking_mode,
+                )
+                moments = response["moments"]
+                assessments = response.get("relation_assessments", [])
+        finally:
+            if online_mb_enc is not None and hasattr(online_mb_enc, "unload"):
+                online_mb_enc.unload()
     else:
         from .retrieval.visual import VisualRetrievalEngine
         if args.index_dir is None:
@@ -385,197 +395,30 @@ def handle_search(args):
 
 
 def _resolve_unified_serve_runtime(args, resolved_device: str) -> dict[str, object]:
-    """Resolve hardware-aware unified serve configuration (co-resident LLM + VLM vs fallback)."""
-    from .query.llm import LocalSmallLLMBackend
+    """Resolve hardware-aware unified runtime configuration via `pipeline_factory`."""
+    from .retrieval.pipeline_factory import resolve_unified_runtime
 
-    preload_all = bool(getattr(args, "preload_all", True))
-    llm_quant = str(getattr(args, "llm_quant", "auto") or "auto")
-    rules_only_arg = getattr(args, "rules_only", None)
-    vlm_arg = getattr(args, "vlm_rerank", None)
-    fr_arg = getattr(args, "fast_reranker", None)
-    tr_arg = getattr(args, "translator", None)
-
-    cuda_ok = False
-    total_vram_gb = 0.0
-    if resolved_device == "cuda":
-        try:
-            import torch  # type: ignore
-
-            cuda_ok = bool(torch.cuda.is_available())
-            if cuda_ok:
-                total_vram_gb = float(torch.cuda.get_device_properties(0).total_memory) / (1024.0 ** 3)
-        except Exception:
-            cuda_ok = False
-
-    has_local_llm = LocalSmallLLMBackend(enabled=True, quant=llm_quant)._discover_model_path() is not None
-    has_lgbm_fr = Path("work/activitynet_videocomp_20261124/fast_rerankers/lgbm_lambdarank.txt").is_file()
-    has_opus_tr = Path("models/translation/opus-mt-vi-en/config.json").is_file()
-
-    if rules_only_arg is not None:
-        enable_llm = not bool(rules_only_arg)
-    else:
-        enable_llm = bool(preload_all and cuda_ok and has_local_llm)
-
-    if vlm_arg is not None:
-        enable_vlm = bool(vlm_arg)
-    else:
-        enable_vlm = False
-
-    if fr_arg is not None:
-        fast_reranker_mode = str(fr_arg).strip().lower()
-    else:
-        fast_reranker_mode = "lgbm_lambdarank" if has_lgbm_fr else "training_free"
-
-    if tr_arg is not None:
-        translator_backend = str(tr_arg).strip().lower()
-    elif enable_llm:
-        translator_backend = "qwen_llm"
-    else:
-        translator_backend = "opus_mt" if has_opus_tr else "off"
-
-    text_enc_device = "cpu" if (cuda_ok and enable_llm and enable_vlm and total_vram_gb <= 8.5) else resolved_device
-    sig400_device = resolved_device if (cuda_ok and total_vram_gb >= 5.5) else "cpu"
-    return {
-        "preload_all": preload_all,
-        "llm_quant": llm_quant,
-        "cuda_ok": cuda_ok,
-        "total_vram_gb": total_vram_gb,
-        "enable_llm": enable_llm,
-        "enable_vlm": enable_vlm,
-        "fast_reranker_mode": fast_reranker_mode,
-        "translator_backend": translator_backend,
-        "rules_only": not enable_llm,
-        "text_enc_device": text_enc_device,
-        "sig400_device": sig400_device,
-    }
+    return resolve_unified_runtime(args, resolved_device)
 
 
 def _resolve_default_grounder_dir(
     base_dir: Path = Path("work/activitynet_videocomp_20261124"),
 ) -> Path | None:
-    """Resolve the default VPG grounder directory, preferring vpg_sota_v4/rl for highest accuracy."""
-    for candidate in (
-        base_dir / "vpg_sota_v4" / "rl",
-        base_dir / "vpg_sota_v3_span2d",
-        base_dir / "vpg_sota_v3",
-    ):
-        if candidate.is_dir():
-            return candidate
-    return None
+    """Resolve the default VPG grounder directory via `pipeline_factory`."""
+    from .retrieval.pipeline_factory import resolve_default_grounder_dir
+
+    return resolve_default_grounder_dir(base_dir)
 
 
 def _build_unified_serve_pipeline(args, resolved_device: str, rt: dict[str, object]):
-    """Construct UnifiedMultimodalSearchPipeline and online encoder for unified serving."""
-    from .encoders.multibackbone_text import OnlineMultiBackboneTextEncoder, resolve_local_sig400_dir
-    from .query.llm import AdaptiveQueryDecomposer, LocalSmallLLMBackend
-    from .query.translator import VietnameseToEnglishTranslator
-    from .ranking.vlm_reranker import Qwen25VLReranker, VLMFusionConfig
-    from .retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
-
-    db_path = resolve_env_db_path(args.db_path)
-    faiss_path = resolve_env_faiss_path(args.faiss_path)
-    model_path = args.model_path or os.environ.get("VIDENTRA_MODEL_DIR") or "models/siglip2"
-
-    default_gdir = _resolve_default_grounder_dir()
-    default_mb48 = Path("work/activitynet_videocomp_20261124/features/tune")
-    default_mb128 = Path("work/activitynet_videocomp_20261124/features/tune_dense128")
-    grounder_dir = args.grounder_dir if getattr(args, "grounder_dir", None) is not None else default_gdir
-    mb48_dir = args.multibackbone_features_dir if getattr(args, "multibackbone_features_dir", None) is not None else (default_mb48 if default_mb48.is_dir() else None)
-    mb128_dir = args.multibackbone_dense128_dir if getattr(args, "multibackbone_dense128_dir", None) is not None else (default_mb128 if default_mb128.is_dir() else None)
-    lean_arg = getattr(args, "lean_vpg_cascade", None)
-    lean_flag = bool(lean_arg) if lean_arg is not None else bool(grounder_dir is not None and mb48_dir is not None)
-    c2f_arg = getattr(args, "coarse_to_fine_top_k", None)
-    c2f_k = int(c2f_arg) if c2f_arg is not None else (5 if (lean_flag and mb128_dir is not None) else 0)
-    s2d_arg = getattr(args, "span2d_mode", None)
-    span2d_mode = str(s2d_arg) if s2d_arg is not None else ("gated" if (grounder_dir is not None and "span2d" in str(grounder_dir).lower()) else "off")
-    span2d_gain_thresh = float(getattr(args, "span2d_gain_thresh", 0.2))
-    span2d_blend = float(getattr(args, "span2d_blend", 1.0))
-    c2f_fusion_flag = bool(getattr(args, "c2f_multiscale_fusion", False))
-    vlm_refine_flag = bool(getattr(args, "vlm_refine_weakest", False))
-
-    text_enc_device = str(rt["text_enc_device"])
-    sig400_device = str(rt.get("sig400_device", text_enc_device))
-    online_mb_enc = (
-        OnlineMultiBackboneTextEncoder(device=sig400_device)
-        if (lean_flag and resolve_local_sig400_dir() is not None)
-        else None
+    """Construct UnifiedMultimodalSearchPipeline and online encoder via `pipeline_factory`."""
+    from .retrieval.pipeline_factory import (
+        build_unified_pipeline,
+        resolve_unified_pipeline_config,
     )
 
-    if bool(rt["enable_llm"]):
-        llm_backend = LocalSmallLLMBackend(
-            enabled=True,
-            quant=str(rt["llm_quant"]),
-            deadline_ms=4500 if bool(rt["cuda_ok"]) else 8000,
-            max_new_tokens=96,
-            prompt_version="event-chunk-aligned-v2",
-        )
-        query_decomposer = AdaptiveQueryDecomposer(
-            llm_backend=llm_backend,
-            rules_only=False,
-            enable_disk_cache=False,
-            prompt_version="event-chunk-aligned-v2",
-            fast_sentence_bypass=True,
-        )
-        decomp_kwargs: dict[str, object] = {"query_decomposer": query_decomposer}
-    else:
-        decomp_kwargs = {"rules_only": True}
-
-    enable_vlm = bool(rt["enable_vlm"])
-    vlm_reranker = Qwen25VLReranker(
-        enabled=enable_vlm,
-        quant="nf4_4bit",
-        device=resolved_device,
-        fusion_config=VLMFusionConfig(margin_gate=0.32, top_k_rerank=3),
-        tile_size=(160, 120),
-        min_pixels=128 * 28 * 28,
-        max_pixels=256 * 28 * 28,
-        attn_implementation="sdpa",
-        storyboard_workers=4,
-    )
-
-    translator_bk = str(rt.get("translator_backend") or "off")
-    shared_tr_llm = (
-        query_decomposer.llm_backend
-        if (translator_bk == "qwen_llm" and "query_decomposer" in locals() and getattr(query_decomposer, "llm_backend", None) is not None)
-        else None
-    )
-    translator_obj = (
-        VietnameseToEnglishTranslator(
-            backend=translator_bk,
-            device=resolved_device,
-            shared_llm_backend=shared_tr_llm,
-        )
-        if translator_bk != "off"
-        else None
-    )
-
-    pipeline = UnifiedMultimodalSearchPipeline(
-        db_path=db_path,
-        faiss_path=faiss_path,
-        model_dir=model_path,
-        device=resolved_device,
-        text_encoder_device=text_enc_device,
-        use_disk_cache=False,
-        vlm_reranker=vlm_reranker,
-        translator=translator_obj,
-        fast_reranker_mode=str(rt.get("fast_reranker_mode") or "lgbm_lambdarank"),
-        **decomp_kwargs,
-        enable_grounder_v2=bool(grounder_dir is not None),
-        grounder_v2_dir=grounder_dir,
-        multibackbone_features_dir=mb48_dir,
-        multibackbone_dense128_dir=mb128_dir,
-        lean_vpg_cascade=lean_flag,
-        coarse_to_fine_top_k=c2f_k,
-        c2f_multiscale_fusion=c2f_fusion_flag,
-        span2d_mode=span2d_mode,
-        span2d_gain_thresh=span2d_gain_thresh,
-        span2d_blend=span2d_blend,
-        vlm_refine_weakest=vlm_refine_flag,
-        online_mb_text_encoder=online_mb_enc,
-        grounder_vpg_rerank_weight=0.35 if lean_flag else 0.0,
-        grounder_vpg_alpha=0.25 if lean_flag else 0.25,
-    )
-    return pipeline, online_mb_enc, lean_flag
+    cfg = resolve_unified_pipeline_config(args, resolved_device, rt=rt)
+    return build_unified_pipeline(cfg)
 
 
 def handle_serve(args):
@@ -959,6 +802,59 @@ def handle_dataset(args):
     raise ValueError(f"Unknown dataset action: {args.action}")
 
 
+def _add_unified_runtime_args(subparser: argparse.ArgumentParser) -> None:
+    """Attach shared unified-pipeline flags to both `search` and `serve` subcommands."""
+    subparser.add_argument("--grounder-dir", type=Path, default=None)
+    subparser.add_argument("--multibackbone-features-dir", type=Path, default=None)
+    subparser.add_argument("--multibackbone-dense128-dir", type=Path, default=None)
+    subparser.add_argument("--lean-vpg-cascade", action=argparse.BooleanOptionalAction, default=None)
+    subparser.add_argument("--coarse-to-fine-top-k", type=int, default=None)
+    subparser.add_argument("--c2f-multiscale-fusion", action="store_true", default=False)
+    subparser.add_argument("--span2d-mode", type=str, default=None, choices=("off", "gated", "dp"))
+    subparser.add_argument("--span2d-gain-thresh", type=float, default=0.2)
+    subparser.add_argument("--span2d-blend", type=float, default=1.0)
+    subparser.add_argument("--vlm-refine-weakest", action="store_true", default=False)
+    subparser.add_argument(
+        "--rules-only",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Force rules-only query parsing (--rules-only) or enable LLM chunker (--no-rules-only); default auto-enables LLM during --preload-all on CUDA",
+    )
+    subparser.add_argument(
+        "--preload-all",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Start HTTP server immediately with loading screen and preload LLM Chunker + VLM Reranker in background",
+    )
+    subparser.add_argument(
+        "--vlm-rerank",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable optional Qwen2.5-VL reranker (default False; VLM-free Fast Reranker is used by default)",
+    )
+    subparser.add_argument(
+        "--fast-reranker",
+        type=str,
+        default=None,
+        choices=("lgbm_lambdarank", "training_free", "off"),
+        help="VLM-free fast reranker mode (default lgbm_lambdarank when trained checkpoint exists)",
+    )
+    subparser.add_argument(
+        "--translator",
+        type=str,
+        default=None,
+        choices=("opus_mt", "vinai_v2", "qwen_llm", "off"),
+        help="Vietnamese-to-English query translator backend (default opus_mt Apache-2.0)",
+    )
+    subparser.add_argument(
+        "--llm-quant",
+        type=str,
+        default="auto",
+        choices=("auto", "nf4_4bit", "fp16"),
+        help="Quantization mode for Query Chunker LLM (auto uses 4-bit NF4 on <=8.5 GiB CUDA)",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build top-level CLI argument parser."""
     parser = argparse.ArgumentParser(prog="videntra")
@@ -1052,6 +948,7 @@ def build_parser() -> argparse.ArgumentParser:
     search_parser.add_argument("--verify-relations", action="store_true", default=False,
                                help="Attach relation graph verification to unified search results (accurate mode)")
     search_parser.add_argument("--output", type=Path, default=None)
+    _add_unified_runtime_args(search_parser)
 
     # evaluate
     eval_parser = subs.add_parser("evaluate")
@@ -1079,55 +976,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve_parser.add_argument("--mock", action="store_true", default=False)
     serve_parser.add_argument("--snapshot-id", type=str, default="corpus_current")
-    serve_parser.add_argument("--grounder-dir", type=Path, default=None)
-    serve_parser.add_argument("--multibackbone-features-dir", type=Path, default=None)
-    serve_parser.add_argument("--multibackbone-dense128-dir", type=Path, default=None)
-    serve_parser.add_argument("--lean-vpg-cascade", action=argparse.BooleanOptionalAction, default=None)
-    serve_parser.add_argument("--coarse-to-fine-top-k", type=int, default=None)
-    serve_parser.add_argument("--c2f-multiscale-fusion", action="store_true", default=False)
-    serve_parser.add_argument("--span2d-mode", type=str, default=None, choices=("off", "gated", "dp"))
-    serve_parser.add_argument("--span2d-gain-thresh", type=float, default=0.2)
-    serve_parser.add_argument("--span2d-blend", type=float, default=1.0)
-    serve_parser.add_argument("--vlm-refine-weakest", action="store_true", default=False)
-    serve_parser.add_argument(
-        "--rules-only",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Force rules-only query parsing (--rules-only) or enable LLM chunker (--no-rules-only); default auto-enables LLM during --preload-all on CUDA",
-    )
-    serve_parser.add_argument(
-        "--preload-all",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Start HTTP server immediately with loading screen and preload LLM Chunker + VLM Reranker in background",
-    )
-    serve_parser.add_argument(
-        "--vlm-rerank",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Enable optional Qwen2.5-VL reranker (default False; VLM-free Fast Reranker is used by default)",
-    )
-    serve_parser.add_argument(
-        "--fast-reranker",
-        type=str,
-        default=None,
-        choices=("lgbm_lambdarank", "training_free", "off"),
-        help="VLM-free fast reranker mode (default lgbm_lambdarank when trained checkpoint exists)",
-    )
-    serve_parser.add_argument(
-        "--translator",
-        type=str,
-        default=None,
-        choices=("opus_mt", "vinai_v2", "qwen_llm", "off"),
-        help="Vietnamese-to-English query translator backend (default opus_mt Apache-2.0)",
-    )
-    serve_parser.add_argument(
-        "--llm-quant",
-        type=str,
-        default="auto",
-        choices=("auto", "nf4_4bit", "fp16"),
-        help="Quantization mode for Query Chunker LLM (auto uses 4-bit NF4 on <=8.5 GiB CUDA)",
-    )
+    _add_unified_runtime_args(serve_parser)
 
     # evidence
     evidence_parser = subs.add_parser("evidence").add_subparsers(dest="action", required=True)
