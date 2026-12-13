@@ -11,13 +11,20 @@ import uuid
 
 from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from videntra.query.rules import RuleBasedQueryParser
 from videntra.query.schemas import QueryGraph
 from videntra.retrieval.branches import VisualBranch, OCRBranch, ASRBranch
 from videntra.retrieval.fusion import MultimodalMomentFusion
 from videntra.ranking.ranker import RelationAwareRanker
+
+
+def _validate_non_blank_text(value: str, field_name: str) -> str:
+    """Reject empty or whitespace-only inputs while preserving valid query text verbatim."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must contain at least one non-whitespace character")
+    return value
 
 
 class SearchRequest(BaseModel):
@@ -33,6 +40,11 @@ class SearchRequest(BaseModel):
     diversity_lambda: float | None = Field(default=None, ge=0.0, le=1.0, description="Optional MMR diversity lambda")
     translate_vi: bool = Field(default=True, description="Automatically translate Vietnamese queries to English")
 
+    @field_validator("query")
+    @classmethod
+    def _check_query_non_blank(cls, value: str) -> str:
+        return _validate_non_blank_text(value, "query")
+
 
 class RelevanceFeedbackRequest(BaseModel):
     query: str = Field(..., min_length=1, description="Original search query")
@@ -43,6 +55,11 @@ class RelevanceFeedbackRequest(BaseModel):
     top_k: int = Field(default=10, ge=1, le=200)
     diversity_lambda: float | None = Field(default=None, ge=0.0, le=1.0)
 
+    @field_validator("query")
+    @classmethod
+    def _check_query_non_blank(cls, value: str) -> str:
+        return _validate_non_blank_text(value, "query")
+
 
 class SimilarSearchRequest(BaseModel):
     video_id: str = Field(..., min_length=1, description="Reference video ID")
@@ -52,6 +69,11 @@ class SimilarSearchRequest(BaseModel):
     ranking_mode: Literal["moment", "diverse_video"] = Field(default="diverse_video")
     filters: dict[str, Any] = Field(default_factory=dict, description="Optional filters")
     exclude_self: bool = Field(default=False, description="Optionally exclude reference video")
+
+    @field_validator("video_id")
+    @classmethod
+    def _check_video_id_non_blank(cls, value: str) -> str:
+        return _validate_non_blank_text(value, "video_id")
 
 
 class SearchResponse(BaseModel):

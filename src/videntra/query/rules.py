@@ -318,7 +318,40 @@ _CLAUSE_NEGATION_RE = re.compile(
     r"\b(?:không|chưa|chẳng|đừng|chớ|without|not|no|never|didn't|doesn't|don't|cannot|can't|won't|isn't|aren't)\b",
     re.IGNORECASE,
 )
-_QUOTED_TEXT_RE = re.compile(r'["\'][^"\']*["\']')
+_QUOTED_TEXT_RE = re.compile(r'"[^"]*"|“[^”]*”|„[^“”]*“|«[^»]*»|(?<!\w)\'[^\']*\'(?!\w)')
+_QUOTED_LITERAL_RE = re.compile(
+    r'("[^"\n]+"|“[^”\n]+”|„[^“”\n]+“|«[^»\n]+»|(?<!\w)\'[^\'\n]+\'(?!\w))'
+)
+
+
+def _mask_quoted_literals(text: str) -> tuple[str, dict[str, str]]:
+    """Replace quoted literals with opaque placeholders so temporal/clause splitters never inspect quote contents."""
+    mapping: dict[str, str] = {}
+    if not text:
+        return text, mapping
+
+    def _repl(match: re.Match[str]) -> str:
+        idx = len(mapping)
+        token = f"VIDENTRAQUOTED{idx}X"
+        while token in text:
+            idx += 1
+            token = f"VIDENTRAQUOTED{idx}X"
+        mapping[token] = match.group(0)
+        return token
+
+    masked = _QUOTED_LITERAL_RE.sub(_repl, text)
+    return masked, mapping
+
+
+def _unmask_quoted_literals(text: str, mapping: dict[str, str]) -> str:
+    """Restore masked quoted literals back into a clause fragment."""
+    if not mapping or not text:
+        return text
+    out = text
+    for token, literal in mapping.items():
+        if token in out:
+            out = out.replace(token, literal)
+    return out
 
 
 def _find_source_span(candidate: str, original_query: str) -> str:
@@ -440,10 +473,11 @@ def split_event_clauses_with_relations(
     if not raw:
         return [], []
 
+    masked_raw, quote_map = _mask_quoted_literals(raw)
     raw_norm = raw.strip().strip(".,;:!?").strip()
-    sentence_parts = [s.strip() for s in _SENTENCE_SPLIT_RE.split(raw) if s.strip()]
+    sentence_parts = [s.strip() for s in _SENTENCE_SPLIT_RE.split(masked_raw) if s.strip()]
     if not sentence_parts:
-        sentence_parts = [raw]
+        sentence_parts = [masked_raw]
 
     ordered_pairs: list[tuple[str, str]] = []
     first_subject = ""
@@ -466,31 +500,35 @@ def split_event_clauses_with_relations(
             ordered_pairs.append((frag, "start" if s_idx == 0 else frag_rel))
     else:
         for sent in sentence_parts:
-            sent_clean, sent_rel = _normalize_clause_fragment(sent)
-            if not sent_clean:
+            sent_trimmed = sent.strip().strip(".,;:!?").strip()
+            if not sent_trimmed:
                 continue
 
-            if _LEADING_AFTER_RE.match(sent_clean):
-                rest_after = _LEADING_AFTER_RE.sub("", sent_clean, count=1).strip()
+            if _LEADING_AFTER_RE.match(sent_trimmed):
+                rest_after = _LEADING_AFTER_RE.sub("", sent_trimmed, count=1).strip()
                 if "," in rest_after:
                     first_b, second_a = [p.strip() for p in rest_after.split(",", 1)]
-                    b_pairs = _split_forward_tokens(first_b, sent_rel)
+                    b_pairs = _split_forward_tokens(first_b, "before")
                     a_pairs = _split_forward_tokens(second_a, "before")
                     if b_pairs and a_pairs:
                         ordered_pairs.extend(b_pairs)
                         ordered_pairs.extend(a_pairs)
                         continue
 
-            if _LEADING_BEFORE_RE.match(sent_clean):
-                rest_before = _LEADING_BEFORE_RE.sub("", sent_clean, count=1).strip()
+            if _LEADING_BEFORE_RE.match(sent_trimmed):
+                rest_before = _LEADING_BEFORE_RE.sub("", sent_trimmed, count=1).strip()
                 if "," in rest_before:
                     later_a, earlier_b = [p.strip() for p in rest_before.split(",", 1)]
-                    b_pairs = _split_forward_tokens(earlier_b, sent_rel)
+                    b_pairs = _split_forward_tokens(earlier_b, "before")
                     a_pairs = _split_forward_tokens(later_a, "before")
                     if b_pairs and a_pairs:
                         ordered_pairs.extend(b_pairs)
                         ordered_pairs.extend(a_pairs)
                         continue
+
+            sent_clean, sent_rel = _normalize_clause_fragment(sent_trimmed)
+            if not sent_clean:
+                continue
 
             if _AFTER_SPLIT_RE.search(sent_clean):
                 sub_parts = _AFTER_SPLIT_RE.split(sent_clean, maxsplit=1)
@@ -524,7 +562,8 @@ def split_event_clauses_with_relations(
                 ordered_pairs.append((frag, eff_rel))
 
     deduped: list[tuple[str, str]] = []
-    for txt, rel in ordered_pairs:
+    for raw_txt, rel in ordered_pairs:
+        txt = _unmask_quoted_literals(raw_txt, quote_map)
         if txt.lower() == raw_norm.lower() and len(ordered_pairs) > 1:
             continue
         if deduped and deduped[-1][0].lower() == txt.lower():
@@ -787,17 +826,17 @@ class RuleBasedQueryParser:
             return e_id
 
         # Polarity detection
-        # Quoted content is evidence text, not a negation operator in the query.
-        query_without_quotes = re.sub(r'(["\'])(.*?)\1', lambda m: " " * len(m.group(0)), raw_query)
+        # Quoted content is evidence text, not a negation/temporal operator in the query.
+        query_without_quotes = _QUOTED_LITERAL_RE.sub(lambda m: " " * len(m.group(0)), raw_query)
         neg_m = re.search(r'\b(không|chưa|không có|not|no|without|never)\b', query_without_quotes, re.IGNORECASE)
         default_polarity = "negative" if neg_m else "positive"
 
         # 1. OCR text literal extraction
-        quote_m = re.search(r'["\']([^"\']+)["\']', raw_query)
+        quote_m = _QUOTED_LITERAL_RE.search(raw_query)
         ocr_entity_id = None
         if quote_m:
             full_span = quote_m.group(0)
-            val = quote_m.group(1)
+            val = full_span[1:-1]
             ocr_entity_id = add_entity("sign", "text_region", full_span)
             predicates.append(
                 Predicate(
@@ -1018,7 +1057,7 @@ class RuleBasedQueryParser:
         # 7. Temporal ordering (canonicalized to operator="before")
         temp_m = re.search(
             r'\b(sau khi|after|trước khi|before|sau đó|rồi|and then|then)\b',
-            raw_query,
+            query_without_quotes,
             re.IGNORECASE,
         )
         if temp_m:
