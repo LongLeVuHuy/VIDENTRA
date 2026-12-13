@@ -926,6 +926,49 @@ def compute_asymmetric_duration_loss(
     return (pen * short_w).mean()
 
 
+def compute_center_regression_loss(
+    pred_spans: torch.Tensor,
+    gt_spans: torch.Tensor,
+    *,
+    min_gt_dur: float = 0.05,
+    beta: float = 0.05,
+) -> torch.Tensor:
+    """Inverse-duration-weighted center SmoothL1 loss targeting displaced short/middle events."""
+    cp = 0.5 * (pred_spans[..., 0].float() + pred_spans[..., 1].float())
+    cg = 0.5 * (gt_spans[..., 0].float() + gt_spans[..., 1].float())
+    dur_g = torch.clamp(gt_spans[..., 1].float() - gt_spans[..., 0].float(), min=float(min_gt_dur))
+    inv_w = 1.0 / dur_g
+    inv_w = inv_w / torch.clamp(inv_w.mean(dim=-1, keepdim=True), min=1e-6)
+    err = F.smooth_l1_loss(cp, cg, reduction="none", beta=float(beta))
+    return (err * inv_w).mean()
+
+
+def compute_short_event_boundary_iou_loss(
+    pred_spans: torch.Tensor,
+    gt_spans: torch.Tensor,
+    *,
+    min_gt_dur: float = 0.05,
+    tau: float = 6.0,
+) -> torch.Tensor:
+    """Inverse-duration-weighted 1D-GIoU loss combined with smooth-min chain quality surrogate."""
+    ps, pe = pred_spans[..., 0].float(), pred_spans[..., 1].float()
+    gs, ge = gt_spans[..., 0].float(), gt_spans[..., 1].float()
+    inter = torch.clamp(torch.minimum(pe, ge) - torch.maximum(ps, gs), min=0.0)
+    dur_p = torch.clamp(pe - ps, min=1e-6)
+    dur_g = torch.clamp(ge - gs, min=1e-6)
+    union = torch.clamp(dur_p + dur_g - inter, min=1e-6)
+    iou = inter / union
+    enclosing = torch.clamp(torch.maximum(pe, ge) - torch.minimum(ps, gs), min=1e-6)
+    giou = iou - (enclosing - union) / enclosing
+    deficit = 1.0 - giou
+
+    inv_w = 1.0 / torch.clamp(dur_g, min=float(min_gt_dur))
+    inv_w = inv_w / torch.clamp(inv_w.mean(dim=-1, keepdim=True), min=1e-6)
+    weighted_mean = (deficit * inv_w).mean()
+    soft_worst = (torch.logsumexp(float(tau) * deficit, dim=-1) / float(tau)).mean()
+    return 0.65 * weighted_mean + 0.35 * soft_worst
+
+
 def compute_order_margin_loss(
     pred_spans: torch.Tensor,
     gt_spans: torch.Tensor,
@@ -1846,6 +1889,8 @@ class JointVPGTransformerGrounder:
         self.last_boundary_precision: float = 0.0
         self.last_seed_consensus: np.ndarray | None = None
         self.last_batch_seed_consensus: list[np.ndarray] = []
+        self.last_event_signals: dict[str, np.ndarray] | None = None
+        self.last_batch_event_signals: list[dict[str, np.ndarray]] = []
 
     @classmethod
     def from_dir(
@@ -2122,6 +2167,7 @@ class JointVPGTransformerGrounder:
         results: list[tuple[EventChainLocalizationResult, float, float] | None] = [None] * len(items)
         batch_cons_out: list[np.ndarray | None] = [None] * len(items)
         batch_extra_out: list[dict[str, float] | None] = [None] * len(items)
+        batch_event_sigs_out: list[dict[str, np.ndarray] | None] = [None] * len(items)
         n_m = float(len(self.models))
 
         for (m_v, bb_sig), grp_idxs in groups.items():
@@ -2143,6 +2189,7 @@ class JointVPGTransformerGrounder:
                         if self.last_seed_consensus is not None
                         else np.ones((k_ev,), dtype=np.float64)
                     )
+                    batch_event_sigs_out[idx] = self.last_event_signals
                 continue
 
             b_sz = len(grp_idxs)
@@ -2172,6 +2219,9 @@ class JointVPGTransformerGrounder:
             clause_score_acc = np.zeros((b_sz, k_ev), dtype=np.float64)
             vid_score_acc = np.zeros((b_sz,), dtype=np.float64)
             prec_batch_acc = np.zeros((b_sz,), dtype=np.float64)
+            clause_bp_acc = np.zeros((b_sz, k_ev), dtype=np.float64)
+            p_start_acc = np.zeros((b_sz, k_ev, m_v), dtype=np.float64)
+            p_end_acc = np.zeros((b_sz, k_ev, m_v), dtype=np.float64)
             prec_acc = 0.0
 
             durs_arr = np.asarray(durs, dtype=np.float64)[:, None, None]
@@ -2199,6 +2249,12 @@ class JointVPGTransformerGrounder:
                     inside_prob_acc = pin if inside_prob_acc is None else (inside_prob_acc + pin)
                 clause_score_acc += torch.sigmoid(out["clause_match_logits"]).detach().cpu().numpy().astype(np.float64)
                 vid_score_acc += torch.sigmoid(out["video_match_logit"]).detach().cpu().numpy().astype(np.float64)
+                if "clause_boundary_precision" in out:
+                    clause_bp_acc += out["clause_boundary_precision"].detach().cpu().numpy().astype(np.float64)
+                if "p_start_global" in out:
+                    p_start_acc += out["p_start_global"].detach().cpu().numpy().astype(np.float64)
+                if "p_end_global" in out:
+                    p_end_acc += out["p_end_global"].detach().cpu().numpy().astype(np.float64)
                 if "boundary_precision" in out:
                     bp_vec = out["boundary_precision"].detach().cpu().numpy().astype(np.float64)
                     prec_batch_acc += bp_vec
@@ -2213,6 +2269,10 @@ class JointVPGTransformerGrounder:
             clause_scores_batch = clause_score_acc / n_m
             vid_scores_batch = vid_score_acc / n_m
             prec_batch = prec_batch_acc / n_m
+            clause_bp_batch = clause_bp_acc / n_m
+            p_start_batch = p_start_acc / n_m
+            p_end_batch = p_end_acc / n_m
+            seed_spans_stacked = np.stack(seed_spans_list, axis=0)  # (S, B, K, 2)
 
             for bi, idx in enumerate(grp_idxs):
                 it = items[idx]
@@ -2251,9 +2311,20 @@ class JointVPGTransformerGrounder:
                     "clause_min_match": float(np.min(c_sc_row)) if c_sc_row.size > 0 else 0.0,
                     "clause_std_match": float(np.std(c_sc_row)) if c_sc_row.size > 0 else 0.0,
                 }
+                batch_event_sigs_out[idx] = {
+                    "seed_spans": seed_spans_stacked[:, bi].copy(),
+                    "seed_consensus": cons_row.copy(),
+                    "clause_boundary_precision": clause_bp_batch[bi].copy(),
+                    "p_start_global": p_start_batch[bi].copy(),
+                    "p_end_global": p_end_batch[bi].copy(),
+                    "clause_scores": c_sc_row.copy(),
+                }
 
         self.last_batch_seed_consensus = [
             c if c is not None else np.ones((k_ev,), dtype=np.float64) for c in batch_cons_out
+        ]
+        self.last_batch_event_signals = [
+            e if e is not None else {} for e in batch_event_sigs_out
         ]
         self.last_batch_extra_signals = [
             e if e is not None else {
@@ -2322,6 +2393,9 @@ class JointVPGTransformerGrounder:
         ta_np: np.ndarray | None = None
         tb_np: np.ndarray | None = None
         clause_score_acc = np.zeros((k_ev,), dtype=np.float64)
+        clause_bp_acc = np.zeros((k_ev,), dtype=np.float64)
+        p_start_acc = np.zeros((k_ev, m_v), dtype=np.float64)
+        p_end_acc = np.zeros((k_ev, m_v), dtype=np.float64)
         vid_score_acc = 0.0
         prec_acc = 0.0
 
@@ -2348,6 +2422,12 @@ class JointVPGTransformerGrounder:
                 pin = torch.sigmoid(out["inside_logits"][0]).detach().cpu().numpy().astype(np.float64)
                 inside_prob_acc = pin if inside_prob_acc is None else (inside_prob_acc + pin)
             clause_score_acc += torch.sigmoid(out["clause_match_logits"][0]).detach().cpu().numpy().astype(np.float64)
+            if "clause_boundary_precision" in out:
+                clause_bp_acc += out["clause_boundary_precision"][0].detach().cpu().numpy().astype(np.float64)
+            if "p_start_global" in out and m_v > 0:
+                p_start_acc += out["p_start_global"][0].detach().cpu().numpy().astype(np.float64)
+            if "p_end_global" in out and m_v > 0:
+                p_end_acc += out["p_end_global"][0].detach().cpu().numpy().astype(np.float64)
             vid_score_acc += float(torch.sigmoid(out["video_match_logit"][0]).item())
             if "boundary_precision" in out:
                 prec_acc += float(out["boundary_precision"][0].item())
@@ -2355,6 +2435,14 @@ class JointVPGTransformerGrounder:
         n_m = float(len(self.models))
         self.last_boundary_precision = float(prec_acc / n_m)
         self.last_seed_consensus = compute_seed_consensus_scores(seed_spans_list)
+        self.last_event_signals = {
+            "seed_spans": np.stack(seed_spans_list, axis=0),
+            "seed_consensus": self.last_seed_consensus.copy(),
+            "clause_boundary_precision": clause_bp_acc / n_m,
+            "p_start_global": p_start_acc / n_m,
+            "p_end_global": p_end_acc / n_m,
+            "clause_scores": clause_score_acc / n_m,
+        }
         spans_sec = self._aggregate_seed_spans(seed_spans_list)
         inside_probs = (inside_prob_acc / n_m) if inside_prob_acc is not None else None
         t2d_probs = (t2d_prob_acc / n_m) if t2d_prob_acc is not None else None

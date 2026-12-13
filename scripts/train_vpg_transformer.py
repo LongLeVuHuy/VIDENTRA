@@ -48,7 +48,9 @@ from videntra.localization.vpg_transformer import (
     compute_1d_wasserstein_distance,
     compute_asymmetric_duration_loss,
     compute_attention_alignment_loss,
+    compute_center_regression_loss,
     compute_order_margin_loss,
+    compute_short_event_boundary_iou_loss,
     compute_temporal_wasserstein_reward,
     compute_worst_clause_chain_loss,
     enforce_monotonic_start_order,
@@ -388,6 +390,8 @@ def _train_single_seed(
     dur_w_over: float = 1.0,
     dur_w_under: float = 0.25,
     sharp_targets: bool = False,
+    center_loss_weight: float = 0.0,
+    short_iou_weight: float = 0.0,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     torch.manual_seed(seed)
@@ -501,6 +505,10 @@ def _train_single_seed(
                         pred, gt, w_over=float(dur_w_over), w_under=float(dur_w_under)
                     )
                     loss = loss + float(dur_loss_weight) * l_dur
+                if float(center_loss_weight) > 0.0:
+                    loss = loss + float(center_loss_weight) * compute_center_regression_loss(pred, gt)
+                if float(short_iou_weight) > 0.0:
+                    loss = loss + float(short_iou_weight) * compute_short_event_boundary_iou_loss(pred, gt)
 
                 for aux_sp in out["layer_spans"][:-1]:
                     a_f = aux_sp.float()
@@ -1366,6 +1374,8 @@ def main() -> None:
     parser.add_argument("--dur-loss-weight", type=float, default=0.0)
     parser.add_argument("--dur-w-over", type=float, default=1.0)
     parser.add_argument("--dur-w-under", type=float, default=0.25)
+    parser.add_argument("--center-loss-weight", type=float, default=0.0)
+    parser.add_argument("--short-iou-weight", type=float, default=0.0)
     parser.add_argument("--sharp-targets", action="store_true")
     parser.add_argument("--use-relation-prior", action="store_true")
     parser.add_argument("--use-motion-tokens", action="store_true")
@@ -1493,6 +1503,8 @@ def main() -> None:
                     dur_w_over=args.dur_w_over,
                     dur_w_under=args.dur_w_under,
                     sharp_targets=args.sharp_targets,
+                    center_loss_weight=args.center_loss_weight,
+                    short_iou_weight=args.short_iou_weight,
                 )
                 seed_reports.append(rep)
                 _free_cuda()

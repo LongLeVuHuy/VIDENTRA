@@ -88,6 +88,7 @@ class SearchResponse(BaseModel):
     timings: dict[str, Any]
     diagnostics: dict[str, Any] = Field(default_factory=dict)
     video_durations: dict[str, float] = Field(default_factory=dict)
+    evidence_assessment: dict[str, Any] | None = None
     next_cursor: str | None = None
     truncated: bool = False
     synthetic: bool | None = None
@@ -318,6 +319,35 @@ def _format_pipeline_search_payload(
     rel_assessments = search_result.get("relation_assessments") or []
     for result, assessment in zip(results, rel_assessments):
         result["relation_assessment"] = assessment
+    evidence_assessment = search_result.get("evidence_assessment")
+    if evidence_assessment is None:
+        from videntra.ranking.evidence_reliability import assess_search_evidence
+
+        top_sc = [float(r.get("ranking_score", 0.0)) for r in results]
+        raw_vis_map = diag_raw.get("top_raw_visual_scores") or {}
+        if isinstance(raw_vis_map, dict) and raw_vis_map:
+            raw_vis: list[float] | None = [
+                float(raw_vis_map.get(str(r.get("video_id", "")), r.get("ranking_score", 0.0)))
+                for r in results
+            ]
+        else:
+            raw_vis = [
+                float(getattr(m, "visual_score"))
+                for m in moments
+                if getattr(m, "visual_score", None) is not None
+            ] or None
+        top1_spans = results[0].get("event_spans", []) if results else []
+        ev_sc = [float(sp.get("score", 0.0)) for sp in top1_spans if isinstance(sp, dict)]
+        rel_st = str((rel_assessments[0] or {}).get("status", "unknown")) if rel_assessments else "unknown"
+        lex_boosted = set((diag_raw.get("lexical_lean") or {}).get("boosted_vids") or ())
+        top1_vid = str(results[0].get("video_id", "")) if results else ""
+        evidence_assessment = assess_search_evidence(
+            top_scores=top_sc,
+            raw_visual_scores=raw_vis,
+            event_scores=ev_sc,
+            lexical_hit_top1=(top1_vid in lex_boosted) if top1_vid else False,
+            relation_status=rel_st,
+        )
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
     sr_timings = dict(search_result.get("timings") or {})
     lock_wait_ms = float(sr_timings.get("lock_wait_ms", 0.0))
@@ -349,6 +379,7 @@ def _format_pipeline_search_payload(
         "timings": timings_out,
         "diagnostics": diag_summary,
         "video_durations": video_durations_out,
+        "evidence_assessment": evidence_assessment,
         "truncated": False,
         "synthetic": None,
     }

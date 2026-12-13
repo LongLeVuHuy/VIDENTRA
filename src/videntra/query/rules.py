@@ -296,22 +296,22 @@ class EventClause:
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|;")
 _AFTER_SPLIT_RE = re.compile(r"\b(?:after\s+(?!that\b|which\b)|sau\s+khi\b)", flags=re.IGNORECASE)
 _LEADING_AFTER_RE = re.compile(r"^(?:after\s+(?!that\b|which\b)|sau\s+khi\b)\s*", flags=re.IGNORECASE)
-_LEADING_BEFORE_RE = re.compile(r"^(?:before\s+(?!that\b)|trước\s+khi\b)\s*", flags=re.IGNORECASE)
+_LEADING_BEFORE_RE = re.compile(r"^(?:before\s+(?!that\b)|trước\s+khi\b|truoc\s+khi\b)\s*", flags=re.IGNORECASE)
 _SIMULTANEOUS_MARKER_RE = re.compile(
-    r"^(?:meanwhile|at\s+the\s+same\s+time|simultaneously|while|trong\s+khi|trong\s+lúc|khi\s+đang|cùng\s+lúc)\b[\s,:-]*",
+    r"^(?:meanwhile|at\s+the\s+same\s+time|simultaneously|while|trong\s+khi|trong\s+lúc|trong\s+luc|khi\s+đang|khi\s+dang|cùng\s+lúc|cung\s+luc)\b[\s,:-]*",
     flags=re.IGNORECASE,
 )
 _SEQUENTIAL_MARKER_RE = re.compile(
     r"^(?:and\s+leads\s+into|leading\s+into|followed\s+by|and\s+then|after\s+that|"
-    r"then|next|finally|before|afterward|afterwards|midway(?:\s+through)?|at\s+the\s+end|"
-    r"trước\s+khi|sau\s+đó|rồi\s+sau\s+đó|rồi|tiếp\s+theo|tiếp\s+đó|kế\s+tiếp|cuối\s+cùng|khi\s+kết\s+thúc|đầu\s+tiên)\b[\s,:-]*",
+    r"then|next(?!\s+to\b)|finally|before|afterward|afterwards|midway(?:\s+through)?|at\s+the\s+end|"
+    r"trước\s+khi|truoc\s+khi|sau\s+đó|sau\s+do|rồi\s+sau\s+đó|roi\s+sau\s+do|rồi|roi|tiếp\s+theo|tiep\s+theo|tiếp\s+đó|tiep\s+do|kế\s+tiếp|ke\s+tiep|cuối\s+cùng|cuoi\s+cung|khi\s+kết\s+thúc|đầu\s+tiên|dau\s+tien)\b[\s,:-]*",
     flags=re.IGNORECASE,
 )
 _FORWARD_SPLIT_RE = re.compile(
     r"(\b(?:and\s+leads\s+into|leading\s+into|followed\s+by|and\s+then|after\s+that|"
-    r"at\s+the\s+same\s+time|simultaneously|meanwhile|while|afterwards?|then|next|finally|"
-    r"before|midway(?:\s+through)?|at\s+the\s+end|trước\s+khi|sau\s+đó|rồi\s+sau\s+đó|"
-    r"rồi|tiếp\s+theo|tiếp\s+đó|kế\s+tiếp|cuối\s+cùng|khi\s+kết\s+thúc|trong\s+khi|trong\s+lúc|khi\s+đang|cùng\s+lúc|and(?=\s+\w+ing))\b)",
+    r"at\s+the\s+same\s+time|simultaneously|meanwhile|while|afterwards?|then|next(?!\s+to\b)|finally|"
+    r"before|midway(?:\s+through)?|at\s+the\s+end|trước\s+khi|truoc\s+khi|sau\s+đó|sau\s+do|rồi\s+sau\s+đó|roi\s+sau\s+do|"
+    r"rồi|roi|tiếp\s+theo|tiep\s+theo|tiếp\s+đó|tiep\s+do|kế\s+tiếp|ke\s+tiep|cuối\s+cùng|cuoi\s+cung|khi\s+kết\s+thúc|trong\s+khi|trong\s+lúc|trong\s+luc|khi\s+đang|khi\s+dang|cùng\s+lúc|cung\s+luc|and(?=\s+\w+ing))\b)",
     flags=re.IGNORECASE,
 )
 _CLAUSE_NEGATION_RE = re.compile(
