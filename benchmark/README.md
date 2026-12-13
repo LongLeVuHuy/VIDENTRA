@@ -4,6 +4,8 @@ Thư mục này lưu giữ các kết quả đo kiểm chính thức của hệ 
 
 ## Các Báo Cáo Hiện Hành
 
+[Kiểm toán 13/12/2026](../docs/audit/system_review_20261213.md) so sánh hai đường mã hóa trên cùng 200 câu Tune. Xem [receipt tổng hợp](system_audit_20261213.json), [10 ca API](system_smoke_20261213.json) và [mã tái lập](audit_tune.py).
+
 | Tệp | Trạng thái | Phạm vi đánh giá |
 | :--- | :--- | :--- |
 | [`activitynet_videocomp_benchmark_results.md`](activitynet_videocomp_benchmark_results.md) & [`.json`](activitynet_videocomp_benchmark_results.json) | `[Chính thức · Sealed Test]` | Kết quả Multi-Backbone (`PE-bigG` + `PE-L` + `SigLIP2-SO400M`) trên **ActivityNet Captions** (`200` queries) và **VideoComp** (`628` cặp) thuộc phân vùng niêm phong `Test` |

@@ -1,0 +1,151 @@
+[
+  {
+    "query": "",
+    "http": 422,
+    "count": 0,
+    "status": null,
+    "match": null,
+    "relation": null,
+    "clauses": [],
+    "source": null,
+    "warnings": null
+  },
+  {
+    "query": "   ",
+    "http": 500,
+    "count": 0,
+    "status": null,
+    "match": null,
+    "relation": null,
+    "clauses": [],
+    "source": null,
+    "warnings": null
+  },
+  {
+    "query": "The runner crosses the line then the runner drinks water.",
+    "http": 200,
+    "count": 5,
+    "status": "complete",
+    "match": "visual+lean_vpg+lgbm_lambdarank_1bb",
+    "relation": "unknown",
+    "clauses": [
+      "The runner crosses the line",
+      "the runner drinks water"
+    ],
+    "source": "online",
+    "warnings": [
+      "Snapshot provenance and frame timestamp mappings are not verified by this endpoint."
+    ]
+  },
+  {
+    "query": "Before the runner drinks water, the runner crosses the line.",
+    "http": 200,
+    "count": 5,
+    "status": "complete",
+    "match": "visual+lean_vpg+lgbm_lambdarank_1bb",
+    "relation": "unknown",
+    "clauses": [
+      "the runner drinks water",
+      "the runner crosses the line"
+    ],
+    "source": "online",
+    "warnings": [
+      "Snapshot provenance and frame timestamp mappings are not verified by this endpoint."
+    ]
+  },
+  {
+    "query": "The runner drinks water after the runner crosses the line.",
+    "http": 200,
+    "count": 5,
+    "status": "complete",
+    "match": "visual+lean_vpg+lgbm_lambdarank_1bb",
+    "relation": "unknown",
+    "clauses": [
+      "the runner crosses the line",
+      "The runner drinks water"
+    ],
+    "source": "online",
+    "warnings": [
+      "Snapshot provenance and frame timestamp mappings are not verified by this endpoint."
+    ]
+  },
+  {
+    "query": "A woman holds a sign reading \"BEFORE AND AFTER\" then she smiles.",
+    "http": 200,
+    "count": 5,
+    "status": "complete",
+    "match": "visual+lean_vpg+lgbm_lambdarank_1bb+asr",
+    "relation": "unknown",
+    "clauses": [
+      "A woman holds a sign reading \"",
+      "she smiles"
+    ],
+    "source": "online",
+    "warnings": [
+      "Snapshot provenance and frame timestamp mappings are not verified by this endpoint."
+    ]
+  },
+  {
+    "query": "A woman cuts carrots while a man washes rice.",
+    "http": 200,
+    "count": 5,
+    "status": "complete",
+    "match": "visual+lean_vpg+lgbm_lambdarank_1bb",
+    "relation": "unknown",
+    "clauses": [
+      "A woman cuts carrots",
+      "a man washes rice"
+    ],
+    "source": "online",
+    "warnings": [
+      "Snapshot provenance and frame timestamp mappings are not verified by this endpoint."
+    ]
+  },
+  {
+    "query": "A chef chops onions then he pours them into a glass bowl then he stirs the soup.",
+    "http": 200,
+    "count": 5,
+    "status": "complete",
+    "match": "visual+lean_vpg+lgbm_lambdarank_1bb+asr",
+    "relation": "unknown",
+    "clauses": [
+      "A chef chops onions",
+      "he pours them into a glass bowl",
+      "he stirs the soup"
+    ],
+    "source": "online",
+    "warnings": [
+      "Snapshot provenance and frame timestamp mappings are not verified by this endpoint."
+    ]
+  },
+  {
+    "query": "A purple penguin plays a crystal violin on the surface of Neptune.",
+    "http": 200,
+    "count": 5,
+    "status": "complete",
+    "match": "visual+lean_vpg+lgbm_lambdarank_1bb",
+    "relation": "unknown",
+    "clauses": [
+      "A purple penguin plays a crystal violin on the surface of Neptune."
+    ],
+    "source": "online",
+    "warnings": [
+      "Snapshot provenance and frame timestamp mappings are not verified by this endpoint."
+    ]
+  },
+  {
+    "query": "The exact text \"ZXQVIDENTRA82641\" appears on a scoreboard.",
+    "http": 200,
+    "count": 5,
+    "status": "complete",
+    "match": "visual+lean_vpg+lgbm_lambdarank_1bb+ocr",
+    "relation": "unknown",
+    "clauses": [
+      "The exact text \"ZXQVIDENTRA82641\" appears on a scoreboard."
+    ],
+    "source": "online",
+    "warnings": [
+      "Snapshot provenance and frame timestamp mappings are not verified by this endpoint."
+    ]
+  }
+]

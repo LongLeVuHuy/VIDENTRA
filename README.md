@@ -15,6 +15,8 @@
 
 </div>
 
+[Kiểm toán cục bộ 13/12/2026 · Tune 200 câu](docs/audit/system_review_20261213.md) · [Kết quả và CI](benchmark/system_audit_20261213.json) · [Ca thử API](benchmark/system_smoke_20261213.json)
+
 ---
 
 > **Điểm nhấn VIDENTRA (Kiến trúc Production Chốt — `Grounder v4 RL` + `LightGBM LambdaRank` + `Shared Qwen2.5-1.5B NF4 VI→EN`, VLM tắt mặc định):**

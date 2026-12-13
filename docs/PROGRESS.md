@@ -1,5 +1,11 @@
 # Tiến độ triển khai VIDENTRA
 
+## 13/12/2026 — Kiểm toán hệ thống, thử API và so sánh hai đường mã hóa
+
+- [Báo cáo](audit/system_review_20261213.md) · [Receipt](../benchmark/system_audit_20261213.json) · [Ca kiểm thử](../tests/test_system_audit.py). Chỉ chạy Tune 200 câu trên gallery 220 video, seed 20261213, grounder trên RTX 3060 Laptop, text encoder CPU. Không mở Valid-Confirm, Test hay fresh_test.
+- Tự chọn embedding đạt R@1 91,5%, Full-Chain 29%, Strict 8%. Buộc online đạt 90,5%, 27,5%, 7,5%. Chênh lệch Full-Chain +1,5 điểm phần trăm, CI95 [−2,0 – +5,5]. Cả hai đạt 0/33 với K≥6. Có 169/237 khoảng quá dài bị lệch tâm ở lượt tự chọn.
+- Doctor và dataset verify đạt. Full suite 812 passed, 7 xfailed, 4 warnings. Trong 28 ca mới, 7 lỗi được tái hiện bằng `--runxfail` thuộc rules, evaluator và API. Chưa sửa production. `pip check` còn cảnh báo metadata cho ONNX Runtime và VietOCR.
+
 ## 06/12/2026 — Kiểm Toán E2E 20 Truy Vấn Mới & Giải Quyết Toàn Bộ 7 Vấn Đề Tồn Đọng (`#1`–`#7`)
 
 - **Kiểm chứng & Sửa Triệt Để 7 Vấn Đề (`#1`–`#7`, Zero Leakage, TDD đầy đủ):**
