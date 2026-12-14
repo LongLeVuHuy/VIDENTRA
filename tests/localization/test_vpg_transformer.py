@@ -1301,3 +1301,54 @@ def test_refine_single_event_vpg_span_handles_needle_intro_spike_and_sustained_a
     s17, e17 = refine_single_event_vpg_span(30.0, 215.0, ts17, sc17, dur17)
     assert (e17 - s17) >= 130.0, f"Sustained Tai Chi truncated by 0.45 cap: ({s17}, {e17})"
 
+
+def test_strict_disjoint_order_loss_and_boundary_focal_loss() -> None:
+    """Wave 2A TDD: strict disjoint order loss skips simultaneous/GT-overlap pairs, focal loss peaks on GT boundaries."""
+    from videntra.localization.vpg_transformer import (
+        compute_boundary_focal_distribution_loss,
+        compute_strict_disjoint_order_loss,
+    )
+
+    gt = torch.tensor([[[0.10, 0.30], [0.35, 0.60], [0.65, 0.90]]], dtype=torch.float32)
+    # Disjoint predictions -> zero strict loss
+    pred_ok = torch.tensor([[[0.10, 0.30], [0.32, 0.58], [0.60, 0.88]]], dtype=torch.float32, requires_grad=True)
+    l_ok = compute_strict_disjoint_order_loss(pred_ok, gt)
+    assert pytest.approx(float(l_ok.item()), abs=1e-6) == 0.0
+
+    # Overlapping predictions where GT is disjoint -> positive differentiable penalty
+    pred_ov = torch.tensor([[[0.10, 0.45], [0.30, 0.60], [0.55, 0.90]]], dtype=torch.float32, requires_grad=True)
+    l_ov = compute_strict_disjoint_order_loss(pred_ov, gt)
+    assert float(l_ov.item()) > 0.0
+    l_ov.backward()
+    assert pred_ov.grad is not None and torch.isfinite(pred_ov.grad).all()
+    assert float(pred_ov.grad.abs().sum().item()) > 0.0
+
+    # Simultaneous rel_ids == 2 must NEVER be penalized for overlapping
+    rel_sim = torch.tensor([[0, 2, 0]], dtype=torch.long)
+    gt_sim = torch.tensor([[[0.10, 0.50], [0.20, 0.60], [0.65, 0.90]]], dtype=torch.float32)
+    pred_sim_ov = torch.tensor([[[0.10, 0.45], [0.25, 0.60], [0.65, 0.90]]], dtype=torch.float32)
+    assert pytest.approx(float(compute_strict_disjoint_order_loss(pred_sim_ov, gt_sim, rel_ids=rel_sim).item()), abs=1e-6) == 0.0
+
+    # Boundary focal distribution loss
+    tau = torch.linspace(0.0, 1.0, 64, dtype=torch.float32).unsqueeze(0)
+    gt_b = torch.tensor([[[0.20, 0.40], [0.60, 0.80]]], dtype=torch.float32)
+    q_s_good = torch.exp(-0.5 * ((tau.unsqueeze(1) - gt_b[:, :, 0:1]) / 0.03) ** 2)
+    q_s_good = q_s_good / q_s_good.sum(dim=-1, keepdim=True)
+    q_e_good = torch.exp(-0.5 * ((tau.unsqueeze(1) - gt_b[:, :, 1:2]) / 0.03) ** 2)
+    q_e_good = q_e_good / q_e_good.sum(dim=-1, keepdim=True)
+
+    # Shifted (bad) boundary predictions
+    p_s_bad = torch.exp(-0.5 * ((tau.unsqueeze(1) - (gt_b[:, :, 0:1] + 0.18)) / 0.03) ** 2)
+    p_s_bad = (p_s_bad / p_s_bad.sum(dim=-1, keepdim=True)).detach().requires_grad_(True)
+    p_e_bad = torch.exp(-0.5 * ((tau.unsqueeze(1) - (gt_b[:, :, 1:2] - 0.15)) / 0.03) ** 2)
+    p_e_bad = (p_e_bad / p_e_bad.sum(dim=-1, keepdim=True)).detach().requires_grad_(True)
+
+    l_f_good = compute_boundary_focal_distribution_loss(q_s_good, q_e_good, gt_b, tau, gamma=2.0, sigma=0.03)
+    l_f_bad = compute_boundary_focal_distribution_loss(p_s_bad, p_e_bad, gt_b, tau, gamma=2.0, sigma=0.03)
+    assert pytest.approx(float(l_f_good.item()), abs=1e-5) == 0.0
+    assert float(l_f_bad.item()) > 0.2
+    l_f_bad.backward()
+    assert p_s_bad.grad is not None and torch.isfinite(p_s_bad.grad).all()
+    assert p_e_bad.grad is not None and torch.isfinite(p_e_bad.grad).all()
+
+

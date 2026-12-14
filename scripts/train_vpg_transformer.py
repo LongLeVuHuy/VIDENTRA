@@ -48,9 +48,11 @@ from videntra.localization.vpg_transformer import (
     compute_1d_wasserstein_distance,
     compute_asymmetric_duration_loss,
     compute_attention_alignment_loss,
+    compute_boundary_focal_distribution_loss,
     compute_center_regression_loss,
     compute_order_margin_loss,
     compute_short_event_boundary_iou_loss,
+    compute_strict_disjoint_order_loss,
     compute_temporal_wasserstein_reward,
     compute_worst_clause_chain_loss,
     enforce_monotonic_start_order,
@@ -392,6 +394,9 @@ def _train_single_seed(
     sharp_targets: bool = False,
     center_loss_weight: float = 0.0,
     short_iou_weight: float = 0.0,
+    strict_order_weight: float = 0.0,
+    boundary_focal_weight: float = 0.0,
+    k4_chain_boost: float = 1.0,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     torch.manual_seed(seed)
@@ -509,6 +514,17 @@ def _train_single_seed(
                     loss = loss + float(center_loss_weight) * compute_center_regression_loss(pred, gt)
                 if float(short_iou_weight) > 0.0:
                     loss = loss + float(short_iou_weight) * compute_short_event_boundary_iou_loss(pred, gt)
+                if float(strict_order_weight) > 0.0:
+                    loss = loss + float(strict_order_weight) * compute_strict_disjoint_order_loss(
+                        pred, gt, rel_ids=batch["rel_ids"]
+                    )
+                if float(boundary_focal_weight) > 0.0:
+                    loss = loss + float(boundary_focal_weight) * compute_boundary_focal_distribution_loss(
+                        out.get("p_start_global", out["p_start"]).float(),
+                        out.get("p_end_global", out["p_end"]).float(),
+                        gt,
+                        tau_f,
+                    )
 
                 for aux_sp in out["layer_spans"][:-1]:
                     a_f = aux_sp.float()
@@ -599,6 +615,8 @@ def _train_single_seed(
                     ccl_l1 = F.smooth_l1_loss(pred_stu, tgt_ccl, beta=0.02)
                     loss = loss + w_ccl_cur * (ccl_l1 + 1.5 * ccl_giou)
 
+                if k_ev >= 4 and float(k4_chain_boost) != 1.0:
+                    loss = loss * float(k4_chain_boost)
                 loss = loss * batch["k_weight"]
 
             loss.backward()
@@ -1376,6 +1394,9 @@ def main() -> None:
     parser.add_argument("--dur-w-under", type=float, default=0.25)
     parser.add_argument("--center-loss-weight", type=float, default=0.0)
     parser.add_argument("--short-iou-weight", type=float, default=0.0)
+    parser.add_argument("--strict-order-weight", type=float, default=0.0)
+    parser.add_argument("--boundary-focal-weight", type=float, default=0.0)
+    parser.add_argument("--k4-chain-boost", type=float, default=1.0)
     parser.add_argument("--sharp-targets", action="store_true")
     parser.add_argument("--use-relation-prior", action="store_true")
     parser.add_argument("--use-motion-tokens", action="store_true")
@@ -1505,6 +1526,9 @@ def main() -> None:
                     sharp_targets=args.sharp_targets,
                     center_loss_weight=args.center_loss_weight,
                     short_iou_weight=args.short_iou_weight,
+                    strict_order_weight=args.strict_order_weight,
+                    boundary_focal_weight=args.boundary_focal_weight,
+                    k4_chain_boost=args.k4_chain_boost,
                 )
                 seed_reports.append(rep)
                 _free_cuda()

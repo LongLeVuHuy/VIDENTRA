@@ -62,6 +62,29 @@ CANDIDATE_FEATURE_NAMES: tuple[str, ...] = (
     "k_events",
 )
 
+DEBIASED_CANDIDATE_FEATURE_NAMES: tuple[str, ...] = (
+    "sim_mean",
+    "sim_max",
+    "sim_p75",
+    "sim_contrast_in_out",
+    "left_edge_contrast",
+    "right_edge_contrast",
+    "left_jump_strength",
+    "right_jump_strength",
+    "p_start_mass",
+    "p_end_mass",
+    "inside_prob_mean",
+    "inside_prob_contrast",
+    "ot_mass_ratio",
+    "center_shift_rel",
+    "rel_dur",
+    "dur_vs_expected_k",
+    "norm_center",
+    "rel_center_vs_chain_pos",
+    "event_uncertainty",
+    "k_events",
+)
+
 FEATURE_SCHEMA_VERSION = "2.0.0"
 
 
@@ -409,6 +432,78 @@ def _asymmetric_boundary_around_peak(
     return round(s_out, 4), round(e_out, 4)
 
 
+def compute_event_frame_ot_alignment(
+    sim_matrix: np.ndarray,
+    timestamps_sec: np.ndarray,
+    duration_sec: float = 60.0,
+    *,
+    reg: float = 0.08,
+    n_iters: int = 25,
+    bg_penalty: float = 0.15,
+    min_dur_sec: float = 1.5,
+) -> tuple[np.ndarray, list[tuple[float, float]]]:
+    """Unbalanced Sinkhorn OT alignment between `K` event clauses and `M` frames with dustbin background."""
+    sim = np.asarray(sim_matrix, dtype=np.float64)
+    ts = np.asarray(timestamps_sec, dtype=np.float64)
+    if sim.ndim != 2 or sim.shape[0] == 0 or sim.shape[1] == 0 or ts.size == 0:
+        return np.zeros((0, 0), dtype=np.float64), []
+    k_ev, m_v = sim.shape[0], min(sim.shape[1], ts.size)
+    sim = sim[:, :m_v]
+    ts = ts[:m_v]
+    dur = max(1e-3, float(duration_sec))
+
+    # Row-normalize similarities so scales across clauses/backbones are comparable
+    mu = np.mean(sim, axis=1, keepdims=True)
+    sd = np.maximum(1e-6, np.std(sim, axis=1, keepdims=True))
+    z_sim = np.clip((sim - mu) / sd, -4.0, 4.0)
+    # Soft positional prior prevents far-out duplicate swapping without locking order
+    tau = np.clip(ts / dur, 0.0, 1.0)[None, :]
+    pos_c = ((np.arange(k_ev, dtype=np.float64) + 0.5) / float(max(1, k_ev)))[:, None]
+    affinity = z_sim - 0.15 * np.abs(tau - pos_c)
+
+    # Append 1 dustbin background row so unaligned frames can drop cleanly
+    bg_row = np.full((1, m_v), float(bg_penalty), dtype=np.float64)
+    aug_aff = np.vstack([affinity, bg_row])
+    K_mat = np.exp(np.clip((aug_aff - np.max(aug_aff, axis=0, keepdims=True)) / max(1e-3, float(reg)), -30.0, 0.0))
+
+    col_target = np.full((m_v,), 1.0 / float(m_v), dtype=np.float64)
+    # Relaxed marginal for events + larger sink for background dustbin
+    ev_target = 0.70 / float(k_ev)
+    row_target = np.concatenate([np.full((k_ev,), ev_target, dtype=np.float64), np.array([0.30], dtype=np.float64)])
+
+    u = np.ones((k_ev + 1,), dtype=np.float64)
+    v = np.ones((m_v,), dtype=np.float64)
+    for _ in range(max(5, int(n_iters))):
+        kv = np.maximum(1e-12, K_mat @ v)
+        # Unbalanced damping exponent 0.65 allows natural duration variation across events
+        u = (row_target / kv) ** 0.65
+        ktu = np.maximum(1e-12, K_mat.T @ u)
+        v = col_target / ktu
+
+    plan_aug = (u[:, None] * K_mat) * v[None, :]
+    plan = plan_aug[:k_ev, :]
+    plan_sum = np.maximum(1e-12, np.sum(plan, axis=1, keepdims=True))
+    plan_norm = plan / plan_sum
+
+    le_list, re_list = _voronoi_frame_edges(ts.tolist(), v_dur_sec=dur)
+    le = np.asarray(le_list, dtype=np.float64)
+    re = np.asarray(re_list, dtype=np.float64)
+    ot_spans: list[tuple[float, float]] = []
+    for k in range(k_ev):
+        pk = plan_norm[k]
+        pk_idx = int(np.argmax(pk))
+        thresh = max(0.35 * float(pk[pk_idx]), 0.5 / float(m_v))
+        l_i, r_i = pk_idx, pk_idx
+        while l_i > 0 and pk[l_i - 1] >= thresh:
+            l_i -= 1
+        while r_i + 1 < m_v and pk[r_i + 1] >= thresh:
+            r_i += 1
+        s_ot = max(0.0, float(le[l_i]))
+        e_ot = min(dur, max(s_ot + min_dur_sec, float(re[r_i])))
+        ot_spans.append((round(s_ot, 4), round(e_ot, 4)))
+    return plan, ot_spans
+
+
 def generate_event_span_candidates(
     *,
     event_idx: int,
@@ -419,6 +514,9 @@ def generate_event_span_candidates(
     duration_sec: float,
     p_start_row: np.ndarray | None = None,
     p_end_row: np.ndarray | None = None,
+    seed_spans_event: np.ndarray | None = None,
+    inside_prob_row: np.ndarray | None = None,
+    ot_span: tuple[float, float] | None = None,
     mode: str = "full_selective",
     max_peaks: int = 5,
     min_dur_sec: float = 1.5,
@@ -510,11 +608,158 @@ def generate_event_span_candidates(
         if ei >= si:
             _add(float(le[si]), float(re[ei]))
 
+    if mode == "vpg_multihyp":
+        # 1. Per-seed hypotheses from VPG ensemble (rescues blurred multimodal averaging)
+        if seed_spans_event is not None and np.asarray(seed_spans_event).ndim == 2:
+            for row in np.asarray(seed_spans_event, dtype=np.float64):
+                if row.size >= 2 and row[1] > row[0]:
+                    _add(float(row[0]), float(row[1]))
+
+        # 2. Joint (p_start x p_end) top-4 local mode pairs (breaks bimodal expectation collapse)
+        if p_start_row is not None and p_end_row is not None and p_start_row.size == m and p_end_row.size == m:
+            min_sep = max(2.0, 0.03 * dur)
+            s_peaks = _top_separated_peaks(np.asarray(p_start_row, dtype=np.float64), ts, min_sep_sec=min_sep, max_peaks=4)
+            e_peaks = _top_separated_peaks(np.asarray(p_end_row, dtype=np.float64), ts, min_sep_sec=min_sep, max_peaks=4)
+            pair_cands: list[tuple[float, float, float]] = []
+            for si in s_peaks:
+                for ei in e_peaks:
+                    if ei >= si:
+                        sc_p = math.log(max(1e-8, float(p_start_row[si]))) + math.log(max(1e-8, float(p_end_row[ei])))
+                        pair_cands.append((sc_p, float(le[si]), float(re[ei])))
+            pair_cands.sort(key=lambda x: -x[0])
+            for _, ps_t, pe_t in pair_cands[:6]:
+                _add(ps_t, pe_t)
+
+        # 3. Multi-threshold connected components of neural inside_prob_row
+        if inside_prob_row is not None and inside_prob_row.size == m:
+            ip = np.asarray(inside_prob_row, dtype=np.float64)
+            for thr in (0.35, 0.50, 0.65):
+                active = ip >= thr
+                comps: list[tuple[float, float, float]] = []
+                i_c = 0
+                while i_c < m:
+                    if not active[i_c]:
+                        i_c += 1
+                        continue
+                    j_c = i_c
+                    while j_c + 1 < m and active[j_c + 1]:
+                        j_c += 1
+                    mass = float(np.sum(ip[i_c : j_c + 1]))
+                    comps.append((mass, float(le[i_c]), float(re[j_c])))
+                    i_c = j_c + 1
+                comps.sort(key=lambda x: -x[0])
+                for _, cs_t, ce_t in comps[:2]:
+                    _add(cs_t, ce_t)
+
+        # 4. Optimal Transport span hypothesis if provided
+        if ot_span is not None and ot_span[1] > ot_span[0]:
+            _add(float(ot_span[0]), float(ot_span[1]))
+
     # Also include asymmetric refinement from current VPG center
     c0_idx = int(np.argmin(np.abs(ts - 0.5 * (s0 + e0))))
     sa0, ea0 = _asymmetric_boundary_around_peak(c0_idx, z_multi, jumps, le, re, dur, c_thresh=0.50, min_dur_sec=min_dur_sec)
     _add(sa0, ea0)
     return candidates
+
+
+def extract_debiased_candidate_features(
+    *,
+    cand_span: tuple[float, float],
+    base_span: tuple[float, float],
+    event_idx: int,
+    k_events: int,
+    event_uncertainty: float,
+    dense_curve: np.ndarray,
+    jumps: np.ndarray,
+    timestamps_sec: np.ndarray,
+    duration_sec: float,
+    p_start_row: np.ndarray | None = None,
+    p_end_row: np.ndarray | None = None,
+    inside_prob_row: np.ndarray | None = None,
+    ot_row: np.ndarray | None = None,
+) -> np.ndarray:
+    """Extract 20d base-unbiased candidate features (no `is_original_vpg` / `iou_with_base` lock-in)."""
+    dur = max(1e-3, float(duration_sec))
+    cs, ce = float(cand_span[0]), float(cand_span[1])
+    bs, be = float(base_span[0]), float(base_span[1])
+    ts = np.asarray(timestamps_sec, dtype=np.float64)
+    curve = np.asarray(dense_curve, dtype=np.float64)
+    m = min(ts.size, curve.size)
+    if m == 0:
+        return np.zeros((len(DEBIASED_CANDIDATE_FEATURE_NAMES),), dtype=np.float64)
+    ts = ts[:m]
+    curve = curve[:m]
+    mu = float(np.mean(curve))
+    sd = max(1e-6, float(np.std(curve)))
+    zc = (curve - mu) / sd
+
+    in_m = (ts >= cs - 0.25) & (ts <= ce + 0.25)
+    if not np.any(in_m):
+        in_m[int(np.argmin(np.abs(ts - 0.5 * (cs + ce))))] = True
+    in_vals = zc[in_m]
+    out_vals = zc[~in_m] if np.any(~in_m) else in_vals
+
+    sim_mean = float(np.mean(in_vals))
+    sim_max = float(np.max(in_vals))
+    sim_p75 = float(np.percentile(in_vals, 75))
+    sim_contrast = sim_mean - float(np.mean(out_vals))
+
+    margin = max(2.0, min(8.0, 0.25 * (ce - cs)))
+    l_flank = (ts >= cs - margin) & (ts < cs)
+    r_flank = (ts > ce) & (ts <= ce + margin)
+    l_contrast = sim_mean - (float(np.mean(zc[l_flank])) if np.any(l_flank) else float(np.mean(out_vals)))
+    r_contrast = sim_mean - (float(np.mean(zc[r_flank])) if np.any(r_flank) else float(np.mean(out_vals)))
+
+    l_idx = int(np.argmin(np.abs(ts - cs)))
+    r_idx = int(np.argmin(np.abs(ts - ce)))
+    l_jump = float(jumps[l_idx]) if l_idx < jumps.size else 0.0
+    r_jump = float(jumps[r_idx]) if r_idx < jumps.size else 0.0
+
+    p_s_mass = float(np.sum(p_start_row[max(0, l_idx - 2) : min(m, l_idx + 3)])) if (p_start_row is not None and p_start_row.size == m) else 0.0
+    p_e_mass = float(np.sum(p_end_row[max(0, r_idx - 2) : min(m, r_idx + 3)])) if (p_end_row is not None and p_end_row.size == m) else 0.0
+
+    if inside_prob_row is not None and inside_prob_row.size == m:
+        ip = np.asarray(inside_prob_row, dtype=np.float64)
+        ip_in = float(np.mean(ip[in_m]))
+        ip_out = float(np.mean(ip[~in_m])) if np.any(~in_m) else ip_in
+        ip_contrast = ip_in - ip_out
+    else:
+        ip_in, ip_contrast = 0.0, 0.0
+
+    if ot_row is not None and ot_row.size == m:
+        ot_tot = max(1e-8, float(np.sum(ot_row)))
+        ot_ratio = float(np.sum(ot_row[in_m])) / ot_tot
+    else:
+        ot_ratio = 0.0
+
+    c_shift = abs(0.5 * (cs + ce) - 0.5 * (bs + be)) / dur
+    rel_dur = max(1e-4, ce - cs) / dur
+    dur_vs_k = rel_dur * float(max(1, k_events))
+    norm_c = (0.5 * (cs + ce)) / dur
+    chain_pos = float(event_idx) / float(max(1, k_events - 1)) if k_events > 1 else 0.5
+
+    return np.array([
+        sim_mean,
+        sim_max,
+        sim_p75,
+        sim_contrast,
+        l_contrast,
+        r_contrast,
+        l_jump,
+        r_jump,
+        p_s_mass,
+        p_e_mass,
+        ip_in,
+        ip_contrast,
+        ot_ratio,
+        c_shift,
+        rel_dur,
+        dur_vs_k,
+        norm_c,
+        abs(norm_c - chain_pos),
+        float(event_uncertainty),
+        float(k_events),
+    ], dtype=np.float64)
 
 
 def extract_candidate_span_features(
@@ -611,9 +856,14 @@ class CandidateSpanQualityScorer:
         *,
         mode: str = "training_free",
         booster_path: str | Path | None = None,
+        feature_schema: str = "legacy",
     ) -> None:
         self.mode = str(mode)
         self.booster_path = Path(booster_path) if booster_path else None
+        self.feature_schema = str(feature_schema)
+        self._expected_features = (
+            DEBIASED_CANDIDATE_FEATURE_NAMES if self.feature_schema == "debiased" else CANDIDATE_FEATURE_NAMES
+        )
         self._booster: Any = None
         self._booster_objective: str = ""
         self.last_telemetry: dict[str, Any] = {}
@@ -622,7 +872,7 @@ class CandidateSpanQualityScorer:
         if self._booster is None and self.booster_path and self.booster_path.is_file():
             import lightgbm as lgb
             mdl = lgb.Booster(model_file=str(self.booster_path))
-            self._booster_objective = _validate_booster_schema(mdl, CANDIDATE_FEATURE_NAMES, "CandidateSpanQualityScorer")
+            self._booster_objective = _validate_booster_schema(mdl, self._expected_features, "CandidateSpanQualityScorer")
             self._booster = mdl
         return self._booster
 
@@ -631,9 +881,9 @@ class CandidateSpanQualityScorer:
         if arr.ndim != 2 or arr.shape[0] == 0:
             self.last_telemetry = {"mode": self.mode, "used_booster": False, "fallback_reason": None, "n_rows": 0}
             return np.zeros((0,), dtype=np.float64)
-        if arr.shape[1] != len(CANDIDATE_FEATURE_NAMES):
+        if arr.shape[1] != len(self._expected_features):
             raise ValueError(
-                f"CandidateSpanQualityScorer feature count mismatch: expected {len(CANDIDATE_FEATURE_NAMES)}, got {arr.shape[1]}"
+                f"CandidateSpanQualityScorer feature count mismatch: expected {len(self._expected_features)}, got {arr.shape[1]}"
             )
         if self.mode == "learned_lgbm":
             mdl = self._ensure_booster()
@@ -643,9 +893,13 @@ class CandidateSpanQualityScorer:
                     "used_booster": True,
                     "fallback_reason": None,
                     "objective": self._booster_objective,
+                    "feature_schema": self.feature_schema,
                     "n_rows": int(arr.shape[0]),
                 }
-                return np.clip(np.asarray(mdl.predict(arr), dtype=np.float64), 0.0, 1.0)
+                preds = np.asarray(mdl.predict(arr), dtype=np.float64)
+                if "lambdarank" in self._booster_objective.lower():
+                    return 1.0 / (1.0 + np.exp(-np.clip(preds, -10.0, 10.0)))
+                return np.clip(preds, 0.0, 1.0)
             fb_reason = "missing_or_unloaded_booster"
         else:
             fb_reason = None
@@ -655,14 +909,20 @@ class CandidateSpanQualityScorer:
             "used_booster": False,
             "fallback_reason": fb_reason,
             "objective": None,
+            "feature_schema": self.feature_schema,
             "n_rows": int(arr.shape[0]),
         }
         # Training-free expected-tIoU proxy (normalized to ~[0, 1])
         sim_sig = 1.0 / (1.0 + np.exp(-np.clip(0.55 * arr[:, 0] + 0.45 * arr[:, 3], -10.0, 10.0)))
         edge_sig = 1.0 / (1.0 + np.exp(-np.clip(0.35 * (arr[:, 4] + arr[:, 5]) + 0.15 * (arr[:, 6] + arr[:, 7]), -10.0, 10.0)))
         p_mass = np.clip(0.5 * (arr[:, 8] + arr[:, 9]), 0.0, 1.0)
-        dur_pen = np.clip(arr[:, 13] - 1.6, 0.0, 3.0) * 0.12
-        raw = 0.42 * sim_sig + 0.28 * edge_sig + 0.15 * p_mass + 0.15 * arr[:, 10] - dur_pen
+        if self.feature_schema == "debiased":
+            ip_sig = np.clip(arr[:, 10] + 0.5 * arr[:, 11], 0.0, 1.0)
+            dur_pen = np.clip(arr[:, 15] - 1.6, 0.0, 3.0) * 0.12
+            raw = 0.35 * sim_sig + 0.25 * edge_sig + 0.20 * p_mass + 0.20 * ip_sig - dur_pen
+        else:
+            dur_pen = np.clip(arr[:, 13] - 1.6, 0.0, 3.0) * 0.12
+            raw = 0.42 * sim_sig + 0.28 * edge_sig + 0.15 * p_mass + 0.15 * arr[:, 10] - dur_pen
         return np.clip(raw, 0.0, 1.0)
 
 
@@ -671,11 +931,21 @@ def select_events_to_refine(
     *,
     max_events_to_refine: int,
     uncertainty_thresh: float,
+    budget_strategy: str = "fixed",
+    budget_alpha: float = 0.5,
+    uncertainty_mass_target: float = 1.5,
 ) -> list[int]:
-    """Select up to `max_events_to_refine` events strictly >= `uncertainty_thresh` with deterministic tie-breaking."""
+    """Select events >= `uncertainty_thresh` under fixed or adaptive budget with deterministic tie-breaking."""
     budget = int(max_events_to_refine)
     if budget <= 0:
         return []
+    k_ev = len(uncertainties)
+    strat = str(budget_strategy or "fixed").strip().lower()
+    if strat == "proportional":
+        eff_budget = min(budget, max(1, int(math.ceil(float(budget_alpha) * float(k_ev)))))
+    else:
+        eff_budget = budget
+
     thresh = float(uncertainty_thresh)
     eligible: list[tuple[float, int]] = []
     for idx, val_raw in enumerate(uncertainties):
@@ -683,7 +953,18 @@ def select_events_to_refine(
         if math.isfinite(val) and val >= thresh:
             eligible.append((-val, idx))
     eligible.sort()
-    return [idx for _, idx in eligible[:budget]]
+
+    if strat == "uncertainty_mass":
+        chosen: list[int] = []
+        acc_mass = 0.0
+        target = float(uncertainty_mass_target)
+        for neg_val, idx in eligible[:eff_budget]:
+            chosen.append(idx)
+            acc_mass += -neg_val
+            if acc_mass >= target:
+                break
+        return chosen
+    return [idx for _, idx in eligible[:eff_budget]]
 
 
 def _normalize_dp_relation(rel: Any, idx: int, has_explicit_rels: bool) -> str:
@@ -709,6 +990,7 @@ def decode_multicandidate_chain_dp(
     delta_accept: float = 0.06,
     anchor_weight: float = 0.20,
     order_tol_sec: float = 0.5,
+    strict_overlap_penalty: float = 0.0,
 ) -> tuple[list[tuple[float, float]], dict[str, Any]]:
     """Exact `O(K * C^2)` adjacent-pair (Markov order-1) DP respecting `before`, `after`, `simultaneous`, `unknown`.
 
@@ -766,6 +1048,8 @@ def decode_multicandidate_chain_dp(
                     if ov_iou > 0.75:
                         trans -= 1.2 * (ov_iou - 0.75)
                     elif ei > sj:
+                        if float(strict_overlap_penalty) > 0.0:
+                            trans -= float(strict_overlap_penalty) * min(1.0, (ei - sj) / max(1.0, min(ei - si, ej - sj)))
                         min_d = max(1e-3, min(ei - si, ej - sj))
                         ov_frac = (min(ei, ej) - max(si, sj)) / min_d
                         if ov_frac > 0.45:
@@ -779,6 +1063,8 @@ def decode_multicandidate_chain_dp(
                     if ov_iou > 0.75:
                         trans -= 1.2 * (ov_iou - 0.75)
                     elif ej > si:
+                        if float(strict_overlap_penalty) > 0.0:
+                            trans -= float(strict_overlap_penalty) * min(1.0, (ej - si) / max(1.0, min(ei - si, ej - sj)))
                         min_d = max(1e-3, min(ei - si, ej - sj))
                         ov_frac = (min(ei, ej) - max(si, sj)) / min_d
                         if ov_frac > 0.45:
@@ -827,6 +1113,7 @@ def selective_relocalize_chain(
     seed_spans: np.ndarray | None = None,
     p_start_global: np.ndarray | None = None,
     p_end_global: np.ndarray | None = None,
+    inside_probs: np.ndarray | None = None,
     backbone_curves: Mapping[str, np.ndarray] | None = None,
     uncertainty_estimator: EventUncertaintyEstimator | None = None,
     candidate_scorer: CandidateSpanQualityScorer | None = None,
@@ -837,6 +1124,11 @@ def selective_relocalize_chain(
     anchor_weight: float = 0.20,
     use_chain_dp: bool = True,
     return_candidates: bool = False,
+    budget_strategy: str = "fixed",
+    budget_alpha: float = 0.5,
+    uncertainty_mass_target: float = 1.5,
+    strict_overlap_penalty: float = 0.0,
+    use_ot_candidates: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Run Uncertainty-Guided Selective Temporal Re-localization on one predicted event chain."""
     spans = np.asarray(base_spans, dtype=np.float64).copy()
@@ -873,6 +1165,9 @@ def selective_relocalize_chain(
             unc,
             max_events_to_refine=max_events_to_refine,
             uncertainty_thresh=uncertainty_thresh,
+            budget_strategy=budget_strategy,
+            budget_alpha=budget_alpha,
+            uncertainty_mass_target=uncertainty_mass_target,
         )
     )
 
@@ -887,14 +1182,24 @@ def selective_relocalize_chain(
         }
 
     jumps = compute_frame_change_points(frame_embeddings[:m] if frame_embeddings is not None else None, m)
+    ot_plan, ot_spans = (
+        compute_event_frame_ot_alignment(curves[:, :m], ts[:m], duration_sec=dur)
+        if (use_ot_candidates or getattr(c_scorer, "feature_schema", "legacy") == "debiased")
+        else (None, [])
+    )
     cands_all: list[list[tuple[float, float]]] = []
     quals_all: list[list[float]] = []
 
+    use_debiased = getattr(c_scorer, "feature_schema", "legacy") == "debiased"
     for k in range(k_ev):
         s0 = max(0.0, float(spans[k, 0]))
         e0 = min(dur, max(s0 + 0.5, float(spans[k, 1])))
         ps_row = p_start_global[k, :m] if (p_start_global is not None and k < len(p_start_global)) else None
         pe_row = p_end_global[k, :m] if (p_end_global is not None and k < len(p_end_global)) else None
+        ip_row = inside_probs[k, :m] if (inside_probs is not None and k < len(inside_probs)) else None
+        seed_ev = seed_spans[:, k, :] if (seed_spans is not None and np.asarray(seed_spans).ndim == 3 and k < seed_spans.shape[1]) else None
+        ot_sp = ot_spans[k] if k < len(ot_spans) else None
+        ot_r = ot_plan[k, :m] if (ot_plan is not None and k < len(ot_plan)) else None
         if k in selected_indices:
             cands_k = generate_event_span_candidates(
                 event_idx=k,
@@ -905,28 +1210,51 @@ def selective_relocalize_chain(
                 duration_sec=dur,
                 p_start_row=ps_row,
                 p_end_row=pe_row,
+                seed_spans_event=seed_ev,
+                inside_prob_row=ip_row,
+                ot_span=ot_sp if use_ot_candidates else None,
                 mode=mode,
             )
         else:
             cands_k = [(round(s0, 4), round(e0, 4))]
 
-        f_mat = np.stack([
-            extract_candidate_span_features(
-                cand_span=c_span,
-                base_span=(s0, e0),
-                event_idx=k,
-                k_events=k_ev,
-                event_uncertainty=float(unc[k]),
-                dense_curve=curves[k, :m],
-                jumps=jumps,
-                timestamps_sec=ts[:m],
-                duration_sec=dur,
-                p_start_row=ps_row,
-                p_end_row=pe_row,
-                is_original=(ci == 0),
-            )
-            for ci, c_span in enumerate(cands_k)
-        ], axis=0)
+        if use_debiased:
+            f_mat = np.stack([
+                extract_debiased_candidate_features(
+                    cand_span=c_span,
+                    base_span=(s0, e0),
+                    event_idx=k,
+                    k_events=k_ev,
+                    event_uncertainty=float(unc[k]),
+                    dense_curve=curves[k, :m],
+                    jumps=jumps,
+                    timestamps_sec=ts[:m],
+                    duration_sec=dur,
+                    p_start_row=ps_row,
+                    p_end_row=pe_row,
+                    inside_prob_row=ip_row,
+                    ot_row=ot_r,
+                )
+                for c_span in cands_k
+            ], axis=0)
+        else:
+            f_mat = np.stack([
+                extract_candidate_span_features(
+                    cand_span=c_span,
+                    base_span=(s0, e0),
+                    event_idx=k,
+                    k_events=k_ev,
+                    event_uncertainty=float(unc[k]),
+                    dense_curve=curves[k, :m],
+                    jumps=jumps,
+                    timestamps_sec=ts[:m],
+                    duration_sec=dur,
+                    p_start_row=ps_row,
+                    p_end_row=pe_row,
+                    is_original=(ci == 0),
+                )
+                for ci, c_span in enumerate(cands_k)
+            ], axis=0)
         q_k = c_scorer.score_batch(f_mat).tolist()
         cands_all.append(cands_k)
         quals_all.append(q_k)
@@ -941,6 +1269,7 @@ def selective_relocalize_chain(
             duration_sec=dur,
             delta_accept=delta_accept,
             anchor_weight=anchor_weight,
+            strict_overlap_penalty=strict_overlap_penalty,
         )
         out = np.asarray(chosen, dtype=np.float64)
         n_reloc = int(dp_meta["n_relocated"])

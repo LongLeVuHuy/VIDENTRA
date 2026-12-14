@@ -406,3 +406,113 @@ def test_duration_only_and_center_reloc_invariance() -> None:
         old_w = base[k, 1] - base[k, 0]
         new_w = out_ctr[k, 1] - out_ctr[k, 0]
         assert abs(new_w - old_w) <= 1e-3
+
+
+def test_vpg_exposes_inside_probs_in_event_signals() -> None:
+    g = _make_tiny_grounder()
+    ts = np.linspace(0.5, 59.5, 16)
+    f_embs = {"sig400": np.random.default_rng(17).normal(size=(16, 8)).astype(np.float32)}
+    c_embs = {"sig400": np.random.default_rng(18).normal(size=(3, 8)).astype(np.float32)}
+
+    g.localize_with_signals(
+        ts, 60.0, f_embs, c_embs,
+        clause_ids=["e0", "e1", "e2"],
+        clause_texts=["a", "b", "c"],
+        relations_to_prev=["start", "before", "before"],
+    )
+    assert "inside_probs" in g.last_event_signals
+    ip = g.last_event_signals["inside_probs"]
+    assert ip.shape == (3, 16)
+    assert np.all((ip >= 0.0) & (ip <= 1.0))
+
+    g.localize_batch_with_signals(
+        [{"timestamps_sec": ts, "duration_sec": 60.0, "frame_embeddings_by_backbone": f_embs}],
+        c_embs,
+        clause_ids=["e0", "e1", "e2"],
+        clause_texts=["a", "b", "c"],
+        relations_to_prev=["start", "before", "before"],
+    )
+    assert "inside_probs" in g.last_batch_event_signals[0]
+    assert g.last_batch_event_signals[0]["inside_probs"].shape == (3, 16)
+
+
+def test_vpg_multihyp_recovers_bimodal_peaks_and_inside_components() -> None:
+    from videntra.localization.selective_relocalization import generate_event_span_candidates
+
+    ts = np.linspace(1.0, 99.0, 48)
+    # Bimodal p_start/p_end where expectation collapses to middle [45, 55],
+    # while actual mode pair is [12, 24] or [76, 88].
+    p_s = np.full((48,), 1e-4, dtype=np.float64)
+    p_e = np.full((48,), 1e-4, dtype=np.float64)
+    p_s[int(np.argmin(np.abs(ts - 12.0)))] = 0.48
+    p_s[int(np.argmin(np.abs(ts - 76.0)))] = 0.48
+    p_e[int(np.argmin(np.abs(ts - 24.0)))] = 0.48
+    p_e[int(np.argmin(np.abs(ts - 88.0)))] = 0.48
+    p_s /= p_s.sum()
+    p_e /= p_e.sum()
+
+    inside_row = np.where(((ts >= 12.0) & (ts <= 24.0)) | ((ts >= 76.0) & (ts <= 88.0)), 0.85, 0.05)
+    seed_sp = np.array([[12.0, 24.0], [45.0, 55.0], [76.0, 88.0]], dtype=np.float64)
+    base_spans = np.array([[44.0, 56.0]], dtype=np.float64)
+    dense_curve = np.full((48,), 0.2, dtype=np.float64)
+
+    cands = generate_event_span_candidates(
+        event_idx=0,
+        base_spans=base_spans,
+        dense_curve=dense_curve,
+        frame_embeddings=None,
+        timestamps_sec=ts,
+        duration_sec=100.0,
+        p_start_row=p_s,
+        p_end_row=p_e,
+        seed_spans_event=seed_sp,
+        inside_prob_row=inside_row,
+        mode="vpg_multihyp",
+    )
+    assert cands[0] == pytest.approx((44.0, 56.0))
+    # Must recover both true modes [12, 24] and [76, 88] with high tIoU
+    def _max_iou(gs: float, ge: float) -> float:
+        return max(max(0.0, min(e, ge) - max(s, gs)) / max(1e-6, max(e, ge) - min(s, gs)) for s, e in cands)
+
+    assert _max_iou(12.0, 24.0) >= 0.70
+    assert _max_iou(76.0, 88.0) >= 0.70
+
+
+def test_adaptive_budget_strategies_and_strict_dp_and_sinkhorn_ot() -> None:
+    from videntra.localization.selective_relocalization import (
+        compute_event_frame_ot_alignment,
+        decode_multicandidate_chain_dp,
+        select_events_to_refine,
+    )
+
+    uncs = [0.80, 0.70, 0.50, 0.20, 0.40, 0.90]  # K=6, eligible >=0.35: indices [5, 0, 1, 2, 4]
+    assert select_events_to_refine(uncs, max_events_to_refine=0, uncertainty_thresh=0.0, budget_strategy="proportional") == []
+    assert select_events_to_refine(uncs, max_events_to_refine=6, uncertainty_thresh=0.35, budget_strategy="proportional", budget_alpha=0.5) == [5, 0, 1]
+    assert select_events_to_refine(uncs, max_events_to_refine=6, uncertainty_thresh=0.35, budget_strategy="uncertainty_mass", uncertainty_mass_target=2.0) == [5, 0, 1]
+    assert select_events_to_refine(uncs, max_events_to_refine=4, uncertainty_thresh=0.35, budget_strategy="threshold_all") == [5, 0, 1, 2]
+
+    # strict_overlap_penalty > 0 prefers disjoint [11, 15] over overlapping [8, 15] for 'before',
+    # while keeping overlapping [8, 15] when relation is 'simultaneous'.
+    cands = [[(5.0, 10.0)], [(8.0, 15.0), (11.0, 15.0)]]
+    quals = [[0.90], [0.82, 0.80]]
+    chosen_bef, _ = decode_multicandidate_chain_dp(
+        cands, quals, relations_to_prev=["start", "before"], uncertainties=[0.1, 0.9],
+        duration_sec=30.0, strict_overlap_penalty=0.8,
+    )
+    assert chosen_bef[1] == pytest.approx((11.0, 15.0))
+    chosen_sim, _ = decode_multicandidate_chain_dp(
+        cands, quals, relations_to_prev=["start", "simultaneous"], uncertainties=[0.1, 0.9],
+        duration_sec=30.0, strict_overlap_penalty=0.8,
+    )
+    assert chosen_sim[1] == pytest.approx((8.0, 15.0))
+
+    # Sinkhorn OT alignment test
+    ts = np.linspace(1.0, 59.0, 24)
+    sim = np.zeros((2, 24), dtype=np.float64)
+    sim[0, 2:8] = 1.0
+    sim[1, 14:20] = 1.0
+    plan, ot_spans = compute_event_frame_ot_alignment(sim, ts, duration_sec=60.0)
+    assert plan.shape == (2, 24)
+    assert np.all(plan >= 0.0)
+    assert len(ot_spans) == 2
+    assert ot_spans[0][1] <= ot_spans[1][0] + 1.0
