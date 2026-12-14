@@ -1,5 +1,11 @@
 # Tiến độ triển khai VIDENTRA
 
+## 14/12/2026 — Kiểm tra độc lập các thay đổi Antigravity
+
+- [Báo cáo và cách tái hiện](audit/antigravity_review_20261214.md). Đối chiếu `96ef413..514f70a`. Working tree 992 passed, 4 warnings, bộ audit gốc 28/28. Hai file kiểm thử trên bản trích Git có 12 lỗi, 18 đạt, 1 skip. Chỉ thay evaluator cục bộ trong bản tạm thì đạt 31/31.
+- Tune 200 câu trên RTX 3060 Laptop 6 GB, text CPU, VPG CUDA. Video R@1 91,5%, Full-Chain 58/200, Strict 16/200, K≥6 0/33, P50 368,06 ms. Đã chấm lại 10 bộ dự đoán Phase 9. Chưa mở Valid-Confirm, Test hay fresh_test.
+- Phát hiện xác minh OCR sai khi đổi top-k, lệch logit khi hiệu chuẩn, feature train/inference khác nhau, DP xử lý sai after và vector Strict không khớp tổng. Giữ Champion. Đợt review chỉ thêm tài liệu, không sửa production.
+
 ## 13/12/2026 — Kiểm toán hệ thống, thử API và so sánh hai đường mã hóa
 
 - [Báo cáo](audit/system_review_20261213.md) · [Receipt](../benchmark/system_audit_20261213.json) · [Ca kiểm thử](../tests/test_system_audit.py). Chỉ chạy Tune 200 câu trên gallery 220 video, seed 20261213, grounder trên RTX 3060 Laptop, text encoder CPU. Không mở Valid-Confirm, Test hay fresh_test.
