@@ -2,12 +2,14 @@
 
 Chạy trong repo VIDENTRA. Hãy nghiên cứu, triển khai, chạy thật, phân tích lỗi và lặp lại cho tới khi đạt mục tiêu trên giao thức của tác giả hoặc gặp điều kiện dừng bên dưới. Chủ động thực thi ngay trong phiên này. Đọc AGENTS.md hiện hành, 50–100 dòng đầu docs/PROGRESS.md và [review độc lập](../audit/antigravity_swarm_review_20261214.md). Kiểm tra Git, tài nguyên, skills và quyền truy cập thực tế. Khi skill trùng tên giữa global và plugin, chọn một bản và ghi nguồn. Không nạp cả hai. Giữ nguyên thay đổi của người dùng.
 
-## Phân công và giới hạn quota
+## Tự điều phối agent và tiết kiệm quota
 
-- **Gemini Neon (High)** làm trưởng nhóm duy nhất. Tự điều phối, tra paper và mã tác giả, xác định đối thủ mạnh nhất, phân tích sai lệch, chọn giả thuyết, quyết định thí nghiệm, kiểm định thống kê, review độc lập và duyệt kết luận.
-- **Gemini Hydrogen (High)** làm agent phụ duy nhất. Thực hiện những phần có đặc tả rõ như viết test, adapter, script, sửa code, chạy lệnh, kiểm tra dữ liệu, xuất bảng, viết báo cáo và nhật ký theo số liệu đã duyệt. Chuyển các quyết định khoa học còn mơ hồ cho Neon.
-- Tối đa **2 agent kể cả trưởng nhóm**, không tạo agent con cấp tiếp theo. Dùng lại Hydrogen cho các việc liên tiếp, kết thúc ngay khi hết việc. Nếu môi trường không hỗ trợ định tuyến đúng model, nói rõ model thực tế, làm tuần tự các phần có thể làm và ghi phần còn thiếu. Không tự đổi sang model đắt hơn hay tạo thêm agent.
-- Neon đọc tài liệu và phân tích trong lúc Hydrogen làm việc độc lập. Chỉ một người ghi mỗi file, một tiến trình dùng GPU. Mỗi lần bàn giao dùng một đoạn ngắn gồm giả thuyết, file, lệnh, tiêu chí đạt, kết quả và đường dẫn receipt. Chỉ gửi diff và bảng tóm tắt giữa agents. Tránh nạp lại log, repo hay paper đã tóm tắt.
+- /swarm tự quyết định số lượng agent, cách tổ chức nhóm, vai trò và mức độ song song ở từng giai đoạn. Tự điều chỉnh khi khối lượng công việc, phụ thuộc giữa các tác vụ hoặc quota thay đổi. Không ấn định số Leader hay Worker.
+- Chọn model theo độ khó của từng tác vụ, kể cả khi cùng một vai trò đảm nhận nhiều loại việc.
+  - **Gemini Neon (High)** cho việc cần tư duy sâu như điều phối, nghiên cứu paper và mã tác giả, phát triển ý tưởng, thiết kế thí nghiệm, phân tích lỗi khó, kiểm định thống kê và duyệt kết luận.
+  - **Gemini Hydrogen (High)** cho việc có đặc tả rõ như viết code và test, chạy thí nghiệm, kiểm tra dữ liệu, xuất bảng, viết báo cáo và nhật ký.
+- Chỉ tách việc khi có lợi ích rõ ràng. Ưu tiên tái sử dụng ngữ cảnh, tránh giao việc trùng lặp và giải phóng agent khi hoàn tất. Nếu không điều phối được model như yêu cầu, báo model thực tế và phần việc bị ảnh hưởng.
+- Mỗi file chỉ có một agent ghi tại một thời điểm. Mỗi lần chỉ chạy một tiến trình dùng GPU. Khi bàn giao, tóm tắt giả thuyết, file, lệnh, tiêu chí đạt, kết quả và đường dẫn receipt. Chia sẻ diff và số liệu cần thiết để tránh đọc lại toàn bộ log hoặc paper.
 
 ## Mục tiêu và cách phân xử
 

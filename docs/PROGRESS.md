@@ -1,5 +1,9 @@
 # Tiến độ triển khai VIDENTRA
 
+## 14/12/2026 (4) — Tự điều phối agent trong /swarm
+
+- Cập nhật [prompt benchmark công khai](plans/swarm_external_benchmarks.md) để /swarm tự chọn số lượng agent và vai trò theo từng giai đoạn. Giữ cách chọn Gemini Neon (High) và Gemini Hydrogen (High) theo độ khó, cùng hướng dẫn tiết kiệm quota.
+
 ## 14/12/2026 (3) — Review độc lập v5 và hướng dẫn /swarm cho benchmark công khai
 
 - [Báo cáo](audit/antigravity_swarm_review_20261214.md) · [Số liệu và hash](audit/antigravity_swarm_review_20261214.json) · [Prompt /swarm](plans/swarm_external_benchmarks.md). Review `7f2f0e5..48317ec`, snapshot Git 442 test mục tiêu đạt, working tree 1.218 passed, 4 warnings.
