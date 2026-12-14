@@ -1,16 +1,19 @@
 """No-Answer Detection & Evidence Reliability assessment (greenfield, zero legacy EVOI/Ledger).
 
-Separates execution status (`request_processed`, `candidate_retrieved`) from
-verifiable evidence state (`supported`, `partial`, `unknown`, `contradicted`).
+Separates execution status (`request_processed`, `candidate_retrieved`),
+ranking score, exact evidence verification, and calibrated confidence.
 Missing evidence maps to `unknown`, never `contradicted`.
 """
 from __future__ import annotations
 
 from enum import Enum
 import math
+import re
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+
+from videntra.evidence.normalize import normalize_text
 
 
 class EvidenceState(str, Enum):
@@ -20,6 +23,74 @@ class EvidenceState(str, Enum):
     CONTRADICTED = "contradicted"
 
 
+_QUOTED_LITERAL_RE = re.compile(
+    r'"([^"\r\n]{2,})"'
+    r"|“([^”\r\n]{2,})”"
+    r"|„([^“”\r\n]{2,})“"
+    r"|«([^»\r\n]{2,})»"
+    r"|(?<!\w)'([^'\r\n]{2,})'(?!\w)"
+)
+
+_OCR_HINT_RE = re.compile(
+    r"\b(?:exact\s+text|text|sign|written|reads|reading|displayed|flashes|screen|board|banner|label|caption|subtitle|chữ|dòng\s+chữ|biển|bảng|màn\s+hình|hiển\s+thị)\b",
+    re.IGNORECASE,
+)
+_ASR_HINT_RE = re.compile(
+    r"\b(?:says|said|spoken|speaking|speaks|mentions|mentioned|dialogue|voice|narrator|speaker|nói|lời\s+thoại|phát\s+biểu|người\s+nói)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_required_literals(
+    original_query: str,
+    query_graph: Mapping[str, Any] | None = None,
+) -> tuple[list[str], str]:
+    """Extract required quoted OCR/ASR literals and infer required modality (`ocr`, `asr`, `ocr_or_asr`)."""
+    raw_q = str(original_query or "")
+    seen: set[str] = set()
+    literals: list[str] = []
+
+    def _add(val: str | None) -> None:
+        cleaned = normalize_text(val)
+        if len(cleaned) < 2:
+            return
+        key = cleaned.casefold()
+        if key not in seen:
+            seen.add(key)
+            literals.append(cleaned)
+
+    for m in _QUOTED_LITERAL_RE.finditer(raw_q):
+        for grp in m.groups():
+            if grp is not None:
+                _add(grp)
+                break
+
+    if isinstance(query_graph, Mapping):
+        for pred in query_graph.get("predicates") or ():
+            if not isinstance(pred, Mapping):
+                continue
+            ptype = str(pred.get("type", "")).lower()
+            pop = str(pred.get("operator", "")).lower()
+            args = pred.get("arguments") or {}
+            if not isinstance(args, Mapping):
+                continue
+            if ptype in ("ocr", "asr", "literal", "text") or "literal" in pop or "quote" in pop:
+                for k in ("literal", "text", "phrase", "quote", "value"):
+                    if isinstance(args.get(k), str):
+                        _add(args[k])
+
+    unquoted = _QUOTED_LITERAL_RE.sub(" ", raw_q)
+    has_ocr = bool(_OCR_HINT_RE.search(unquoted))
+    has_asr = bool(_ASR_HINT_RE.search(unquoted))
+    if has_ocr and not has_asr:
+        modality = "ocr"
+    elif has_asr and not has_ocr:
+        modality = "asr"
+    else:
+        modality = "ocr_or_asr"
+    return literals, modality
+
+
 def assess_search_evidence(
     *,
     top_scores: Sequence[float],
@@ -27,8 +98,11 @@ def assess_search_evidence(
     event_scores: Sequence[float] | None = None,
     event_uncertainties: Sequence[float] | None = None,
     expected_literal: str | None = None,
+    required_literals: Sequence[str] | None = None,
+    literal_verification: Mapping[str, Any] | None = None,
     lexical_hit_top1: bool = False,
     relation_status: str = "unknown",
+    speaker_mismatch: bool = False,
     calibrator: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Classify retrieval + grounding evidence into `{supported, partial, unknown, contradicted}`."""
@@ -36,6 +110,12 @@ def assess_search_evidence(
     raw_vis = [float(s) for s in (raw_visual_scores or ()) if math.isfinite(float(s))]
     ev_sc = [float(s) for s in (event_scores or ()) if math.isfinite(float(s))]
     ev_unc = [float(u) for u in (event_uncertainties or ()) if math.isfinite(float(u))]
+
+    req_lits: list[str] = []
+    for item in ([expected_literal] if expected_literal else []) + list(required_literals or ()):
+        s_item = normalize_text(str(item or ""))
+        if len(s_item) >= 2 and s_item not in req_lits:
+            req_lits.append(s_item)
 
     if not scores:
         return {
@@ -45,13 +125,19 @@ def assess_search_evidence(
             "evidence_status": EvidenceState.UNKNOWN.value,
             "insufficient_evidence": True,
             "calibrated_confidence": None,
+            "literal_verification": dict(literal_verification) if literal_verification is not None else None,
             "signals": {
                 "top1_score": 0.0,
                 "top1_top2_margin": 0.0,
                 "pool_z_top1": 0.0,
                 "raw_visual_top1": 0.0,
+                "raw_visual_margin": 0.0,
+                "raw_visual_z": 0.0,
                 "event_coverage_ratio": 0.0,
+                "event_scores_available": False,
                 "mean_event_uncertainty": 1.0,
+                "lexical_hit_top1": 0.0,
+                "required_literals_count": float(len(req_lits)),
             },
         }
 
@@ -68,7 +154,7 @@ def assess_search_evidence(
     raw_sd = max(1e-5, float(np.std(raw_vis))) if len(raw_vis) >= 2 else 1.0
     raw_z = (raw_top1 - raw_mu) / raw_sd if len(raw_vis) >= 2 else 0.0
 
-    # Event coverage ratio: fraction of events with strong match score & bounded uncertainty
+    # Never fabricate event coverage from ranking score when per-event scores are absent.
     if ev_sc:
         if ev_unc and len(ev_unc) == len(ev_sc):
             strong_cnt = sum(1 for sc, un in zip(ev_sc, ev_unc) if sc >= 0.55 and un <= 0.65)
@@ -76,47 +162,21 @@ def assess_search_evidence(
             strong_cnt = sum(1 for sc in ev_sc if sc >= 0.55)
         ev_cov = float(strong_cnt) / float(len(ev_sc))
     else:
-        ev_cov = 1.0 if top1 >= 0.55 else 0.0
+        ev_cov = 0.0
     mean_unc = float(np.mean(ev_unc)) if ev_unc else 0.5
 
-    rel_norm = str(relation_status or "unknown").strip().lower()
-    if rel_norm == "contradicted":
-        status = EvidenceState.CONTRADICTED
-        insufficient = True
-        verified = False
-    elif expected_literal and not lexical_hit_top1 and (raw_vis and raw_top1 < 0.22):
-        # Missing exact literal evidence + weak visual evidence -> unknown (never auto-contradicted)
-        status = EvidenceState.UNKNOWN
-        insufficient = True
-        verified = False
-    else:
-        # Calibrator (if provided from clean train) drives probability; otherwise conservative rule check
-        weak_visual = bool(raw_vis and raw_top1 < 0.16 and raw_margin < 0.02)
-        if calibrator is not None and "intercept" in calibrator:
-            lin = (
-                float(calibrator.get("intercept", 0.0))
-                + float(calibrator.get("w_raw_top1", 0.0)) * raw_top1
-                + float(calibrator.get("w_raw_z", 0.0)) * raw_z
-                + float(calibrator.get("w_margin", 0.0)) * raw_margin
-                + float(calibrator.get("w_ev_cov", 0.0)) * ev_cov
-                + float(calibrator.get("w_unc", 0.0)) * mean_unc
+    if req_lits:
+        if literal_verification is not None:
+            lit_ok = bool(literal_verification.get("verified_all")) and bool(
+                literal_verification.get("matched_in_scope")
             )
-            cal_prob = float(1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, lin)))))
         else:
-            cal_prob = None
+            lit_ok = bool(lexical_hit_top1)
+    else:
+        lit_ok = True
 
-        if weak_visual or (ev_cov < 0.35 and margin < 0.05) or (cal_prob is not None and cal_prob < float(calibrator.get("unknown_thresh", 0.35))):
-            status = EvidenceState.UNKNOWN
-            insufficient = True
-            verified = False
-        elif ev_cov >= 0.75 and (margin >= 0.08 or pool_z >= 1.0) and rel_norm in ("supported", "unknown"):
-            status = EvidenceState.SUPPORTED
-            insufficient = False
-            verified = True
-        else:
-            status = EvidenceState.PARTIAL
-            insufficient = False
-            verified = bool(ev_cov >= 0.5 and rel_norm == "supported")
+    rel_norm = str(relation_status or "unknown").strip().lower()
+    weak_visual = bool(raw_vis and (raw_top1 < 0.16 or (raw_top1 < 0.22 and raw_margin < 0.02)))
 
     cal_conf: float | None = None
     if calibrator is not None and "intercept" in calibrator:
@@ -130,6 +190,40 @@ def assess_search_evidence(
         )
         cal_conf = round(float(1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, lin))))), 4)
 
+    if rel_norm == "contradicted" or speaker_mismatch:
+        status = EvidenceState.CONTRADICTED
+        insufficient = True
+        verified = False
+    elif req_lits and not lit_ok:
+        # Missing required exact literal in video/scope -> unknown (never infer supported from ranking score).
+        status = EvidenceState.UNKNOWN
+        insufficient = True
+        verified = False
+    elif req_lits and lit_ok:
+        # Exact literal matched in video & temporal scope; still respect calibrated threshold if provided.
+        if cal_conf is not None and cal_conf < float(calibrator.get("unknown_thresh", 0.35)):
+            status = EvidenceState.PARTIAL
+            insufficient = False
+            verified = False
+        else:
+            status = EvidenceState.SUPPORTED
+            insufficient = False
+            verified = True
+    elif weak_visual or (not ev_sc) or (ev_cov < 0.35 and margin < 0.05) or (
+        cal_conf is not None and cal_conf < float(calibrator.get("unknown_thresh", 0.35))
+    ):
+        status = EvidenceState.UNKNOWN
+        insufficient = True
+        verified = False
+    elif ev_cov >= 0.75 and (margin >= 0.08 or pool_z >= 1.0) and rel_norm in ("supported", "unknown"):
+        status = EvidenceState.SUPPORTED
+        insufficient = False
+        verified = True
+    else:
+        status = EvidenceState.PARTIAL
+        insufficient = False
+        verified = bool(ev_cov >= 0.5 and rel_norm == "supported")
+
     return {
         "request_processed": True,
         "candidate_retrieved": True,
@@ -137,6 +231,7 @@ def assess_search_evidence(
         "evidence_status": status.value,
         "insufficient_evidence": insufficient,
         "calibrated_confidence": cal_conf,
+        "literal_verification": dict(literal_verification) if literal_verification is not None else None,
         "signals": {
             "top1_score": round(top1, 4),
             "top1_top2_margin": round(margin, 4),
@@ -145,7 +240,9 @@ def assess_search_evidence(
             "raw_visual_margin": round(raw_margin, 4),
             "raw_visual_z": round(raw_z, 4),
             "event_coverage_ratio": round(ev_cov, 4),
+            "event_scores_available": bool(ev_sc),
             "mean_event_uncertainty": round(mean_unc, 4),
-            "lexical_hit_top1": 1.0 if lexical_hit_top1 else 0.0,
+            "lexical_hit_top1": 1.0 if (bool(req_lits) and lit_ok) else 0.0,
+            "required_literals_count": float(len(req_lits)),
         },
     }

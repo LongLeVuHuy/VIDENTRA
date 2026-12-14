@@ -321,32 +321,77 @@ def _format_pipeline_search_payload(
         result["relation_assessment"] = assessment
     evidence_assessment = search_result.get("evidence_assessment")
     if evidence_assessment is None:
-        from videntra.ranking.evidence_reliability import assess_search_evidence
+        from videntra.ranking.evidence_reliability import (
+            assess_search_evidence,
+            extract_required_literals,
+        )
+        from videntra.retrieval.lexical_evidence import verify_literal_evidence
 
-        top_sc = [float(r.get("ranking_score", 0.0)) for r in results]
-        raw_vis_map = diag_raw.get("top_raw_visual_scores") or {}
-        if isinstance(raw_vis_map, dict) and raw_vis_map:
-            raw_vis: list[float] | None = [
-                float(raw_vis_map.get(str(r.get("video_id", "")), r.get("ranking_score", 0.0)))
-                for r in results
-            ]
+        ev_pool = search_result.get("evidence_pool") or {}
+        pool_scores = ev_pool.get("evidence_pool_scores") or diag_raw.get("evidence_pool_scores")
+        if isinstance(pool_scores, (list, tuple)) and pool_scores:
+            top_sc = [float(s) for s in pool_scores]
         else:
-            raw_vis = [
-                float(getattr(m, "visual_score"))
-                for m in moments
-                if getattr(m, "visual_score", None) is not None
-            ] or None
+            top_sc = [float(r.get("ranking_score", 0.0)) for r in results]
+
+        pool_raw_vis = ev_pool.get("evidence_pool_raw_visual_scores") or diag_raw.get("evidence_pool_raw_visual_scores")
+        if isinstance(pool_raw_vis, (list, tuple)) and pool_raw_vis:
+            raw_vis: list[float] | None = [float(s) for s in pool_raw_vis]
+        else:
+            raw_vis_map = diag_raw.get("top_raw_visual_scores") or {}
+            if isinstance(raw_vis_map, dict) and raw_vis_map:
+                raw_vis = [
+                    float(raw_vis_map.get(str(r.get("video_id", "")), r.get("ranking_score", 0.0)))
+                    for r in results
+                ]
+            else:
+                raw_vis = [
+                    float(getattr(m, "visual_score"))
+                    for m in moments
+                    if getattr(m, "visual_score", None) is not None
+                ] or None
+
         top1_spans = results[0].get("event_spans", []) if results else []
         ev_sc = [float(sp.get("score", 0.0)) for sp in top1_spans if isinstance(sp, dict)]
         rel_st = str((rel_assessments[0] or {}).get("status", "unknown")) if rel_assessments else "unknown"
-        lex_boosted = set((diag_raw.get("lexical_lean") or {}).get("boosted_vids") or ())
         top1_vid = str(results[0].get("video_id", "")) if results else ""
+        orig_query = str(
+            ev_pool.get("original_query")
+            or diag_raw.get("original_query")
+            or getattr(pipeline, "_last_original_query", "")
+            or ""
+        )
+        req_lits, lit_mod = extract_required_literals(orig_query, query_graph_dict)
+        lit_ver: dict[str, Any] | None = None
+        if req_lits and top1_vid:
+            top1_res = results[0]
+            s_ms = float(top1_res.get("moment_start_seconds", 0.0)) * 1000.0
+            e_ms = float(top1_res.get("moment_end_seconds", 0.0)) * 1000.0
+            top1_ev = list(top1_res.get("evidence") or ())
+            if rel_assessments and isinstance(rel_assessments[0], dict):
+                top1_ev.extend(rel_assessments[0].get("evidence") or ())
+            lit_ver = verify_literal_evidence(
+                getattr(pipeline, "db_conn", None),
+                top1_vid,
+                req_lits,
+                start_ms=s_ms,
+                end_ms=e_ms,
+                modality=lit_mod,
+                moment_evidence=top1_ev,
+            )
+            lex_hit_verified = bool(lit_ver.get("verified_all") and lit_ver.get("matched_in_scope"))
+        else:
+            lex_hit_verified = False
+
         evidence_assessment = assess_search_evidence(
             top_scores=top_sc,
             raw_visual_scores=raw_vis,
             event_scores=ev_sc,
-            lexical_hit_top1=(top1_vid in lex_boosted) if top1_vid else False,
+            required_literals=req_lits,
+            literal_verification=lit_ver,
+            lexical_hit_top1=lex_hit_verified,
             relation_status=rel_st,
+            speaker_mismatch=bool(lit_ver.get("speaker_mismatch", False)) if lit_ver else False,
         )
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
     sr_timings = dict(search_result.get("timings") or {})

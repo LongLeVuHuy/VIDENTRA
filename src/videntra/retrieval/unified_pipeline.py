@@ -1210,6 +1210,7 @@ class UnifiedMultimodalSearchPipeline:
             lock_wait_ms = round((t_lock_acq - t_wait0) * 1000.0, 2)
             self.last_timings = {}
             self.last_diagnostics = {}
+            self._last_evidence_pool = {}
             moments = self.search(**kwargs)
             verify_start = time.perf_counter()
             relation_assessments = self._verify_relations(kwargs["query"], moments) if verify_relations else []
@@ -1271,6 +1272,7 @@ class UnifiedMultimodalSearchPipeline:
                 "ranked_videos": ranked_videos,
                 "timings": timings,
                 "diagnostics": diagnostics,
+                "evidence_pool": dict(getattr(self, "_last_evidence_pool", {}) or {}),
                 "query_graph": qg_obj.to_dict() if qg_obj is not None else None,
                 "parser_status": parser_status,
                 "relation_assessments": relation_assessments,
@@ -1993,18 +1995,25 @@ class UnifiedMultimodalSearchPipeline:
         top_n = max(1, int(cfg.get("top_n_videos", 5)))
         mode = str(cfg.get("mode", "full_selective"))
         u_mode = str(cfg.get("uncertainty_mode", "standardized_z"))
+        u_path = str(cfg.get("uncertainty_model_path") or "")
+        u_cal = dict(cfg.get("uncertainty_calibrator") or {})
+        u_sig = (u_mode, u_path, tuple(sorted((str(k), float(v)) if isinstance(v, (int, float)) else (str(k), str(v)) for k, v in u_cal.items())))
         c_mode = str(cfg.get("scorer_mode", "training_free"))
-        if self._selective_u_est is None or getattr(self._selective_u_est, "mode", None) != u_mode:
+        c_path = str(cfg.get("candidate_model_path") or "")
+        c_sig = (c_mode, c_path)
+        if self._selective_u_est is None or getattr(self, "_selective_u_sig", None) != u_sig:
             self._selective_u_est = EventUncertaintyEstimator(
                 mode=u_mode,
                 booster_path=cfg.get("uncertainty_model_path"),
                 calibrator=cfg.get("uncertainty_calibrator"),
             )
-        if self._selective_c_scorer is None or getattr(self._selective_c_scorer, "mode", None) != c_mode:
+            self._selective_u_sig = u_sig
+        if self._selective_c_scorer is None or getattr(self, "_selective_c_sig", None) != c_sig:
             self._selective_c_scorer = CandidateSpanQualityScorer(
                 mode=c_mode,
                 booster_path=cfg.get("candidate_model_path"),
             )
+            self._selective_c_sig = c_sig
 
         reloc_stats: dict[str, Any] = {"videos_processed": 0, "videos_relocated": 0, "events_relocated": 0}
         for cvid in list(cand_vids)[:top_n]:
@@ -3039,7 +3048,54 @@ class UnifiedMultimodalSearchPipeline:
         t_s2_end = time.perf_counter()
         t_vpg_neural_ms = t_vpg_48f_ms + t_c2f_128f_ms
 
+        if getattr(self, "_capture_reloc_inputs", False):
+            cap_map: dict[str, dict[str, Any]] = {}
+            for m_cap in final_results[:5]:
+                cvid = str(m_cap.video_id)
+                chain_cap = vpg_chains.get(cvid)
+                if chain_cap is None or not chain_cap.spans:
+                    continue
+                fd_c = None
+                if mb128 is not None:
+                    fd_c = mb128["frame_data"].get(f"full::{cvid}") or mb128["frame_data"].get(cvid)
+                if fd_c is None:
+                    fd_c = mb48["frame_data"].get(f"full::{cvid}") or mb48["frame_data"].get(cvid)
+                if fd_c is None or "pts_sec" not in fd_c:
+                    continue
+                ts_c = np.asarray(fd_c["pts_sec"], dtype=np.float64)
+                dur_c = float(self.video_durations.get(cvid, fd_c.get("duration", ts_c[-1] if ts_c.size else 60.0)))
+                bb_c: dict[str, np.ndarray] = {}
+                sim_c = None
+                f_used_c: dict[str, np.ndarray] = {}
+                for b in active_bbs:
+                    if b in fd_c and b in cl_embs_mb:
+                        fe_c = np.asarray(fd_c[b], dtype=np.float32)
+                        f_used_c[b] = fe_c
+                        fe_cn = fe_c / np.maximum(1e-6, np.linalg.norm(fe_c, axis=-1, keepdims=True))
+                        ce_cn = np.asarray(cl_embs_mb[b], dtype=np.float32)
+                        ce_cn = ce_cn / np.maximum(1e-6, np.linalg.norm(ce_cn, axis=-1, keepdims=True))
+                        sb_c = (ce_cn @ fe_cn.T).astype(np.float64)
+                        bb_c[b] = sb_c
+                        sim_c = sb_c if sim_c is None else (sim_c + sb_c)
+                if sim_c is None or not bb_c:
+                    continue
+                ev_sig_c = event_sigs_map.get(cvid) or {}
+                cap_map[cvid] = {
+                    "base_spans": np.array([[sp.start_sec, sp.end_sec] for sp in chain_cap.spans], dtype=np.float64),
+                    "dense_curve": sim_c / float(len(bb_c)),
+                    "bb_curves": bb_c,
+                    "frame_embeddings": f_used_c["sig400"] if "sig400" in f_used_c else next(iter(f_used_c.values())),
+                    "timestamps_sec": ts_c,
+                    "duration_sec": dur_c,
+                    "relations_to_prev": list(sub_clause_rels),
+                    "seed_spans": ev_sig_c.get("seed_spans"),
+                    "p_start_global": ev_sig_c.get("p_start_global"),
+                    "p_end_global": ev_sig_c.get("p_end_global"),
+                }
+            self._last_captured_reloc_inputs = cap_map
+
         if stage_callback is not None:
+            pool_interim = list(final_results[:20])
             t_parse_p = (t_parse_end - t_start) * 1000.0
             t_encode_p = (t_encode_end - t_parse_end) * 1000.0
             t_s1_p = (t_s1_end - t_s1_start) * 1000.0
@@ -3062,6 +3118,7 @@ class UnifiedMultimodalSearchPipeline:
                 "t_total_ms": (t_s2_end - t_start) * 1000.0,
             }
             interim_diag = {
+                "original_query": getattr(self, "_last_original_query", query),
                 "stage2_retrieval_path": "lean_vpg_cascade_dense128" if (use_dense128 and mb128 is not None) else "lean_vpg_cascade_48f",
                 "lean_vpg_cascade_used": True,
                 "coarse_to_fine_applied": bool(c2f_applied),
@@ -3071,6 +3128,16 @@ class UnifiedMultimodalSearchPipeline:
                     else ("c2f_48f_to_128f" if c2f_applied else "48f")
                 ),
                 "vlm_pending": bool(self.vlm_reranker is not None and self.vlm_reranker.enabled),
+                "evidence_pool_scores": [round(float(m.ranking_score), 5) for m in pool_interim],
+                "evidence_pool_raw_visual_scores": [
+                    round(float(base_3bb_map.get(m.video_id, getattr(m, "visual_score", 0.0) or 0.0)), 5)
+                    for m in pool_interim
+                ],
+                "evidence_pool_video_ids": [str(m.video_id) for m in pool_interim],
+                "top_raw_visual_scores": {
+                    str(m.video_id): round(float(base_3bb_map.get(m.video_id, getattr(m, "visual_score", 0.0) or 0.0)), 5)
+                    for m in pool_interim
+                },
             }
             qg_p = getattr(routing_plan, "query_graph", None) if routing_plan is not None else None
             p_status_p = str(getattr(getattr(qg_p, "parser", None), "status", None) or "validated")
@@ -3122,10 +3189,12 @@ class UnifiedMultimodalSearchPipeline:
             "t_non_neural_ms": t_s1_ms + t_s2_non_neural_ms,
             "t_total_ms": t_total_ms,
         }
+        pool_moments = list(final_results[:20])
         ranked_vids_out = [m.video_id for m in final_results[:top_k]]
         qg_obj = getattr(routing_plan, "query_graph", None) if routing_plan is not None else None
         parser_status = str(getattr(getattr(qg_obj, "parser", None), "status", None) or "unknown")
         self.last_diagnostics = {
+            "original_query": getattr(self, "_last_original_query", query),
             "lexical_status": "lean_ocr_asr_fused" if lex_boosted_vids else ("lean_ocr_asr_checked" if (lex_counts["ocr_hits"] or lex_counts["asr_hits"] or lex_counts["e5_hits"]) else "lean_no_lexical_hits"),
             "lexical_lean": {**lex_counts, "boosted_vids": lex_boosted_vids[:10]},
             "modality_intent": modality_intent,
@@ -3149,9 +3218,15 @@ class UnifiedMultimodalSearchPipeline:
                 else ("c2f_48f_to_128f" if c2f_applied else "48f")
             ),
             "visual_candidate_ids": cand_vids,
+            "evidence_pool_scores": [round(float(m.ranking_score), 5) for m in pool_moments],
+            "evidence_pool_raw_visual_scores": [
+                round(float(base_3bb_map.get(m.video_id, getattr(m, "visual_score", 0.0) or 0.0)), 5)
+                for m in pool_moments
+            ],
+            "evidence_pool_video_ids": [str(m.video_id) for m in pool_moments],
             "top_raw_visual_scores": {
-                str(cvid): round(float(base_3bb_map.get(cvid, 0.0)), 5)
-                for cvid in (ranked_vids_out or cand_vids)[:20]
+                str(m.video_id): round(float(base_3bb_map.get(m.video_id, getattr(m, "visual_score", 0.0) or 0.0)), 5)
+                for m in pool_moments
             },
             "union_candidate_ids": cand_vids,
             "union_dedup_vids": cand_vids,
@@ -4750,6 +4825,7 @@ class UnifiedMultimodalSearchPipeline:
 
         t_start = time.perf_counter()
         original_query = query
+        self._last_original_query = original_query
         self.last_translation_info = None
         if translate_vi and self.translator is not None:
             tr_res = self.translator.translate_query(original_query)
@@ -4900,9 +4976,16 @@ class UnifiedMultimodalSearchPipeline:
                     ranking_score=round(float(sc), 5),
                     match_status="visual",
                 ))
-                if len(fast_results) >= top_k:
+                if len(fast_results) >= max(20, int(top_k)):
                     break
             t_fast_end = time.perf_counter()
+            fast_pool = fast_results[:20]
+            self._last_evidence_pool = {
+                "original_query": original_query,
+                "evidence_pool_scores": [round(float(m.ranking_score), 5) for m in fast_pool],
+                "evidence_pool_raw_visual_scores": [round(float(m.ranking_score), 5) for m in fast_pool],
+                "evidence_pool_video_ids": [str(m.video_id) for m in fast_pool],
+            }
             self.last_timings = {
                 "t_parse_ms": (t_parse_end - t_start) * 1000.0,
                 "t_encode_ms": (t_encode_end - t_parse_end) * 1000.0,
@@ -4913,7 +4996,7 @@ class UnifiedMultimodalSearchPipeline:
                 "t_non_neural_ms": (t_fast_end - t_encode_end) * 1000.0,
                 "t_total_ms": (t_fast_end - t_start) * 1000.0,
             }
-            return fast_results
+            return fast_results[:top_k]
 
         lean_fallback_reasons: list[str] = []
         if should_try_lean:
@@ -7443,7 +7526,15 @@ class UnifiedMultimodalSearchPipeline:
             "after_rerank": _trace_moment_rows(after_rerank_videos),
         }
 
+        std_pool = list(final_results[:20])
         self.last_diagnostics = {
+            "original_query": original_query,
+            "evidence_pool_scores": [round(float(m.ranking_score), 5) for m in std_pool],
+            "evidence_pool_raw_visual_scores": [
+                round(float(getattr(m, "visual_score", None) if getattr(m, "visual_score", None) is not None else m.ranking_score), 5)
+                for m in std_pool
+            ],
+            "evidence_pool_video_ids": [str(m.video_id) for m in std_pool],
             "lexical_status": "complete" if fts_query and self.db_conn is not None and ablation_config not in ("A0", "A1", "A2") else "not_run",
             "modality_intent": modality_intent,
             "p85_coverage_mode": self.p85_coverage_mode,

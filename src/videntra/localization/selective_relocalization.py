@@ -8,6 +8,7 @@ Zero-Leakage & PTS-Aligned:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -60,6 +61,33 @@ CANDIDATE_FEATURE_NAMES: tuple[str, ...] = (
     "is_original_vpg",
     "k_events",
 )
+
+FEATURE_SCHEMA_VERSION = "2.0.0"
+
+
+def uncertainty_feature_schema_sha256() -> str:
+    payload = json.dumps({"version": FEATURE_SCHEMA_VERSION, "features": list(UNCERTAINTY_FEATURE_NAMES)}, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def candidate_feature_schema_sha256() -> str:
+    payload = json.dumps({"version": FEATURE_SCHEMA_VERSION, "features": list(CANDIDATE_FEATURE_NAMES)}, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _validate_booster_schema(mdl: Any, expected_names: tuple[str, ...], label: str) -> str:
+    n_feat = int(mdl.num_feature())
+    if n_feat != len(expected_names):
+        raise ValueError(f"{label} booster feature count mismatch: expected {len(expected_names)}, got {n_feat}")
+    b_names = list(mdl.feature_name() or ())
+    if b_names and not all(str(n).startswith("Column_") for n in b_names):
+        if b_names != list(expected_names):
+            raise ValueError(f"{label} booster feature order mismatch: expected {list(expected_names)}, got {b_names}")
+    try:
+        dump = mdl.dump_model()
+        return str(dump.get("objective", "") or "")
+    except Exception:
+        return ""
 
 
 def _tiou_1d(s1: float, e1: float, s2: float, e2: float) -> float:
@@ -255,31 +283,54 @@ class EventUncertaintyEstimator:
         *,
         mode: str = "standardized_z",
         booster_path: str | Path | None = None,
-        calibrator: Mapping[str, float] | None = None,
+        calibrator: Mapping[str, float | str] | None = None,
     ) -> None:
         self.mode = str(mode)
         self.booster_path = Path(booster_path) if booster_path else None
         self.calibrator = dict(calibrator or {})
         self._booster: Any = None
+        self._booster_objective: str = ""
+        self.last_telemetry: dict[str, Any] = {}
 
     def _ensure_booster(self) -> Any:
         if self._booster is None and self.booster_path and self.booster_path.is_file():
             import lightgbm as lgb
-            self._booster = lgb.Booster(model_file=str(self.booster_path))
+            mdl = lgb.Booster(model_file=str(self.booster_path))
+            self._booster_objective = _validate_booster_schema(mdl, UNCERTAINTY_FEATURE_NAMES, "EventUncertaintyEstimator")
+            self._booster = mdl
         return self._booster
 
     def score(self, feats: np.ndarray) -> np.ndarray:
         arr = np.asarray(feats, dtype=np.float64)
         if arr.ndim != 2 or arr.shape[0] == 0:
+            self.last_telemetry = {"mode": self.mode, "used_booster": False, "fallback_reason": None, "n_rows": 0}
             return np.zeros((0,), dtype=np.float64)
+        if arr.shape[1] != len(UNCERTAINTY_FEATURE_NAMES):
+            raise ValueError(
+                f"EventUncertaintyEstimator feature count mismatch: expected {len(UNCERTAINTY_FEATURE_NAMES)}, got {arr.shape[1]}"
+            )
 
         if self.mode == "learned_lgbm_calibrated":
             mdl = self._ensure_booster()
             if mdl is not None:
-                raw = np.asarray(mdl.predict(arr), dtype=np.float64)
+                score_space = str(self.calibrator.get("score_space", "raw_margin")).lower()
+                is_binary_obj = "binary" in self._booster_objective.lower()
+                use_raw = bool(score_space == "raw_margin" or is_binary_obj)
+                raw = np.asarray(mdl.predict(arr, raw_score=use_raw), dtype=np.float64)
                 a = float(self.calibrator.get("platt_a", 1.0))
                 b = float(self.calibrator.get("platt_b", 0.0))
+                self.last_telemetry = {
+                    "mode": self.mode,
+                    "used_booster": True,
+                    "fallback_reason": None,
+                    "objective": self._booster_objective,
+                    "score_space": "raw_margin" if use_raw else "prob",
+                    "n_rows": int(arr.shape[0]),
+                }
                 return 1.0 / (1.0 + np.exp(-np.clip(a * raw + b, -20.0, 20.0)))
+            fb_reason = "missing_or_unloaded_booster"
+        else:
+            fb_reason = None
 
         # idx: 0=seed_disagree, 3=center_std, 4=ent_s, 5=ent_e, 9=rel_dur, 10=dur_vs_k, 11=contrast, 12=ov_conf, 13=mid
         seed_d = arr[:, 0]
@@ -290,6 +341,14 @@ class EventUncertaintyEstimator:
         ov = arr[:, 12]
         mid = arr[:, 13]
 
+        self.last_telemetry = {
+            "mode": self.mode,
+            "used_booster": False,
+            "fallback_reason": fb_reason,
+            "objective": None,
+            "score_space": "heuristic",
+            "n_rows": int(arr.shape[0]),
+        }
         if self.mode == "rule_based":
             raw_sc = 0.45 * seed_d + 0.20 * ent + 0.15 * dur_k + 0.10 * ov + 0.10 * mid
             return np.clip(raw_sc, 0.0, 1.0)
@@ -399,8 +458,13 @@ def generate_event_span_candidates(
         c0 = 0.5 * (s0 + e0)
         old_w = max(min_dur_sec, e0 - s0)
         for scale in (0.35, 0.5, 0.7):
-            hw = max(0.5 * min_dur_sec, 0.5 * scale * old_w)
-            _add(c0 - hw, c0 + hw)
+            hw = 0.5 * scale * old_w
+            if 2.0 * hw < min_dur_sec:
+                continue
+            cand_s = c0 - hw
+            cand_e = c0 + hw
+            if cand_s >= 0.0 and cand_e <= dur:
+                _add(cand_s, cand_e)
         return candidates
 
     if mode == "asymmetric_boundary":
@@ -416,12 +480,18 @@ def generate_event_span_candidates(
         z_multi, ts, min_sep_sec=max(3.0, 0.04 * dur), max_peaks=max_peaks
     )
     if mode == "center_reloc":
-        old_w = max(min_dur_sec, min(0.45 * dur, e0 - s0))
-        local_w = max(min_dur_sec, min(0.25 * dur, 0.6 * old_w))
+        orig_w = min(dur, max(min_dur_sec, e0 - s0))
         for pid in peaks_idx:
             pt = float(ts[pid])
-            _add(pt - 0.5 * old_w, pt + 0.5 * old_w)
-            _add(pt - 0.5 * local_w, pt + 0.5 * local_w)
+            cs = pt - 0.5 * orig_w
+            ce = pt + 0.5 * orig_w
+            if cs < 0.0:
+                cs = 0.0
+                ce = min(dur, orig_w)
+            elif ce > dur:
+                ce = dur
+                cs = max(0.0, dur - orig_w)
+            _add(cs, ce)
         return candidates
 
     # full_selective: peaks + asymmetric change-point boundaries + VPG mode span
@@ -545,22 +615,48 @@ class CandidateSpanQualityScorer:
         self.mode = str(mode)
         self.booster_path = Path(booster_path) if booster_path else None
         self._booster: Any = None
+        self._booster_objective: str = ""
+        self.last_telemetry: dict[str, Any] = {}
 
     def _ensure_booster(self) -> Any:
         if self._booster is None and self.booster_path and self.booster_path.is_file():
             import lightgbm as lgb
-            self._booster = lgb.Booster(model_file=str(self.booster_path))
+            mdl = lgb.Booster(model_file=str(self.booster_path))
+            self._booster_objective = _validate_booster_schema(mdl, CANDIDATE_FEATURE_NAMES, "CandidateSpanQualityScorer")
+            self._booster = mdl
         return self._booster
 
     def score_batch(self, cand_feats: np.ndarray) -> np.ndarray:
         arr = np.asarray(cand_feats, dtype=np.float64)
         if arr.ndim != 2 or arr.shape[0] == 0:
+            self.last_telemetry = {"mode": self.mode, "used_booster": False, "fallback_reason": None, "n_rows": 0}
             return np.zeros((0,), dtype=np.float64)
+        if arr.shape[1] != len(CANDIDATE_FEATURE_NAMES):
+            raise ValueError(
+                f"CandidateSpanQualityScorer feature count mismatch: expected {len(CANDIDATE_FEATURE_NAMES)}, got {arr.shape[1]}"
+            )
         if self.mode == "learned_lgbm":
             mdl = self._ensure_booster()
             if mdl is not None:
+                self.last_telemetry = {
+                    "mode": self.mode,
+                    "used_booster": True,
+                    "fallback_reason": None,
+                    "objective": self._booster_objective,
+                    "n_rows": int(arr.shape[0]),
+                }
                 return np.clip(np.asarray(mdl.predict(arr), dtype=np.float64), 0.0, 1.0)
+            fb_reason = "missing_or_unloaded_booster"
+        else:
+            fb_reason = None
 
+        self.last_telemetry = {
+            "mode": self.mode,
+            "used_booster": False,
+            "fallback_reason": fb_reason,
+            "objective": None,
+            "n_rows": int(arr.shape[0]),
+        }
         # Training-free expected-tIoU proxy (normalized to ~[0, 1])
         sim_sig = 1.0 / (1.0 + np.exp(-np.clip(0.55 * arr[:, 0] + 0.45 * arr[:, 3], -10.0, 10.0)))
         edge_sig = 1.0 / (1.0 + np.exp(-np.clip(0.35 * (arr[:, 4] + arr[:, 5]) + 0.15 * (arr[:, 6] + arr[:, 7]), -10.0, 10.0)))
@@ -568,6 +664,39 @@ class CandidateSpanQualityScorer:
         dur_pen = np.clip(arr[:, 13] - 1.6, 0.0, 3.0) * 0.12
         raw = 0.42 * sim_sig + 0.28 * edge_sig + 0.15 * p_mass + 0.15 * arr[:, 10] - dur_pen
         return np.clip(raw, 0.0, 1.0)
+
+
+def select_events_to_refine(
+    uncertainties: Sequence[float] | np.ndarray,
+    *,
+    max_events_to_refine: int,
+    uncertainty_thresh: float,
+) -> list[int]:
+    """Select up to `max_events_to_refine` events strictly >= `uncertainty_thresh` with deterministic tie-breaking."""
+    budget = int(max_events_to_refine)
+    if budget <= 0:
+        return []
+    thresh = float(uncertainty_thresh)
+    eligible: list[tuple[float, int]] = []
+    for idx, val_raw in enumerate(uncertainties):
+        val = float(val_raw)
+        if math.isfinite(val) and val >= thresh:
+            eligible.append((-val, idx))
+    eligible.sort()
+    return [idx for _, idx in eligible[:budget]]
+
+
+def _normalize_dp_relation(rel: Any, idx: int, has_explicit_rels: bool) -> str:
+    if idx == 0:
+        return "start"
+    if not has_explicit_rels:
+        return "before"
+    if rel is None:
+        return "unknown"
+    r = str(rel).strip().lower()
+    if r in ("before", "after", "simultaneous", "unknown"):
+        return r
+    return "unknown"
 
 
 def decode_multicandidate_chain_dp(
@@ -581,13 +710,22 @@ def decode_multicandidate_chain_dp(
     anchor_weight: float = 0.20,
     order_tol_sec: float = 0.5,
 ) -> tuple[list[tuple[float, float]], dict[str, Any]]:
-    """Exact `O(K * C^2)` candidate-level DP respecting `before`, `after`, `simultaneous`, `unknown`."""
+    """Exact `O(K * C^2)` adjacent-pair (Markov order-1) DP respecting `before`, `after`, `simultaneous`, `unknown`.
+
+    Note: optimizes adjacent `(k-1, k)` transition constraints exactly; does not claim global optimality
+    over arbitrary non-adjacent constraint graphs.
+    """
     k_ev = len(candidates_per_event)
     if k_ev == 0:
         return [], {"applied": False, "n_relocated": 0}
     dur = max(1e-3, float(duration_sec))
+    has_rels = relations_to_prev is not None
     rels = [
-        str(relations_to_prev[i]) if (relations_to_prev and i < len(relations_to_prev)) else ("start" if i == 0 else "before")
+        _normalize_dp_relation(
+            relations_to_prev[i] if (has_rels and i < len(relations_to_prev)) else None,
+            i,
+            has_rels,
+        )
         for i in range(k_ev)
     ]
     uncs = np.asarray(uncertainties, dtype=np.float64) if uncertainties is not None else np.full((k_ev,), 0.5, dtype=np.float64)
@@ -614,21 +752,33 @@ def decode_multicandidate_chain_dp(
 
         for j in range(c_curr_n):
             sj, ej = candidates_per_event[k][j]
-            best_sc = -1e9
+            best_sc = -1e18
             best_i = 0
             for i in range(c_prev_n):
                 si, ei = candidates_per_event[k - 1][i]
                 trans = 0.0
-                if rel in ("before", "after"):
+                if rel == "before":
+                    # Canonical: E_{k-1} precedes E_k (si <= sj and ei <= ej)
                     if si > sj + order_tol_sec or ei > ej + order_tol_sec:
-                        # Strong penalty for chronological inversion (soft fallback if all candidates invert)
                         viol = (max(0.0, si - sj) + max(0.0, ei - ej)) / dur
                         trans -= 2.5 + 3.0 * viol
                     ov_iou = _tiou_1d(si, ei, sj, ej)
                     if ov_iou > 0.75:
-                        trans -= 1.2 * (ov_iou - 0.75)  # Duplicate/merge penalty
+                        trans -= 1.2 * (ov_iou - 0.75)
                     elif ei > sj:
-                        # Mild soft overlap penalty only for heavy overlap (>0.45 of shorter span), respecting 31.3% natural overlap
+                        min_d = max(1e-3, min(ei - si, ej - sj))
+                        ov_frac = (min(ei, ej) - max(si, sj)) / min_d
+                        if ov_frac > 0.45:
+                            trans -= 0.25 * (ov_frac - 0.45)
+                elif rel == "after":
+                    # Canonical: E_{k-1} happens after E_k (sj <= si and ej <= ei)
+                    if sj > si + order_tol_sec or ej > ei + order_tol_sec:
+                        viol = (max(0.0, sj - si) + max(0.0, ej - ei)) / dur
+                        trans -= 2.5 + 3.0 * viol
+                    ov_iou = _tiou_1d(si, ei, sj, ej)
+                    if ov_iou > 0.75:
+                        trans -= 1.2 * (ov_iou - 0.75)
+                    elif ej > si:
                         min_d = max(1e-3, min(ei - si, ej - sj))
                         ov_frac = (min(ei, ej) - max(si, sj)) / min_d
                         if ov_frac > 0.45:
@@ -638,7 +788,7 @@ def decode_multicandidate_chain_dp(
                     if ov_inter > 0.0:
                         trans += 0.15
                 else:
-                    # unknown: mild duplicate penalty only
+                    # unknown: mild duplicate penalty only, never assume before/after
                     ov_iou = _tiou_1d(si, ei, sj, ej)
                     if ov_iou > 0.85:
                         trans -= 0.6 * (ov_iou - 0.85)
@@ -686,6 +836,7 @@ def selective_relocalize_chain(
     delta_accept: float = 0.06,
     anchor_weight: float = 0.20,
     use_chain_dp: bool = True,
+    return_candidates: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Run Uncertainty-Guided Selective Temporal Re-localization on one predicted event chain."""
     spans = np.asarray(base_spans, dtype=np.float64).copy()
@@ -717,17 +868,23 @@ def selective_relocalize_chain(
     )
     unc = u_est.score(u_feats)
 
-    if max_events_to_refine >= k_ev:
-        selected_indices = set(range(k_ev))
-    else:
-        ranked_ev = np.argsort(-unc, kind="mergesort")
-        selected_indices = {
-            int(ei) for ei in ranked_ev[: max(1, int(max_events_to_refine))]
-            if float(unc[int(ei)]) >= float(uncertainty_thresh)
-        }
+    selected_indices = set(
+        select_events_to_refine(
+            unc,
+            max_events_to_refine=max_events_to_refine,
+            uncertainty_thresh=uncertainty_thresh,
+        )
+    )
 
     if not selected_indices:
-        return spans, {"applied": False, "reason": "all_events_confident", "uncertainties": unc.tolist()}
+        return np.round(spans, 4), {
+            "applied": False,
+            "reason": "no_selected_events" if int(max_events_to_refine) <= 0 else "all_events_confident",
+            "selected_indices": [],
+            "boundary_clipped_count": 0,
+            "uncertainties": [round(float(x), 4) for x in unc.tolist()],
+            "uncertainty_telemetry": dict(getattr(u_est, "last_telemetry", {})),
+        }
 
     jumps = compute_frame_change_points(frame_embeddings[:m] if frame_embeddings is not None else None, m)
     cands_all: list[list[tuple[float, float]]] = []
@@ -774,6 +931,7 @@ def selective_relocalize_chain(
         cands_all.append(cands_k)
         quals_all.append(q_k)
 
+    boundary_clipped_count = 0
     if use_chain_dp:
         chosen, dp_meta = decode_multicandidate_chain_dp(
             cands_all,
@@ -786,6 +944,8 @@ def selective_relocalize_chain(
         )
         out = np.asarray(chosen, dtype=np.float64)
         n_reloc = int(dp_meta["n_relocated"])
+        if n_reloc == 0:
+            out = spans.copy()
     else:
         out = spans.copy()
         n_reloc = 0
@@ -793,13 +953,23 @@ def selective_relocalize_chain(
             q0 = quals_all[k][0]
             best_idx = int(np.argmax(quals_all[k]))
             if best_idx > 0 and quals_all[k][best_idx] >= q0 + float(delta_accept):
-                out[k, 0], out[k, 1] = cands_all[k][best_idx]
+                cs_new, ce_new = cands_all[k][best_idx]
+                out[k, 0], out[k, 1] = cs_new, ce_new
                 n_reloc += 1
-        out = enforce_monotonic_start_order(out, dur, relations_to_prev=relations_to_prev)
+                if mode == "center_reloc" and (cs_new <= 1e-4 or ce_new >= dur - 1e-4):
+                    boundary_clipped_count += 1
+        if n_reloc > 0 and mode not in ("duration_only", "center_reloc"):
+            out = enforce_monotonic_start_order(out, dur, relations_to_prev=relations_to_prev)
 
-    return np.round(out, 4), {
+    out_meta: dict[str, Any] = {
         "applied": n_reloc > 0,
         "n_relocated": n_reloc,
         "selected_indices": sorted(selected_indices),
+        "boundary_clipped_count": int(boundary_clipped_count),
         "uncertainties": [round(float(x), 4) for x in unc.tolist()],
+        "uncertainty_telemetry": dict(getattr(u_est, "last_telemetry", {})),
+        "scorer_telemetry": dict(getattr(c_scorer, "last_telemetry", {})),
     }
+    if return_candidates:
+        out_meta["cands_all"] = cands_all
+    return np.round(out, 4), out_meta

@@ -194,3 +194,215 @@ def test_center_and_short_event_losses_focus_on_short_events():
     l_center.backward()
     # Gradient magnitude on short event 0 must exceed gradient on long event 1
     assert pred.grad[0, 0].abs().sum().item() > pred.grad[0, 1].abs().sum().item()
+
+
+def test_p0_02_platt_calibration_uses_raw_score_and_validates_booster(tmp_path) -> None:
+    import lightgbm as lgb
+    from videntra.localization.selective_relocalization import (
+        UNCERTAINTY_FEATURE_NAMES,
+        EventUncertaintyEstimator,
+    )
+
+    rng = np.random.default_rng(7)
+    X = rng.normal(size=(120, len(UNCERTAINTY_FEATURE_NAMES)))
+    y = (X[:, 0] + 0.5 * X[:, 1] > 0.0).astype(np.float64)
+    dtrain = lgb.Dataset(X, label=y, feature_name=list(UNCERTAINTY_FEATURE_NAMES))
+    bst = lgb.train({"objective": "binary", "verbose": -1, "num_leaves": 7}, dtrain, num_boost_round=15)
+    mdl_path = tmp_path / "u_test.txt"
+    bst.save_model(str(mdl_path))
+
+    pa, pb = 1.25, -0.35
+    est = EventUncertaintyEstimator(
+        mode="learned_lgbm_calibrated",
+        booster_path=mdl_path,
+        calibrator={"platt_a": pa, "platt_b": pb, "score_space": "raw_margin"},
+    )
+    preds = est.score(X[:10])
+    raw_margins = bst.predict(X[:10], raw_score=True)
+    expected = 1.0 / (1.0 + np.exp(-np.clip(pa * raw_margins + pb, -20.0, 20.0)))
+    assert np.allclose(preds, expected, atol=1e-6)
+    assert est.last_telemetry["used_booster"] is True
+    assert est.last_telemetry["score_space"] == "raw_margin"
+    assert est.last_telemetry["fallback_reason"] is None
+
+    # Wrong feature count must raise ValueError instead of silently falling back or mis-scoring
+    bad_X = rng.normal(size=(5, len(UNCERTAINTY_FEATURE_NAMES) - 1))
+    with pytest.raises(ValueError, match="feature"):
+        est.score(bad_X)
+
+
+def test_p0_04_event_selection_budget_and_threshold_edge_cases() -> None:
+    from videntra.localization.selective_relocalization import (
+        select_events_to_refine,
+        selective_relocalize_chain,
+    )
+
+    # Budget=0 is always a strict no-op even if all events are uncertain
+    assert select_events_to_refine([0.9, 0.8, 0.7], max_events_to_refine=0, uncertainty_thresh=0.0) == []
+    assert select_events_to_refine([0.9, 0.8], max_events_to_refine=-1, uncertainty_thresh=0.0) == []
+
+    # Budget >= K must STILL respect uncertainty_thresh (do not ignore threshold!)
+    assert select_events_to_refine([0.155, 0.155], max_events_to_refine=2, uncertainty_thresh=1.0) == []
+    assert select_events_to_refine([0.155, 0.80, 0.10], max_events_to_refine=6, uncertainty_thresh=0.5) == [1]
+
+    # Deterministic tie-breaking by ascending event index across K=1,2,6,12
+    for k in (1, 2, 6, 12):
+        tied = [0.60] * k
+        assert select_events_to_refine(tied, max_events_to_refine=1, uncertainty_thresh=0.35) == [0]
+        assert select_events_to_refine(tied, max_events_to_refine=3, uncertainty_thresh=0.35) == list(range(min(3, k)))
+        assert select_events_to_refine(tied, max_events_to_refine=k + 5, uncertainty_thresh=0.0) == list(range(k))
+        assert select_events_to_refine(tied, max_events_to_refine=k + 5, uncertainty_thresh=1.0) == []
+
+    # Missing/NaN uncertainty is never selected
+    assert select_events_to_refine([float("nan"), 0.75, float("inf")], max_events_to_refine=3, uncertainty_thresh=0.35) == [1]
+
+    # End-to-end budget=0 in selective_relocalize_chain returns exact base_spans unmodified
+    ts = np.linspace(1.0, 59.0, 30)
+    base = np.array([[5.0, 15.0], [20.0, 40.0]], dtype=np.float64)
+    curve = np.ones((2, 30), dtype=np.float64) * 0.2
+    out_spans, meta = selective_relocalize_chain(
+        base_spans=base,
+        dense_curve=curve,
+        frame_embeddings=None,
+        timestamps_sec=ts,
+        duration_sec=60.0,
+        max_events_to_refine=0,
+        uncertainty_thresh=0.0,
+    )
+    assert meta["applied"] is False
+    assert np.allclose(out_spans, base)
+
+
+def test_p0_05_directional_dp_and_bruteforce_oracle() -> None:
+    import itertools
+    from videntra.localization.selective_relocalization import (
+        _tiou_1d,
+        decode_multicandidate_chain_dp,
+    )
+
+    # Exact audit regression case: E0=[10,12], E1 candidates=[2,4] (0.95) and [14,16] (0.40)
+    cands = [[(10.0, 12.0)], [(2.0, 4.0), (14.0, 16.0)]]
+    quals = [[0.90], [0.95, 0.40]]
+    chosen_bef, _ = decode_multicandidate_chain_dp(
+        cands, quals, relations_to_prev=["start", "before"], uncertainties=[0.1, 0.9], duration_sec=30.0
+    )
+    assert chosen_bef[1] == pytest.approx((14.0, 16.0))
+
+    chosen_aft, _ = decode_multicandidate_chain_dp(
+        cands, quals, relations_to_prev=["start", "after"], uncertainties=[0.1, 0.9], duration_sec=30.0
+    )
+    assert chosen_aft[1] == pytest.approx((2.0, 4.0))
+
+    # Unknown must NOT impose chronological inversion penalty against earlier high-quality candidate
+    chosen_unk, _ = decode_multicandidate_chain_dp(
+        cands, quals, relations_to_prev=["start", "unknown"], uncertainties=[0.1, 0.9], duration_sec=30.0
+    )
+    assert chosen_unk[1] == pytest.approx((2.0, 4.0))
+
+    # Brute-force oracle check on K=4, C=3 with mixed relations (before, after, simultaneous, unknown)
+    rng = np.random.default_rng(101)
+    for rels in (
+        ["start", "before", "after", "simultaneous"],
+        ["start", "unknown", "before", "after"],
+        ["start", "simultaneous", "unknown", "before"],
+    ):
+        bf_cands = [
+            [(float(s), float(s + w)) for s, w in zip(rng.uniform(0, 40, 3), rng.uniform(3, 12, 3))]
+            for _ in range(4)
+        ]
+        bf_quals = [rng.uniform(0.1, 0.95, 3).tolist() for _ in range(4)]
+        bf_uncs = rng.uniform(0.1, 0.9, 4).tolist()
+        dp_chosen, dp_meta = decode_multicandidate_chain_dp(
+            bf_cands, bf_quals, relations_to_prev=rels, uncertainties=bf_uncs, duration_sec=60.0
+        )
+
+        # Brute-force enumerate all 3^4 = 81 paths under the exact adjacent-pair objective
+        best_bf_sc = -1e18
+        best_bf_idxs = None
+        for idxs in itertools.product(range(3), repeat=4):
+            sc = bf_quals[0][idxs[0]] + (0.20 * (1.0 - bf_uncs[0]) + 0.06 if idxs[0] == 0 else 0.0)
+            for k in range(1, 4):
+                si, ei = bf_cands[k - 1][idxs[k - 1]]
+                sj, ej = bf_cands[k][idxs[k]]
+                rk = rels[k]
+                trans = 0.0
+                if rk == "before":
+                    if si > sj + 0.5 or ei > ej + 0.5:
+                        trans -= 2.5 + 3.0 * (max(0.0, si - sj) + max(0.0, ei - ej)) / 60.0
+                    ov_iou = _tiou_1d(si, ei, sj, ej)
+                    if ov_iou > 0.75:
+                        trans -= 1.2 * (ov_iou - 0.75)
+                    elif ei > sj:
+                        ov_frac = (min(ei, ej) - max(si, sj)) / max(1e-3, min(ei - si, ej - sj))
+                        if ov_frac > 0.45:
+                            trans -= 0.25 * (ov_frac - 0.45)
+                elif rk == "after":
+                    if sj > si + 0.5 or ej > ei + 0.5:
+                        trans -= 2.5 + 3.0 * (max(0.0, sj - si) + max(0.0, ej - ei)) / 60.0
+                    ov_iou = _tiou_1d(si, ei, sj, ej)
+                    if ov_iou > 0.75:
+                        trans -= 1.2 * (ov_iou - 0.75)
+                    elif ej > si:
+                        ov_frac = (min(ei, ej) - max(si, sj)) / max(1e-3, min(ei - si, ej - sj))
+                        if ov_frac > 0.45:
+                            trans -= 0.25 * (ov_frac - 0.45)
+                elif rk == "simultaneous":
+                    if min(ei, ej) > max(si, sj):
+                        trans += 0.15
+                else:
+                    ov_iou = _tiou_1d(si, ei, sj, ej)
+                    if ov_iou > 0.85:
+                        trans -= 0.6 * (ov_iou - 0.85)
+                u_k = bf_quals[k][idxs[k]] + (0.20 * (1.0 - bf_uncs[k]) + 0.06 if idxs[k] == 0 else 0.0)
+                sc += trans + u_k
+            if sc > best_bf_sc:
+                best_bf_sc = sc
+                best_bf_idxs = list(idxs)
+        assert dp_meta["chosen_indices"] == best_bf_idxs
+        assert [tuple(c) for c in dp_chosen] == [bf_cands[k][best_bf_idxs[k]] for k in range(4)]
+
+
+def test_duration_only_and_center_reloc_invariance() -> None:
+    from videntra.localization.selective_relocalization import selective_relocalize_chain
+
+    ts = np.linspace(1.0, 59.0, 48)
+    base = np.array([[10.0, 30.0], [32.0, 48.0]], dtype=np.float64)  # centers 20.0, 40.0; widths 20.0, 16.0
+    # Create sharp peak around 20s for event 0 (width shrinks) and peak at 8s for event 1 (center shifts)
+    c0 = np.exp(-0.5 * ((ts - 20.0) / 2.0) ** 2)
+    c1 = np.exp(-0.5 * ((ts - 8.0) / 2.0) ** 2)
+    curves = np.stack([c0, c1], axis=0)
+
+    out_dur, _ = selective_relocalize_chain(
+        base_spans=base,
+        dense_curve=curves,
+        frame_embeddings=None,
+        timestamps_sec=ts,
+        duration_sec=60.0,
+        mode="duration_only",
+        max_events_to_refine=2,
+        uncertainty_thresh=0.0,
+        delta_accept=-0.5,
+        use_chain_dp=False,
+    )
+    for k in range(2):
+        old_c = 0.5 * (base[k, 0] + base[k, 1])
+        new_c = 0.5 * (out_dur[k, 0] + out_dur[k, 1])
+        assert abs(new_c - old_c) <= 1e-3
+
+    out_ctr, meta_ctr = selective_relocalize_chain(
+        base_spans=base,
+        dense_curve=curves,
+        frame_embeddings=None,
+        timestamps_sec=ts,
+        duration_sec=60.0,
+        mode="center_reloc",
+        max_events_to_refine=2,
+        uncertainty_thresh=0.0,
+        delta_accept=-0.5,
+        use_chain_dp=False,
+    )
+    assert "boundary_clipped_count" in meta_ctr
+    for k in range(2):
+        old_w = base[k, 1] - base[k, 0]
+        new_w = out_ctr[k, 1] - out_ctr[k, 0]
+        assert abs(new_w - old_w) <= 1e-3

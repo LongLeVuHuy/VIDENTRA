@@ -16,6 +16,7 @@ from videntra.retrieval.query_understanding import build_routed_fts5_queries
 __all__ = [
     "collect_moment_evidence",
     "query_lexical_candidates_for_lean",
+    "verify_literal_evidence",
 ]
 
 _LEX_TOK_RE = re.compile(r"[a-z0-9à-ỹ]{2,}")
@@ -299,3 +300,172 @@ def collect_moment_evidence(
     except sqlite3.Error as exc:
         raise RuntimeError("Relation evidence lookup failed") from exc
     return evidence
+
+
+def verify_literal_evidence(
+    db_conn: sqlite3.Connection | None,
+    video_id: str,
+    required_literals: list[str] | tuple[str, ...],
+    *,
+    start_ms: float | None = None,
+    end_ms: float | None = None,
+    modality: str = "ocr_or_asr",
+    scope_tolerance_ms: float = 1500.0,
+    moment_evidence: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+    expected_speaker: str | None = None,
+) -> dict[str, Any]:
+    """Verify exact normalized literal phrases on `video_id`, `modality`, and temporal scope."""
+    lits = [str(x).strip() for x in required_literals if str(x).strip()]
+    mod = str(modality or "ocr_or_asr").strip().lower()
+    if mod not in ("ocr", "asr", "ocr_or_asr"):
+        mod = "ocr_or_asr"
+    if not lits or not video_id:
+        return {
+            "required_literals": lits,
+            "modality": mod,
+            "verified_all": False,
+            "matched_in_video": False,
+            "matched_in_scope": False,
+            "speaker_mismatch": False,
+            "missing_literals": lits,
+            "matched_records": [],
+        }
+
+    records: list[dict[str, Any]] = []
+    if db_conn is not None:
+        try:
+            cur = db_conn.cursor()
+            if mod in ("ocr", "ocr_or_asr"):
+                ocr_cols = table_columns(cur, "OCRObservations")
+                if ocr_cols:
+                    sel = ["observation_id", "raw_text", "timestamp_ms"]
+                    has_norm = "normalized_text" in ocr_cols
+                    if has_norm:
+                        sel.append("normalized_text")
+                    sql = f"SELECT {', '.join(sel)} FROM OCRObservations WHERE video_id=?"
+                    for row in cur.execute(sql, (str(video_id),)):
+                        ts_val = float(row[2]) if row[2] is not None else 0.0
+                        records.append({
+                            "kind": "ocr_observation",
+                            "evidence_id": row[0],
+                            "raw_text": str(row[1] or ""),
+                            "normalized_text": str(row[3] or "") if has_norm else "",
+                            "start_ms": ts_val,
+                            "end_ms": ts_val,
+                        })
+            if mod in ("asr", "ocr_or_asr"):
+                asr_cols = table_columns(cur, "ASRSegments")
+                if asr_cols:
+                    sel = ["segment_id", "raw_text", "start_ms", "end_ms"]
+                    has_norm = "normalized_text" in asr_cols
+                    has_spk = "speaker" in asr_cols
+                    if has_norm:
+                        sel.append("normalized_text")
+                    if has_spk:
+                        sel.append("speaker")
+                    sql = f"SELECT {', '.join(sel)} FROM ASRSegments WHERE video_id=?"
+                    for row in cur.execute(sql, (str(video_id),)):
+                        s_val = float(row[2]) if row[2] is not None else 0.0
+                        e_val = float(row[3]) if row[3] is not None else s_val
+                        idx_next = 4
+                        norm_val = ""
+                        if has_norm:
+                            norm_val = str(row[idx_next] or "")
+                            idx_next += 1
+                        spk_val = str(row[idx_next] or "") if has_spk else ""
+                        records.append({
+                            "kind": "asr_segment",
+                            "evidence_id": row[0],
+                            "raw_text": str(row[1] or ""),
+                            "normalized_text": norm_val,
+                            "speaker": spk_val,
+                            "start_ms": s_val,
+                            "end_ms": e_val,
+                        })
+        except sqlite3.Error:
+            pass
+
+    for item in moment_evidence or ():
+        if not isinstance(item, dict):
+            continue
+        k_str = str(item.get("kind", "")).lower()
+        if k_str == "ocr_observation" and mod in ("ocr", "ocr_or_asr"):
+            ts_val = float(item.get("timestamp_ms", float(item.get("timestamp_seconds", 0.0)) * 1000.0))
+            records.append({
+                "kind": "ocr_observation",
+                "evidence_id": item.get("evidence_id"),
+                "raw_text": str(item.get("text") or item.get("raw_text") or ""),
+                "normalized_text": str(item.get("normalized_text") or ""),
+                "start_ms": ts_val,
+                "end_ms": ts_val,
+            })
+        elif k_str == "asr_segment" and mod in ("asr", "ocr_or_asr"):
+            s_val = float(item.get("start_ms", float(item.get("start_seconds", 0.0)) * 1000.0))
+            e_val = float(item.get("end_ms", float(item.get("end_seconds", s_val / 1000.0)) * 1000.0))
+            records.append({
+                "kind": "asr_segment",
+                "evidence_id": item.get("evidence_id"),
+                "raw_text": str(item.get("text") or item.get("raw_text") or ""),
+                "normalized_text": str(item.get("normalized_text") or ""),
+                "start_ms": s_val,
+                "end_ms": e_val,
+            })
+
+    has_scope = (start_ms is not None) and (end_ms is not None) and (float(end_ms) >= float(start_ms))
+    lo_ms = (float(start_ms) - float(scope_tolerance_ms)) if has_scope else None
+    hi_ms = (float(end_ms) + float(scope_tolerance_ms)) if has_scope else None
+
+    missing: list[str] = []
+    matched_records: list[dict[str, Any]] = []
+    all_in_video = True
+    all_in_scope = True
+
+    exp_spk = str(expected_speaker or "").strip().casefold()
+    speaker_mismatch = False
+    for lit in lits:
+        lit_video_hits: list[dict[str, Any]] = []
+        lit_scope_hits: list[dict[str, Any]] = []
+        for rec in records:
+            if contains_text_phrase(rec["raw_text"], lit) or (
+                rec["normalized_text"] and contains_text_phrase(rec["normalized_text"], lit)
+            ):
+                lit_video_hits.append(rec)
+                if not has_scope or (rec["end_ms"] >= lo_ms and rec["start_ms"] <= hi_ms):
+                    lit_scope_hits.append(rec)
+        if not lit_video_hits:
+            all_in_video = False
+            all_in_scope = False
+            missing.append(lit)
+        elif not lit_scope_hits:
+            all_in_scope = False
+            missing.append(lit)
+        else:
+            if exp_spk:
+                spk_matched = [r for r in lit_scope_hits if str(r.get("speaker", "")).strip().casefold() == exp_spk]
+                spk_known = [r for r in lit_scope_hits if str(r.get("speaker", "")).strip()]
+                if spk_known and not spk_matched:
+                    speaker_mismatch = True
+                    missing.append(lit)
+                    continue
+                best_rec = spk_matched[0] if spk_matched else lit_scope_hits[0]
+            else:
+                best_rec = lit_scope_hits[0]
+            matched_records.append({
+                "literal": lit,
+                "kind": best_rec["kind"],
+                "evidence_id": best_rec.get("evidence_id"),
+                "start_ms": best_rec["start_ms"],
+                "end_ms": best_rec["end_ms"],
+                "speaker": best_rec.get("speaker"),
+            })
+
+    return {
+        "required_literals": lits,
+        "modality": mod,
+        "verified_all": bool(all_in_video and all_in_scope and not missing and not speaker_mismatch),
+        "matched_in_video": bool(all_in_video),
+        "matched_in_scope": bool(all_in_scope),
+        "speaker_mismatch": bool(speaker_mismatch),
+        "missing_literals": missing,
+        "matched_records": matched_records,
+    }

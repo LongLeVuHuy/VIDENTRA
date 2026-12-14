@@ -30,6 +30,13 @@ from videntra.evaluation.multievent_evaluator import (
     evaluate_activitynet_full_chain,
     paired_source_group_bootstrap_ci,
 )
+from videntra.evaluation.provenance import (
+    _safe_sha256_file as _sha256,
+    can_resume_run,
+    compute_run_fingerprint,
+    evaluate_promotion_guardrails,
+    hash_predictions,
+)
 from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
 
 ROOT = Path("work/activitynet_videocomp_20261124")
@@ -41,12 +48,6 @@ OUT_ROOT = Path("work/experiments/phase9_ablations_20261213")
 REPORT_JSON = Path("benchmark/ablation_report_20261213.json")
 REPORT_MD = Path("benchmark/ablation_report_20261213.md")
 SEED = 20261213
-
-
-def _sha256(path: Path) -> str | None:
-    if not path.exists() or not path.is_file():
-        return None
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _git_provenance() -> dict[str, Any]:
@@ -239,29 +240,10 @@ def _score_predictions(raw_path: Path, queries: list[dict[str, Any]]) -> dict[st
         int(preds[q["query_id"]]["top_k_results"][0]["video_id"] == q["video_id"])
         for q in queries
     ]
-    strict_hits = []
-    for q, hit in zip(queries, per_query_hits, strict=True):
-        if not hit:
-            strict_hits.append(0)
-            continue
-        # Check non-overlap for strict ordered pairs in top-1 result
-        spans = {s["clause_id"]: s for s in preds[q["query_id"]]["top_k_results"][0]["event_spans"]}
-        ev_list = q["events"]
-        ok = True
-        for i in range(len(ev_list) - 1):
-            a_id = ev_list[i]["clause_id"]
-            b_id = ev_list[i + 1]["clause_id"]
-            rel = str(ev_list[i + 1].get("relation_to_prev", "before")).lower()
-            if rel in ("before", "after") and a_id in spans and b_id in spans:
-                sa, ea = float(spans[a_id]["start_sec"]), float(spans[a_id]["end_sec"])
-                sb, eb = float(spans[b_id]["start_sec"]), float(spans[b_id]["end_sec"])
-                if rel == "before" and ea > sb + 1e-6:
-                    ok = False
-                    break
-                if rel == "after" and eb > sa + 1e-6:
-                    ok = False
-                    break
-        strict_hits.append(int(ok))
+    strict_hits = list(scores["per_query_strict_hits"])
+    assert sum(strict_hits) == int(scores["full_chain_hit_at_1_strict_order_count"]), (
+        f"Strict hit sum mismatch: {sum(strict_hits)} != {scores['full_chain_hit_at_1_strict_order_count']}"
+    )
 
     ms_list = [float(telemetry[q["query_id"]]["ms"]) for q in queries]
     p50, p95, p99 = np.percentile(ms_list, [50, 95, 99]).round(2).tolist()
@@ -298,6 +280,7 @@ def _score_predictions(raw_path: Path, queries: list[dict[str, Any]]) -> dict[st
         "per_video_hits": per_video_hits,
         "per_chain_hits": per_query_hits,
         "per_strict_hits": strict_hits,
+        "prediction_sha256": hash_predictions(preds),
         "receipt": raw["receipt"],
     }
 
@@ -312,12 +295,31 @@ def _run_single_config(
     force: bool = False,
 ) -> dict[str, Any]:
     cfg_dir = OUT_ROOT / cfg_id
-    cfg_dir.mkdir(parents=True, exist_ok=True)
     raw_path = cfg_dir / "preds.json"
     eval_path = cfg_dir / "eval.json"
-    if eval_path.exists() and raw_path.exists() and not force:
-        print(f"[phase9] Skipping {cfg_id} (already exists at {eval_path})", flush=True)
-        return json.loads(eval_path.read_text(encoding="utf8"))
+    reloc_cfg = spec.get("selective_reloc_config") or {}
+    fp_info = compute_run_fingerprint(
+        {
+            "config_id": cfg_id,
+            "seed": SEED,
+            "online_only": bool(spec.get("online_only", False)),
+            "grounder_dir": str(spec["grounder_dir"]),
+            "selective_reloc_config": reloc_cfg,
+            "query_ids": [q["query_id"] for q in queries],
+        },
+        {
+            "manifest": MANIFEST,
+            "ids_file": IDS_FILE,
+            "uncertainty_model": reloc_cfg.get("uncertainty_model_path"),
+            "candidate_model": reloc_cfg.get("candidate_model_path"),
+            **{f"ckpt_{p.name}": p for p in sorted(Path(spec["grounder_dir"]).glob("*.pt"))},
+        },
+    )
+    if can_resume_run(cfg_dir, fp_info["fingerprint_sha256"]) and not force:
+        print(f"[phase9] Resuming verified fingerprint {cfg_id} at {eval_path}", flush=True)
+        return json.loads(eval_path.read_text(encoding="utf-8"))
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "fingerprint.json").write_text(json.dumps(fp_info, indent=2), encoding="utf-8")
 
     random.seed(SEED)
     torch.manual_seed(SEED)
@@ -461,6 +463,8 @@ def _compare_vs_baseline(
     base = evals["A0"]
     base_v = base["per_video_hits"]
     base_c = base["per_chain_hits"]
+    base_s = base["per_strict_hits"]
+    seen_pred_hashes: dict[str, str] = {base.get("prediction_sha256", ""): "A0"}
 
     comparisons: dict[str, Any] = {}
     for cfg_id, sc in evals.items():
@@ -468,6 +472,9 @@ def _compare_vs_baseline(
             continue
         ci_chain = paired_source_group_bootstrap_ci(
             sc["per_chain_hits"], base_c, groups, n_resamples=10000, seed=SEED
+        )
+        ci_strict = paired_source_group_bootstrap_ci(
+            sc["per_strict_hits"], base_s, groups, n_resamples=10000, seed=SEED
         )
         ci_video = paired_source_group_bootstrap_ci(
             sc["per_video_hits"], base_v, groups, n_resamples=10000, seed=SEED
@@ -477,23 +484,34 @@ def _compare_vs_baseline(
 
         m = sc["metrics"]
         m0 = base["metrics"]
-        k4_new = m["by_exact_chain_length"].get("4", {}).get("full_chain_hit_at_1", 0.0)
-        k4_old = m0["by_exact_chain_length"].get("4", {}).get("full_chain_hit_at_1", 0.0)
-        promo_checks = {
-            "video_hit1_guardrail_ok": (m["video_hit_at_1"] - m0["video_hit_at_1"]) >= -0.01,
-            "full_chain_guardrail_ok": (m["full_chain_hit_at_1"] - m0["full_chain_hit_at_1"]) >= -0.005,
-            "k4_guardrail_ok": (k4_new - k4_old) >= -0.03,
-            "vram_under_6gib_ok": float(sc["peak_vram_mib"]["allocated"]) < 6144.0,
-            "ci95_excludes_zero": float(ci_chain.get("ci95_low", 0.0)) > 0.0,
-        }
+        promo_checks = evaluate_promotion_guardrails(
+            n_total=len(queries),
+            cand_video_hits=sum(sc["per_video_hits"]),
+            base_video_hits=sum(base_v),
+            cand_chain_hits=sum(sc["per_chain_hits"]),
+            base_chain_hits=sum(base_c),
+            cand_by_exact_len=m["by_exact_chain_length"],
+            base_by_exact_len=m0["by_exact_chain_length"],
+            peak_vram_allocated_mib=float(sc["peak_vram_mib"]["allocated"]),
+            ci95_full_chain_low=float(ci_chain.get("ci95_low", 0.0)),
+        )
+        pred_hash = str(sc.get("prediction_sha256") or "")
+        dup_of = seen_pred_hashes.get(pred_hash) if pred_hash else None
+        if pred_hash and pred_hash not in seen_pred_hashes:
+            seen_pred_hashes[pred_hash] = cfg_id
         comparisons[cfg_id] = {
             "delta_full_chain_hit_at_1": round(m["full_chain_hit_at_1"] - m0["full_chain_hit_at_1"], 6),
+            "delta_strict_full_chain_hit_at_1": round(
+                m["full_chain_hit_at_1_strict_order"] - m0["full_chain_hit_at_1_strict_order"], 6
+            ),
             "delta_video_hit_at_1": round(m["video_hit_at_1"] - m0["video_hit_at_1"], 6),
             "ci95_full_chain": ci_chain,
+            "ci95_strict_full_chain": ci_strict,
             "ci95_video": ci_video,
             "rescued_queries": rescued,
             "harmed_queries": harmed,
             "net_rescued": rescued - harmed,
+            "duplicate_predictions_of": dup_of,
             "promotion_checks": promo_checks,
             "statistically_significant_gain": promo_checks["ci95_excludes_zero"],
         }

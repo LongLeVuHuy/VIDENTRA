@@ -4,9 +4,11 @@ from __future__ import annotations
 from collections import defaultdict
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import subprocess
 from typing import Any, Iterable, Mapping, Sequence
 
 from videntra.evaluation.split_lock import qvh_source_id
@@ -767,3 +769,155 @@ def get_cpu_thread_settings() -> dict[str, Any]:
     except Exception:
         settings["faiss_omp_max_threads"] = None
     return settings
+
+
+def _safe_sha256_file(path: Path | str | None) -> str | None:
+    if path is None:
+        return None
+    p = Path(path)
+    if not p.is_file():
+        return None
+    return sha256_file(p)
+
+
+def git_provenance(repo_root: Path | None = None) -> dict[str, Any]:
+    cwd = str(repo_root) if repo_root is not None else None
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=cwd, text=True).strip()
+        status = subprocess.check_output(["git", "status", "--porcelain"], cwd=cwd, text=True).strip()
+        dirty = bool(status)
+        if dirty:
+            diff_bytes = subprocess.check_output(["git", "diff", "HEAD"], cwd=cwd)
+            patch_sha = hashlib.sha256(diff_bytes + b"\n" + status.encode("utf-8")).hexdigest()
+        else:
+            patch_sha = None
+        return {"git_commit": commit, "git_dirty": dirty, "git_patch_sha256": patch_sha}
+    except Exception:
+        return {"git_commit": None, "git_dirty": None, "git_patch_sha256": None}
+
+
+def compute_run_fingerprint(
+    config: Mapping[str, Any],
+    file_paths: Mapping[str, Path | str | None] | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Build deterministic SHA256 fingerprint over code, patch, files, and config (P0-08)."""
+    file_hashes = {
+        str(k): _safe_sha256_file(v)
+        for k, v in sorted((file_paths or {}).items())
+    }
+    components = {
+        "git": git_provenance(repo_root),
+        "files": file_hashes,
+        "config": json.loads(json.dumps(config, sort_keys=True, default=str)),
+    }
+    canonical = json.dumps(components, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    fp = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return {"fingerprint_sha256": fp, "components": components}
+
+
+def can_resume_run(run_dir: Path, expected_fingerprint: str) -> bool:
+    """Allow resume ONLY when preds, eval, and exact matching fingerprint.json all exist."""
+    fp_path = run_dir / "fingerprint.json"
+    preds_path = run_dir / "preds.json"
+    eval_path = run_dir / "eval.json"
+    if not (fp_path.is_file() and preds_path.is_file() and eval_path.is_file()):
+        return False
+    try:
+        stored = json.loads(fp_path.read_text(encoding="utf-8"))
+        return str(stored.get("fingerprint_sha256") or "") == str(expected_fingerprint)
+    except Exception:
+        return False
+
+
+def hash_predictions(preds: Mapping[str, Any]) -> str:
+    """Compute canonical SHA256 over ranked videos and predicted event spans to detect duplicates."""
+    canon: dict[str, Any] = {}
+    for qid in sorted(preds):
+        entry = preds[qid] or {}
+        top_k = []
+        for item in entry.get("top_k_results") or ():
+            spans = [
+                {
+                    "clause_id": str(sp.get("clause_id", "")),
+                    "start_sec": round(float(sp.get("start_sec", 0.0)), 4) if sp.get("start_sec") is not None else None,
+                    "end_sec": round(float(sp.get("end_sec", 0.0)), 4) if sp.get("end_sec") is not None else None,
+                    "status": str(sp.get("status", "ok")),
+                }
+                for sp in (item.get("event_spans") or ())
+            ]
+            top_k.append({"video_id": str(item.get("video_id", "")), "event_spans": spans})
+        canon[str(qid)] = {
+            "ranked_video_ids": [str(v) for v in (entry.get("ranked_video_ids") or ())],
+            "top_k_results": top_k,
+        }
+    payload = json.dumps(canon, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def aggregate_k_ge_4(by_exact_chain_length: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate Full-Chain Hit@1 over all exact chain-length buckets with K >= 4 (`4`, `5`, `>=6`)."""
+    total_q = 0
+    total_hits = 0
+    total_strict_hits = 0
+    for key, bucket in (by_exact_chain_length or {}).items():
+        ks = str(key).strip()
+        is_ge_4 = False
+        if ks.startswith(">="):
+            try:
+                is_ge_4 = int(ks[2:]) >= 4
+            except ValueError:
+                is_ge_4 = False
+        else:
+            try:
+                is_ge_4 = int(ks) >= 4
+            except ValueError:
+                is_ge_4 = False
+        if not is_ge_4:
+            continue
+        qn = int(bucket.get("queries", 0))
+        total_q += qn
+        total_hits += int(round(float(bucket.get("full_chain_hit_at_1", 0.0)) * qn))
+        total_strict_hits += int(round(float(bucket.get("full_chain_hit_at_1_strict_order", 0.0)) * qn))
+    return {
+        "queries": total_q,
+        "hits": total_hits,
+        "strict_hits": total_strict_hits,
+        "full_chain_hit_at_1": round(total_hits / float(total_q), 6) if total_q > 0 else 0.0,
+        "full_chain_hit_at_1_strict_order": round(total_strict_hits / float(total_q), 6) if total_q > 0 else 0.0,
+    }
+
+
+def evaluate_promotion_guardrails(
+    *,
+    n_total: int,
+    cand_video_hits: int,
+    base_video_hits: int,
+    cand_chain_hits: int,
+    base_chain_hits: int,
+    cand_by_exact_len: Mapping[str, Mapping[str, Any]],
+    base_by_exact_len: Mapping[str, Mapping[str, Any]],
+    peak_vram_allocated_mib: float,
+    ci95_full_chain_low: float,
+    tol: float = 1e-9,
+) -> dict[str, Any]:
+    """Evaluate promotion guardrails using integer hit counts and explicit tolerances (P0-07)."""
+    n = max(1, int(n_total))
+    max_vh_drop_hits = int(math.floor(0.01 * n + tol))
+    max_fc_drop_hits = int(math.floor(0.005 * n + tol))
+
+    k4_new = aggregate_k_ge_4(cand_by_exact_len)
+    k4_old = aggregate_k_ge_4(base_by_exact_len)
+    k4_delta = float(k4_new["full_chain_hit_at_1"]) - float(k4_old["full_chain_hit_at_1"])
+
+    return {
+        "video_hit1_guardrail_ok": (int(cand_video_hits) - int(base_video_hits)) >= -max_vh_drop_hits,
+        "full_chain_guardrail_ok": (int(cand_chain_hits) - int(base_chain_hits)) >= -max_fc_drop_hits,
+        "k4_guardrail_ok": k4_delta >= (-0.03 - tol),
+        "k4_ge_4_queries": int(k4_new["queries"]),
+        "k4_ge_4_delta": round(k4_delta, 6),
+        "vram_under_6gib_ok": float(peak_vram_allocated_mib) < 6144.0,
+        "vram_under_5500mib_ok": float(peak_vram_allocated_mib) <= 5500.0,
+        "ci95_excludes_zero": float(ci95_full_chain_low) > 0.0,
+    }
