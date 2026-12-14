@@ -1,5 +1,11 @@
 # Tiến độ triển khai VIDENTRA
 
+## 14/12/2026 (3) — Review độc lập v5 và hướng dẫn /swarm cho benchmark công khai
+
+- [Báo cáo](audit/antigravity_swarm_review_20261214.md) · [Số liệu và hash](audit/antigravity_swarm_review_20261214.json) · [Prompt /swarm](plans/swarm_external_benchmarks.md). Review `7f2f0e5..48317ec`, snapshot Git 442 test mục tiêu đạt, working tree 1.218 passed, 4 warnings.
+- Chấm lại 4 bộ dự đoán Phase 6 và chạy mới 4 cấu hình Tune 200 câu. V4 → v5 + tái định vị auto đạt FC 58 → 59, Strict 16 → 25. V5 + tái định vị online đạt FC 49, Strict 19. Giữ mặc định v4. HTTP/SSE cho OV126 đồng nhất, OV009/010 đã tách đủ hai mệnh đề.
+- Cache Protocol A thiếu bốn tín hiệu VPG ở 1.000/1.000 bản ghi. Cờ bật OT proposals không đến generator. Đếm dấu chấm đủ tách hoàn toàn 94 mẫu Phase 8. Đề xuất dùng giao thức DMR-JRG và TVR riêng. Chưa chạy benchmark ngoài, không đụng tập niêm phong hay thay code production.
+
 ## 14/12/2026 (2) — Sửa Toàn bộ Lỗi Audit P0, Nâng cấp `VPG v5` + Tái định vị Sinkhorn OT, Dịch Việt Bảo toàn Cấu trúc & Hiệu chuẩn Bằng chứng
 
 - **Phase 0–2 (Commits `aa7e04e`, `4a2fd57`, `5779ce1` — [`critical_correctness_fixes.md`](audit/critical_correctness_fixes.md), [`corrected_relocalization_ablation.md`](../benchmark/corrected_relocalization_ablation.md)):**
