@@ -256,6 +256,7 @@ def build_unified_pipeline(
             backend=cfg.translator_backend,
             device=cfg.device,
             shared_llm_backend=shared_tr_llm,
+            structure_preserving=True,
         )
         if (cfg.translator_backend != "off" and not lazy_load)
         else None

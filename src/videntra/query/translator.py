@@ -89,7 +89,47 @@ class TranslationResult:
 
 _ALLOWED_DOUBLE_WORDS = frozenset({"had", "bye", "very", "really", "that"})
 _CONSEC_REPEAT_RE = re.compile(r"\b([A-Za-z]+)(?:\s+\1\b)+", flags=re.IGNORECASE)
+_TRANS_QUOTED_RE = re.compile(r'("[^"\n]+"|“[^”\n]+”|„[^“”\n]+“|«[^»\n]+»|(?<!\w)\'[^\'\n]+\'(?!\w))')
+_REL_CONNECTOR_MAP: dict[str, str] = {
+    "before": ", then ",
+    "after": ", then ",
+    "simultaneous": ", while ",
+    "unknown": "; ",
+}
 DEFAULT_DIACRITICS_MODEL_DIR = Path("models/translation/vit5-vietnamese-diacritics")
+
+
+def _mask_literals_for_translation(text: str) -> tuple[str, dict[str, str]]:
+    """Mask quoted OCR/ASR literals with quoted numeric sentinels so seq2seq models keep them intact."""
+    mapping: dict[str, str] = {}
+    if not text:
+        return text, mapping
+
+    def _repl(match: re.Match[str]) -> str:
+        idx = len(mapping)
+        num_code = str(99100 + idx)
+        while num_code in text:
+            idx += 1
+            num_code = str(99100 + idx)
+        mapping[num_code] = match.group(0)
+        return f'"{num_code}"'
+
+    return _TRANS_QUOTED_RE.sub(_repl, text), mapping
+
+
+def _unmask_literals_from_translation(text: str, mapping: dict[str, str]) -> str:
+    """Restore masked quoted literals verbatim from quoted/unquoted numeric sentinels."""
+    if not mapping or not text:
+        return text
+    out = text
+    for num_code, literal in mapping.items():
+        # Match sentinel even if translator kept/dropped quotes around the numeric token
+        q_pat = re.compile(rf'["\'“«]?\s*(?<!\d){re.escape(num_code)}(?!\d)\s*["\'”»]?')
+        if q_pat.search(out):
+            out = q_pat.sub(lambda _m, lit=literal: f" {lit} ", out)
+            out = re.sub(r"\s+", " ", out).strip()
+            out = re.sub(r"\s+([.,;!?])", r"\1", out)
+    return out
 
 
 def _collapse_consecutive_word_repeats(text: str) -> str:
@@ -229,6 +269,7 @@ class VietnameseToEnglishTranslator:
         shared_llm_backend: Any | None = None,
         cache_size: int = 512,
         max_new_tokens: int = 160,
+        structure_preserving: bool = False,
     ) -> None:
         bk = str(backend or "off").strip().lower()
         if bk == "auto":
@@ -248,7 +289,8 @@ class VietnameseToEnglishTranslator:
         self._shared_llm_backend = shared_llm_backend
         self.cache_size = max(0, int(cache_size))
         self.max_new_tokens = max(32, int(max_new_tokens))
-        self._cache: OrderedDict[str, tuple[str, str]] = OrderedDict()
+        self.structure_preserving = bool(structure_preserving)
+        self._cache: OrderedDict[tuple[str, bool], tuple[str, str]] = OrderedDict()
         self._lock = threading.Lock()
         self._model: Any | None = None
         self._tokenizer: Any | None = None
@@ -405,8 +447,46 @@ class VietnameseToEnglishTranslator:
         gen_toks = out_ids[0, inputs["input_ids"].shape[1]:]
         return str(self._tokenizer.decode(gen_toks, skip_special_tokens=True)).strip()
 
-    def translate_query(self, query: str) -> TranslationResult:
-        """Translate Vietnamese query to English while preserving English inputs untouched."""
+    def _translate_preserving_structure(
+        self,
+        work_text: str,
+        translate_clause_fn: Callable[[str], str],
+    ) -> str:
+        from videntra.query.rules import _CLAUSE_NEGATION_RE, decompose_query_event_chain
+
+        chain = decompose_query_event_chain(work_text)
+        if len(chain) < 2:
+            return str(translate_clause_fn(work_text) or "").strip()
+
+        pieces: list[str] = []
+        rels: list[str] = []
+        for ec in chain:
+            c_raw = str(ec.text or "").strip()
+            t_c = str(translate_clause_fn(c_raw) or "").strip().rstrip(".,;!? ").strip()
+            if not t_c:
+                t_c = c_raw.rstrip(".,;!? ").strip()
+            if len(t_c.split()) == 1 and t_c.isalpha():
+                t_c = f"they {t_c}"
+            if ec.polarity == "negative" and not _CLAUSE_NEGATION_RE.search(t_c):
+                t_c = f"without {t_c}"
+            pieces.append(t_c)
+            rels.append(str(ec.relation_to_prev or "before"))
+
+        joined = pieces[0]
+        for idx in range(1, len(pieces)):
+            conn = _REL_CONNECTOR_MAP.get(rels[idx], ", then ")
+            joined = f"{joined}{conn}{pieces[idx]}"
+        if work_text.rstrip().endswith((".", "!", "?")) and not joined.endswith((".", "!", "?")):
+            joined = f"{joined}."
+        return joined
+
+    def translate_query(
+        self,
+        query: str,
+        *,
+        structure_preserving: bool | None = None,
+    ) -> TranslationResult:
+        """Translate Vietnamese query to English while preserving English inputs, literals, and chronology."""
         raw = str(query or "").strip()
         src_lang = detect_query_language(raw)
         if not raw or src_lang != "vi" or self.backend == "off":
@@ -419,14 +499,16 @@ class VietnameseToEnglishTranslator:
                 latency_ms=0.0,
             )
 
+        use_struct = self.structure_preserving if structure_preserving is None else bool(structure_preserving)
+        cache_key = (raw, use_struct)
         t0 = time.perf_counter()
         is_unaccented_vi = (not has_vietnamese_diacritics(raw)) and (self.backend in ("opus_mt", "vinai_v2", "qwen_llm"))
 
         with self._lock:
-            cached = self._cache.get(raw)
+            cached = self._cache.get(cache_key)
             if cached is not None:
                 c_text, c_backend = cached
-                self._cache.move_to_end(raw)
+                self._cache.move_to_end(cache_key)
                 return TranslationResult(
                     original_text=raw,
                     translated_text=c_text,
@@ -439,8 +521,14 @@ class VietnameseToEnglishTranslator:
 
             try:
                 eff_backend = self.backend
+                masked_raw, lit_map = _mask_literals_for_translation(raw)
                 if is_unaccented_vi and self.unaccented_fallback_fn is not None:
-                    translated = str(self.unaccented_fallback_fn(raw) or "").strip()
+                    fb_fn = self.unaccented_fallback_fn
+                    translated = (
+                        self._translate_preserving_structure(masked_raw, fb_fn)
+                        if use_struct
+                        else str(fb_fn(masked_raw) or "").strip()
+                    )
                     eff_backend = "qwen_unaccented_fallback"
                 elif is_unaccented_vi:
                     if self._diacritic_restorer is None and self._translate_fn is None:
@@ -448,7 +536,7 @@ class VietnameseToEnglishTranslator:
                         if cand_restorer.is_available():
                             self._diacritic_restorer = cand_restorer
                     restored = (
-                        str(self._diacritic_restorer.restore(raw) or "").strip()
+                        str(self._diacritic_restorer.restore(masked_raw) or "").strip()
                         if self._diacritic_restorer is not None
                         else ""
                     )
@@ -461,15 +549,26 @@ class VietnameseToEnglishTranslator:
                             backend=self.backend,
                             latency_ms=(time.perf_counter() - t0) * 1000.0,
                         )
-                    translated = self._run_model(restored)
+                    translated = (
+                        self._translate_preserving_structure(restored, self._run_model)
+                        if use_struct
+                        else self._run_model(restored)
+                    )
                     eff_backend = f"vit5_diacritics+{self.backend}"
                 else:
-                    translated = self._run_model(raw)
+                    translated = (
+                        self._translate_preserving_structure(masked_raw, self._run_model)
+                        if use_struct
+                        else self._run_model(masked_raw)
+                    )
+                if use_struct:
+                    eff_backend = f"{eff_backend}+struct"
+                translated = _unmask_literals_from_translation(translated, lit_map)
                 if not translated:
                     translated = raw
                 if self.cache_size > 0 and translated != raw:
-                    self._cache[raw] = (translated, eff_backend)
-                    self._cache.move_to_end(raw)
+                    self._cache[cache_key] = (translated, eff_backend)
+                    self._cache.move_to_end(cache_key)
                     while len(self._cache) > self.cache_size:
                         self._cache.popitem(last=False)
                 return TranslationResult(

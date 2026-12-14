@@ -18,19 +18,27 @@ from videntra.query.rules import (
 from videntra.query.translator import detect_query_language
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "open_vocab_robustness_120.json"
+FIXTURE_320_PATH = Path(__file__).parent / "fixtures" / "open_vocab_robustness_320.json"
 _DATA = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
 _QUERIES = _DATA["queries"]
+_DATA_320 = json.loads(FIXTURE_320_PATH.read_text(encoding="utf-8"))
+_QUERIES_320 = _DATA_320["queries"]
 
 
 def test_fixture_has_at_least_120_queries_covering_all_16_categories():
     assert len(_QUERIES) >= 120
+    assert len(_QUERIES_320) >= 320
     cats = {q["category"] for q in _QUERIES}
     assert len(cats) == 16
     for c in cats:
         assert sum(1 for q in _QUERIES if q["category"] == c) >= 8
+        assert sum(1 for q in _QUERIES_320 if q["category"] == c) >= 20
+    dev_q = [q for q in _QUERIES_320 if q.get("split") == "dev"]
+    ind_q = [q for q in _QUERIES_320 if q.get("split") == "independent"]
+    assert len(dev_q) == 128 and len(ind_q) >= 192
 
 
-@pytest.mark.parametrize("item", _QUERIES, ids=[q["id"] for q in _QUERIES])
+@pytest.mark.parametrize("item", _QUERIES_320, ids=[q["id"] for q in _QUERIES_320])
 def test_query_contract_language_events_literals_and_polarity(item):
     q_txt = item["query"]
     # 1. Original query preserved verbatim as item 0 of decompose_query_clauses
@@ -80,11 +88,11 @@ def test_query_contract_language_events_literals_and_polarity(item):
 
 def test_metamorphic_groups_share_consistent_event_counts_and_relations():
     groups: dict[str, list[dict]] = {}
-    for item in _QUERIES:
+    for item in _QUERIES_320:
         mg = item.get("metamorphic_group_id")
         if mg:
             groups.setdefault(mg, []).append(item)
-    assert len(groups) >= 5
+    assert len(groups) >= 12
     for mg_id, members in groups.items():
         ks = {len(decompose_query_event_chain(m["query"])) for m in members}
         assert len(ks) == 1, f"Metamorphic group {mg_id} disagreed on K: {ks}"
