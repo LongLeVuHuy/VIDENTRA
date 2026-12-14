@@ -324,6 +324,7 @@ class UnifiedMultimodalSearchPipeline:
         fast_reranker_dir: Path | str | None = None,
         query_bank_path: Path | str | None = None,
         selective_reloc_config: Mapping[str, Any] | None = None,
+        defer_768_encode_mode: str = "deferred",
     ):
         self.db_path = resolve_env_db_path(db_path)
         self.faiss_path = resolve_env_faiss_path(faiss_path)
@@ -453,6 +454,10 @@ class UnifiedMultimodalSearchPipeline:
         self._initial_detector_covered_videos: set[str] | None = (
             {str(v) for v in detector_covered_videos} if detector_covered_videos is not None else None
         )
+        d768_mode = str(defer_768_encode_mode or "deferred").strip().lower()
+        if d768_mode not in ("deferred", "always", "conditional_fallback"):
+            raise ValueError(f"Unsupported defer_768_encode_mode={defer_768_encode_mode!r}; expected 'deferred', 'always', or 'conditional_fallback'")
+        self.defer_768_encode_mode = d768_mode
         self.detector_covered_videos: set[str] = (
             set(self._initial_detector_covered_videos)
             if self._initial_detector_covered_videos is not None
@@ -2000,7 +2005,8 @@ class UnifiedMultimodalSearchPipeline:
         u_sig = (u_mode, u_path, tuple(sorted((str(k), float(v)) if isinstance(v, (int, float)) else (str(k), str(v)) for k, v in u_cal.items())))
         c_mode = str(cfg.get("scorer_mode", "training_free"))
         c_path = str(cfg.get("candidate_model_path") or "")
-        c_sig = (c_mode, c_path)
+        c_schema = str(cfg.get("candidate_feature_schema", "legacy"))
+        c_sig = (c_mode, c_path, c_schema)
         if self._selective_u_est is None or getattr(self, "_selective_u_sig", None) != u_sig:
             self._selective_u_est = EventUncertaintyEstimator(
                 mode=u_mode,
@@ -2012,6 +2018,7 @@ class UnifiedMultimodalSearchPipeline:
             self._selective_c_scorer = CandidateSpanQualityScorer(
                 mode=c_mode,
                 booster_path=cfg.get("candidate_model_path"),
+                feature_schema=c_schema,
             )
             self._selective_c_sig = c_sig
 
@@ -2059,6 +2066,7 @@ class UnifiedMultimodalSearchPipeline:
                 seed_spans=ev_sig.get("seed_spans"),
                 p_start_global=ev_sig.get("p_start_global"),
                 p_end_global=ev_sig.get("p_end_global"),
+                inside_probs=ev_sig.get("inside_probs"),
                 backbone_curves=bb_curves,
                 uncertainty_estimator=self._selective_u_est,
                 candidate_scorer=self._selective_c_scorer,
@@ -2068,6 +2076,10 @@ class UnifiedMultimodalSearchPipeline:
                 delta_accept=float(cfg.get("delta_accept", 0.06)),
                 anchor_weight=float(cfg.get("anchor_weight", 0.20)),
                 use_chain_dp=bool(cfg.get("use_chain_dp", True)),
+                budget_strategy=str(cfg.get("budget_strategy", "fixed")),
+                budget_alpha=float(cfg.get("budget_alpha", 0.5)),
+                uncertainty_mass_target=float(cfg.get("uncertainty_mass_target", 1.5)),
+                strict_overlap_penalty=float(cfg.get("strict_overlap_penalty", 0.0)),
             )
             reloc_stats["videos_processed"] += 1
             if meta.get("applied"):
@@ -2457,6 +2469,7 @@ class UnifiedMultimodalSearchPipeline:
         t_encode_end: float,
         stage_callback: Callable[[str, dict[str, Any]], None] | None = None,
         diversity_lambda: float | None = None,
+        lazy_864_fn: Callable[[], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None = None,
     ) -> list[RankedMoment] | None:
         """Lean 3-stage cascade: 3-BB shortlist -> Adaptive 48f/128f VPG -> Weakest-Event VLM."""
         def _abort(reason: str) -> None:
@@ -2488,6 +2501,16 @@ class UnifiedMultimodalSearchPipeline:
         base_3bb_map = {cvid: sc for cvid, sc in shortlist_3bb}
         cand_vids = [cvid for cvid, _ in shortlist_3bb[:20]]
         cand_set = set(cand_vids)
+
+        if (
+            self.defer_768_encode_mode == "conditional_fallback"
+            and primary_q_864_mat is None
+            and lazy_864_fn is not None
+        ):
+            top1_sc = float(shortlist_3bb[0][1]) if shortlist_3bb else 0.0
+            top2_sc = float(shortlist_3bb[1][1]) if len(shortlist_3bb) >= 2 else 0.0
+            if len(shortlist_3bb) < 20 or (top1_sc - top2_sc) < 0.015 or top1_sc < 0.22:
+                _, _, _, primary_q_864_mat = lazy_864_fn()
 
         if self.aug_index is not None and primary_q_864_mat is not None and len(cand_vids) < 24:
             k_aug = min(160, int(self.aug_index.ntotal))
@@ -3091,6 +3114,7 @@ class UnifiedMultimodalSearchPipeline:
                     "seed_spans": ev_sig_c.get("seed_spans"),
                     "p_start_global": ev_sig_c.get("p_start_global"),
                     "p_end_global": ev_sig_c.get("p_end_global"),
+                    "inside_probs": ev_sig_c.get("inside_probs"),
                 }
             self._last_captured_reloc_inputs = cap_map
 
@@ -4941,7 +4965,7 @@ class UnifiedMultimodalSearchPipeline:
         primary_q_768: np.ndarray | None = None
         primary_q_864: np.ndarray | None = None
         primary_q_864_mat: np.ndarray | None = None
-        if not should_try_lean:
+        if (not should_try_lean) or (self.defer_768_encode_mode == "always"):
             batch_vecs, primary_q_768, primary_q_864, primary_q_864_mat = _compute_768_and_864()
         t_encode_end = time.perf_counter()
         modality_intent = self._classify_modality_intent(query, routing_plan, quoted_phrases)
@@ -5023,6 +5047,7 @@ class UnifiedMultimodalSearchPipeline:
                 t_encode_end=t_encode_end,
                 stage_callback=stage_callback,
                 diversity_lambda=diversity_lambda,
+                lazy_864_fn=_compute_768_and_864,
             )
             if lean_out is not None:
                 return lean_out
