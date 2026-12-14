@@ -18,8 +18,9 @@ Thư mục `scripts/` phân theo 5 nhóm chức năng chính. Các tệp `.py` g
 | Script | Vai trò |
 | :--- | :--- |
 | [`diagnose_v3_abcd.py`](diagnose_v3_abcd.py) | Phân loại lỗi A / B1 / B2 / C / D trên các truy vấn đúng video nhưng trượt chuỗi |
-| [`diagnose_full_chain_upgrade.py`](diagnose_full_chain_upgrade.py) | Chẩn đoán đa điểm nghẽn (§1–§5: capture, 1bb vs 3bb, lưới 48/128, fusion, Rules vs LLM) |
-| [`train_vpg_transformer.py`](train_vpg_transformer.py) | Huấn luyện `CrossModalVPGTransformer` (`vpg_sota_v3`, `vpg_sota_v3_span2d`, `vpg_sota_v4/rl`, `--w1-reward-weight`) |
+| [`train_vpg_transformer.py`](train_vpg_transformer.py) | Huấn luyện `CrossModalVPGTransformer` (`vpg_sota_v3`, `vpg_sota_v4/rl`, `VPG v5` với `--strict-order-weight`, `--boundary-focal-weight`, `--k4-chain-boost`) |
+| [`run_corrected_relocalization_ablation.py`](run_corrected_relocalization_ablation.py), [`run_adaptive_grounding_experiments.py`](run_adaptive_grounding_experiments.py) & [`eval_vpg_v5_e2e.py`](eval_vpg_v5_e2e.py) | Chạy đối chứng kiểm soát Protocol A/B sau sửa lỗi P0, huấn luyện ranker `debiased` `lambdarank` 20d và đánh giá `VPG v5 + Sinkhorn OT` E2E trên `Tune 200q` |
+| [`eval_multilingual_robustness.py`](eval_multilingual_robustness.py), [`eval_phase8_evidence_reliability.py`](eval_phase8_evidence_reliability.py) & [`profile_deferred_768d_ab.py`](profile_deferred_768d_ab.py) | Đánh giá dịch bảo toàn cấu trúc 320q (Phase 7), hiệu chuẩn 2 tầng literal + OOD bất định (Phase 8) và profiling A/B hoãn mã hóa 768d (Phase 10) |
 | [`train_fast_rerankers.py`](train_fast_rerankers.py) | Huấn luyện `LightGBM LambdaRank` (31 đặc trưng, `--backbones` 3-BB / `sig400` 1-BB) & `CrossVideoSetReranker` trên `train_clean` (`0` overlap) |
 | [`train_cross_space_text_projector.py`](train_cross_space_text_projector.py) | Huấn luyện MLP `CrossSpaceTextProjector` chiếu truy vấn `Sig400` sang không gian `PE-bigG` / `PE-L` (opt-in) |
 | [`build_offline_vlm_narrations.py`](build_offline_vlm_narrations.py) | Tạo chỉ mục mô tả VLM ngoại tuyến batched `Qwen2.5-VL-3B NF4` (`2×2` + điểm `faithfulness`) |
@@ -29,9 +30,6 @@ Thư mục `scripts/` phân theo 5 nhóm chức năng chính. Các tệp `.py` g
 | [`benchmark_vi_translation.py`](benchmark_vi_translation.py) | Benchmark dịch truy vấn `VI→EN` (`Opus-MT`, `Qwen2.5-1.5B NF4`, `VinAI v2`) trên RTX 3060 6GB |
 | [`eval_live_query_gap.py`](eval_live_query_gap.py) | Đo khoảng cách benchmark A/B/C giữa cached embeddings và truy vấn live open-vocab |
 | [`eval_full_groundtruth_comparison.py`](eval_full_groundtruth_comparison.py) | Đánh giá read-only toàn bộ `1,199q / 4,877` events (`SHA-256` verified) & đối chứng SOTA |
-| [`train_grounder_v3_local.py`](train_grounder_v3_local.py) | Huấn luyện `Grounder v3` (`use_span_2d_conv=True`) cục bộ trên RTX 3060 |
-| [`train_grounder_v4_rank.py`](train_grounder_v4_rank.py) | Huấn luyện `Grounder v4` với differentiable chain-margin ranking loss và sweep `Tune` / `Valid-Confirm` |
-| [`run_v4_tune_ablations.py`](run_v4_tune_ablations.py) | Chạy ablation cố định rank trên `Tune` cho các biến thể Grounder v4 & lưới `M=128` |
 | [`train_ltr_ranker_cv.py`](train_ltr_ranker_cv.py) | Huấn luyện bộ xếp hạng 32d Monotonic LightGBM (`5-Fold GroupKFold OOF`) |
 | [`evaluate_multimodal_ablations.py`](evaluate_multimodal_ablations.py) | Đo ablation đa phương thức (Visual + OCR + ASR) |
 | [`evaluate.py`](evaluate.py) | Entry point đánh giá tối giản |
@@ -44,7 +42,6 @@ Thư mục `scripts/` phân theo 5 nhóm chức năng chính. Các tệp `.py` g
 | [`extract_all_keyframes.py`](extract_all_keyframes.py) | Trích xuất keyframe PyAV theo presentation-order, kiểm tra JPEG hợp lệ và ghi atomic |
 | [`rebuild_corpus_hybrid_adaptive.py`](rebuild_corpus_hybrid_adaptive.py) | Tái xây dựng toàn corpus theo chiến lược `hybrid_adaptive` và remap `ASR`/`OCR` |
 | [`build_e5_text_index.py`](build_e5_text_index.py) | Tạo chỉ mục dense text `multilingual-e5-small` (`384d`) cho bằng chứng `OCR`/`ASR` & `OfflineVideoNarrations` |
-| [`build_videoprism_corpus_index.py`](build_videoprism_corpus_index.py) | Tạo và nạp chỉ mục clip/sub-clip `VideoPrism` |
 | [`prewarm_llm_query_cache.py`](prewarm_llm_query_cache.py) | Tiền tính cache kế hoạch phân rã câu hỏi (`QueryGraph`) cho `Qwen2.5-1.5B` |
 | [`export_to_aic_format.py`](export_to_aic_format.py) | Xuất kết quả theo định dạng chuẩn cuộc thi AI Challenge (`aic_kis`) |
 
