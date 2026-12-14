@@ -13,6 +13,29 @@ from videntra.relations.temporal import evaluate_temporal_order
 from videntra.timeline.maps import RationalClipMap
 
 
+@pytest.mark.parametrize("origin", [-9000, 0, 2**33])
+def test_irregular_pts_respect_half_open_boundaries(origin):
+    mapping = RationalClipMap(Fraction(origin, 90000), 1, 90000)
+    times = [mapping.pts_to_clip_time(origin + i) for i in (0, 900, 5400, 5401, 18000)]
+    assert frame_endpoints(times, Fraction(1, 100), Fraction(1, 5)) == (1, 3)
+
+
+@pytest.mark.parametrize("second,state", [
+    (None, MatchState.UNKNOWN),
+    ((float("nan"), 3), MatchState.UNKNOWN),
+    ((1.9, 3), MatchState.PARTIAL),
+    ((2, 3), MatchState.SUPPORTED),
+    ((0, 1), MatchState.CONTRADICTED),
+])
+def test_temporal_inverse_preserves_uncertainty(second, state):
+    intervals = {"a": (1, 2)}
+    if second is not None:
+        intervals["b"] = second
+    for op, a, b in [("before", "a", "b"), ("after", "b", "a")]:
+        pred = Predicate("p", "temporal", op, {"event_a": a, "event_b": b})
+        assert evaluate_temporal_order(pred, intervals).state == state
+
+
 @pytest.mark.parametrize("query", [
     "The runner crosses the line then the runner drinks water.",
     "The runner drinks water after the runner crosses the line.",
