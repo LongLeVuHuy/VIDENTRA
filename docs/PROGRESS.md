@@ -1,5 +1,10 @@
 # Tiến độ triển khai VIDENTRA
 
+## 15/12/2026 (2) — Kiểm tra handoff và soạn prompt tiếp tục Swarm
+
+- [Review](audit/swarm_handoff_review_20261215.md) và [prompt tiếp tục](plans/swarm_resume_20261215.md). 17/17 hash hợp lệ, checkpoint Stage 2 v2 nạp strict trên CPU ở epoch 1. Sửa hướng dẫn resume và kiểm tra quota trong prompt mới.
+- 18 test mục tiêu và 1.236 test toàn bộ đạt, 4 warnings. Chấm lại 24 cấu hình VPRG Dev và TVR Dev Stage 2 v1 ở K=10/30/50. Chưa có kết quả final VIDENTRA. Không train, chạy final, tạo lịch hay tắt máy trong phiên review.
+
 ## 14/12/2026 (4) — Tự điều phối agent trong /swarm
 
 - Cập nhật [prompt benchmark công khai](plans/swarm_external_benchmarks.md) để /swarm tự chọn số lượng agent và vai trò theo từng giai đoạn. Giữ cách chọn Gemini Neon (High) và Gemini Hydrogen (High) theo độ khó, cùng hướng dẫn tiết kiệm quota.
