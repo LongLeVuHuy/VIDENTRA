@@ -1,5 +1,10 @@
 # Tiến độ triển khai VIDENTRA
 
+## 21/12/2026 (2) — Quota, checkpoint và tự tiếp tục Swarm
+
+- Cập nhật [prompt /swarm](plans/swarm_upgrade_loop.md) để tự lưu định kỳ, chờ khi quota 5 giờ dưới 10% hoặc tuần dưới 3%, đặt một lịch kiểm tra rồi tự resume khi quota 5 giờ đầy và tuần còn ít nhất 3%. Giữ máy bật, tách khỏi nhánh shutdown của guard cũ.
+- 14 test hiện có về quota và resume đạt. Full suite có 1.307 passed, 1 failed do lỗi isolation TVR đã ghi nhận, 6 warnings. Chỉ đổi tài liệu, chưa chạy timer hoặc kiểm chứng tự thức trong Antigravity.
+
 ## 21/12/2026 — Kiểm tra Antigravity và vòng nâng cấp Swarm
 
 - [Báo cáo kiểm tra](audit/antigravity_review_20261221.md) và [prompt /swarm](plans/swarm_upgrade_loop.md). Nhóm mục tiêu đạt 90 test. Full suite có 1.307 passed, 1 failed, 6 warnings. Chạy riêng vẫn lỗi isolation vì postprocess TVR import evaluator.
