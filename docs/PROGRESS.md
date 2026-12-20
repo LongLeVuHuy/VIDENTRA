@@ -1,5 +1,9 @@
 # Tiến độ triển khai VIDENTRA
 
+## 21/12/2026 (4) — Đổi model thực thi Swarm
+
+- [Prompt /swarm](plans/swarm_upgrade_loop.md) dùng Helium - High cho tác vụ theo đặc tả và điều phối quota. Neon - High tiếp tục chỉ huy và suy luận sâu. Giữ nguyên các ngưỡng quota, checkpoint và tắt máy. Chưa chạy Swarm để xác nhận model trong Antigravity.
+
 ## 21/12/2026 (3) — Ưu tiên tắt máy khi quota tuần dưới 3%
 
 - [Prompt /swarm](plans/swarm_upgrade_loop.md) thay quy tắc chờ tuần ở mục (2). Khi tuần còn dưới 3%, hủy timer, lưu và kiểm tra checkpoint, xác nhận lại quota tuần rồi tắt máy sau 60 giây. Chỉ chờ tự hồi với quota 5 giờ dưới 10% khi tuần còn ít nhất 3%.
