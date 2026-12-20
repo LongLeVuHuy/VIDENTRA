@@ -1,5 +1,11 @@
 # Tiến độ triển khai VIDENTRA
 
+## 21/12/2026 — Kiểm tra Antigravity và vòng nâng cấp Swarm
+
+- [Báo cáo kiểm tra](audit/antigravity_review_20261221.md) và [prompt /swarm](plans/swarm_upgrade_loop.md). Nhóm mục tiêu đạt 90 test. Full suite có 1.307 passed, 1 failed, 6 warnings. Chạy riêng vẫn lỗi isolation vì postprocess TVR import evaluator.
+- TVR v4 epoch 10 nạp strict, smoke FP16 forward/backward trên RTX 3060 thành công. Replay 10.920 câu Dev khớp 7/8 ô. Tái hiện sai lệch hit dùng cho bootstrap, kiểm soát split/lock và cache VPRG bằng dữ liệu giả.
+- VPRG val_2 đã có receipt cho 1/3 mode đã khóa. Không chạy lại final, fine-tune hay đổi pipeline. Commit chỉ gồm tài liệu review, prompt và mục nhật ký này.
+
 ## 15/12/2026 (2) — Kiểm tra handoff và soạn prompt tiếp tục Swarm
 
 - [Review](audit/swarm_handoff_review_20261215.md) và [prompt tiếp tục](plans/swarm_resume_20261215.md). 17/17 hash hợp lệ, checkpoint Stage 2 v2 nạp strict trên CPU ở epoch 1. Sửa hướng dẫn resume và kiểm tra quota trong prompt mới.
