@@ -1,5 +1,10 @@
 # Tiến độ triển khai VIDENTRA
 
+## 21/12/2026 (3) — Ưu tiên tắt máy khi quota tuần dưới 3%
+
+- [Prompt /swarm](plans/swarm_upgrade_loop.md) thay quy tắc chờ tuần ở mục (2). Khi tuần còn dưới 3%, hủy timer, lưu và kiểm tra checkpoint, xác nhận lại quota tuần rồi tắt máy sau 60 giây. Chỉ chờ tự hồi với quota 5 giờ dưới 10% khi tuần còn ít nhất 3%.
+- 14 test mục tiêu đạt, 8 tình huống mô phỏng đúng. Full suite có 1.307 passed, 1 failed do lỗi isolation TVR đã ghi nhận, 6 warnings. Chỉ sửa tài liệu, không chạy shutdown hay đặt lịch thực.
+
 ## 21/12/2026 (2) — Quota, checkpoint và tự tiếp tục Swarm
 
 - Cập nhật [prompt /swarm](plans/swarm_upgrade_loop.md) để tự lưu định kỳ, chờ khi quota 5 giờ dưới 10% hoặc tuần dưới 3%, đặt một lịch kiểm tra rồi tự resume khi quota 5 giờ đầy và tuần còn ít nhất 3%. Giữ máy bật, tách khỏi nhánh shutdown của guard cũ.
