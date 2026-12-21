@@ -94,6 +94,7 @@ class OrderDebiasedVPGTransformer(CrossModalVPGTransformer):
         use_motion_tokens: bool = True,
         order_debias: bool = True,
         concurrence_gate: bool = True,
+        concurrence_gate_mode: str = "learned",
     ) -> None:
         super().__init__(
             backbone_dims,
@@ -111,6 +112,9 @@ class OrderDebiasedVPGTransformer(CrossModalVPGTransformer):
         )
         self.order_debias = bool(order_debias)
         self.concurrence_gate = bool(concurrence_gate)
+        self.concurrence_gate_mode = str(concurrence_gate_mode).strip().lower()
+        if self.concurrence_gate_mode not in {"learned", "explicit_simul_only"}:
+            raise ValueError(f"Unsupported concurrence_gate_mode={concurrence_gate_mode!r}")
         # Soft pairwise competition gate over [text_cos, coact, is_seq_adj, is_unknown]
         self.conc_gate_proj = nn.Linear(4, 1)
         nn.init.zeros_(self.conc_gate_proj.weight)
@@ -156,6 +160,10 @@ class OrderDebiasedVPGTransformer(CrossModalVPGTransformer):
                 is_unk[:, k, k - 1] = unk_m.float()
         else:
             is_unk.fill_(1.0)
+
+        if self.concurrence_gate_mode == "explicit_simul_only":
+            eye = torch.eye(k_ev, device=device, dtype=torch.bool).unsqueeze(0)
+            return (~(eye | is_simul)).to(dtype=dtype)
 
         feats = torch.stack([text_cos, coact, is_seq_adj, is_unk], dim=-1).to(dtype=self.conc_gate_proj.weight.dtype)
         gates = torch.sigmoid(self.conc_gate_proj(feats).squeeze(-1).float())
@@ -498,6 +506,7 @@ class OrderDebiasedVPGTransformer(CrossModalVPGTransformer):
             "clause_boundary_precision": clause_boundary_precision,
             "concurrence_gates": conc_gates,
             "v_mod": v_mod,
+            "t_ctx": t_ctx,
             "sim_meta_debug": sim_meta,
             "k_rel_bk_debug": k_rel_bk,
             "tau_dev_debug": tau_dev,
@@ -719,6 +728,7 @@ class MSTridentVPGTransformer(OrderDebiasedVPGTransformer):
         use_motion_tokens: bool = True,
         order_debias: bool = False,
         concurrence_gate: bool = True,
+        concurrence_gate_mode: str = "learned",
         trident_strides: tuple[int, ...] = (1, 2, 4, 8),
         trident_bins: int = 12,
         trident_ref_m: float = 48.0,
@@ -739,6 +749,7 @@ class MSTridentVPGTransformer(OrderDebiasedVPGTransformer):
             use_motion_tokens=use_motion_tokens,
             order_debias=order_debias,
             concurrence_gate=concurrence_gate,
+            concurrence_gate_mode=concurrence_gate_mode,
         )
         self.trident_strides = tuple(int(s) for s in trident_strides)
         self.trident_bins = int(trident_bins)
@@ -859,12 +870,15 @@ class RelAwareCHNMVPGTransformer(MSTridentVPGTransformer):
         use_motion_tokens: bool = True,
         order_debias: bool = False,
         concurrence_gate: bool = True,
+        concurrence_gate_mode: str = "learned",
         trident_strides: tuple[int, ...] = (1, 2, 4, 8),
         trident_bins: int = 12,
         trident_ref_m: float = 48.0,
         num_dummy_tokens: int = 4,
         softmin_alpha: float = 0.65,
         softmin_beta: float = 2.0,
+        d_state: int | None = None,
+        state_mode: str = "query_conditioned",
     ) -> None:
         super().__init__(
             backbone_dims,
@@ -881,6 +895,7 @@ class RelAwareCHNMVPGTransformer(MSTridentVPGTransformer):
             use_motion_tokens=use_motion_tokens,
             order_debias=order_debias,
             concurrence_gate=concurrence_gate,
+            concurrence_gate_mode=concurrence_gate_mode,
             trident_strides=trident_strides,
             trident_bins=trident_bins,
             trident_ref_m=trident_ref_m,
@@ -893,7 +908,11 @@ class RelAwareCHNMVPGTransformer(MSTridentVPGTransformer):
 
         self.softmin_alpha = float(softmin_alpha)
         self.softmin_beta = float(softmin_beta)
-        self.prepost_delta = IntraEventPrePostDelta(d_model=d_model)
+        self.state_mode = str(state_mode).strip().lower()
+        self.d_state = int(d_state) if d_state is not None else int(d_model)
+        self.prepost_delta = IntraEventPrePostDelta(
+            d_model=d_model, d_state=self.d_state, state_mode=self.state_mode
+        )
         self.rel_softmin_pool = ReliabilityGatedSoftMinPool(
             alpha=self.softmin_alpha, beta=self.softmin_beta
         )
@@ -950,7 +969,17 @@ class RelAwareCHNMVPGTransformer(MSTridentVPGTransformer):
         out["pred_spans"] = axial_pred
 
         # Strictly outside-span Pre->Post state-transition delta (zero-init residual).
-        resid, delta_v, valid_m = self.prepost_delta(out["v_mod"], axial_pred, out["tau"])
+        if self.state_mode == "query_conditioned":
+            pp = self.prepost_delta.score_bilinear(
+                out["v_mod"], axial_pred, out["tau"], clause_ctx=out["t_ctx"]
+            )
+            resid = pp["resid"]
+            delta_v = pp["v_delta"]
+            valid_m = pp["valid_mask"]
+            out["q_state_dir"] = pp["q_dir"]
+            out["prepost_state_cos"] = pp["state_cos"]
+        else:
+            resid, delta_v, valid_m = self.prepost_delta(out["v_mod"], axial_pred, out["tau"])
         clause_logits = out["clause_match_logits"] + resid
         if clause_observability is not None:
             obs = clause_observability.to(device=clause_logits.device, dtype=clause_logits.dtype)
@@ -1032,6 +1061,7 @@ def save_multiscale_vpg_checkpoint(
         "use_motion_tokens": bool(model.use_motion_tokens),
         "order_debias": bool(model.order_debias),
         "concurrence_gate": bool(model.concurrence_gate),
+        "concurrence_gate_mode": str(model.concurrence_gate_mode),
         "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
         "extra_meta": dict(extra_meta or {}),
     }
@@ -1043,6 +1073,8 @@ def save_multiscale_vpg_checkpoint(
     if isinstance(model, RelAwareCHNMVPGTransformer):
         payload["softmin_alpha"] = float(model.softmin_alpha)
         payload["softmin_beta"] = float(model.softmin_beta)
+        payload["d_state"] = int(model.d_state)
+        payload["state_mode"] = str(model.state_mode)
     return atomic_torch_save(payload, Path(dst_path))
 
 
@@ -1069,8 +1101,11 @@ def load_multiscale_vpg_checkpoint(
         use_motion_tokens=bool(ck.get("use_motion_tokens", True)),
         order_debias=bool(ck.get("order_debias", True)),
         concurrence_gate=bool(ck.get("concurrence_gate", True)),
+        concurrence_gate_mode=str(ck.get("concurrence_gate_mode", "learned")),
     )
     if mtype == "RelAwareCHNMVPGTransformer":
+        sd_keys = ck.get("state_dict") or {}
+        inferred_mode = "global_legacy" if "prepost_delta.proj.weight" in sd_keys else "query_conditioned"
         model: OrderDebiasedVPGTransformer = RelAwareCHNMVPGTransformer(
             **common_kw,
             trident_strides=tuple(ck.get("trident_strides", (1, 2, 4, 8))),
@@ -1079,6 +1114,8 @@ def load_multiscale_vpg_checkpoint(
             num_dummy_tokens=int(ck.get("num_dummy_tokens", 4)),
             softmin_alpha=float(ck.get("softmin_alpha", 0.65)),
             softmin_beta=float(ck.get("softmin_beta", 2.0)),
+            d_state=int(ck["d_state"]) if "d_state" in ck else None,
+            state_mode=str(ck.get("state_mode", inferred_mode)),
         ).to(device)
     elif mtype == "MSTridentVPGTransformer":
         model = MSTridentVPGTransformer(

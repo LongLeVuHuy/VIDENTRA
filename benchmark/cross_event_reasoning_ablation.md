@@ -104,3 +104,31 @@ Receipts:
   - `object_state_transition` `proposals_per_event` (`n=56`, có cảnh báo anchor circularity): `vs_temporal_reversal AUROC=1.0000`, `vs_cross_video_mismatch AUROC=0.8814 (pair_acc=0.8750)`.
   - Xem bảng GT đầy đủ các mode `temporal_only`/`combined_rep_anti_dbOFF` tại [temporal_grounding_ablation.md](file:///D:/PROJECT/VIDENTRA/benchmark/temporal_grounding_ablation.md).
 - **Hạn chế trung thực (Limitations):** ActivityNet Captions **không có nhãn người-theo-ID (entity track IDs) hay nhãn trạng thái đối tượng (object-state GT)** từ con người; do đó mọi chỉ số `AUROC` trên actor-swap / temporal-reversal / state-swap **đều là `[PROXY]` chẩn đoán cơ chế**, KHÔNG được coi là cải thiện GT localization. Tương tự, đầu ra VLM/detector không phải human truth, và `ASRSegments` vắng mặt trên `200/200` gold video `Tune` phải giữ nguyên trạng thái `UNKNOWN`.
+
+---
+
+## 5. Wave 7–8: Query-Conditioned Bilinear `IntraEventPrePostDelta` (`H-CORE-7` & `H-CORE-8`)
+
+Receipts:
+- `H-CORE-7`: [train_receipt.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore7_qcond_state/s42_wconc005/train_receipt.json), [eval_receipt.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore7_qcond_state/s42_wconc005/eval_tune_vprg/eval_receipt.json), [fixed_proposal_ablation_qcond.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore7_gv_ablation/fixed_proposal_ablation_qcond.json)
+- `H-CORE-8`: [train_receipt.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore8_explicit_simul_qstate/s42/train_receipt.json), [eval_receipt.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore8_explicit_simul_qstate/s42/eval_tune_vprg/eval_receipt.json), [vs_refs_video_clustered_stats.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore8_explicit_simul_qstate/s42/eval_tune_vprg/vs_refs_video_clustered_stats.json)
+
+### 5.1 Giải quyết hoàn toàn lỗi global vector (`#91`) — Kiểm chứng `[PROXY]` Phi Tuần hoàn
+Thay `proj.weight` toàn cục bằng bilinear **query-conditioned** `q_dir = norm(W_t(q_k))` và `v_delta = norm(W_v(v_post - v_pre))` (strictly exterior, `0.0` interior dependence) kèm `L_state_dir` (đối sánh đảo dấu `Pre↔Post` và `state_swap` từ donor bank `32.6K`).
+
+| Chỉ số `[PROXY / KHÔNG PHẢI GT]` | `H-CORE-6` (`model_global_weight`, `n=61`) | **`H-CORE-7` (`query_conditioned`, `n=464`)** | **`H-CORE-8` (`query_conditioned`, `explicit_simul_only`)** |
+|---|---:|---:|---:|
+| `vs_temporal_reversal_auroc` | `0.0559` *(pair_acc `9.84%`)* | **`0.9978`** *(pair_acc **`96.98%`**)* | **`0.9980`** *(quick sym)* |
+| `vs_cross_video_mismatch_auroc` | `0.4953` *(pair_acc `47.54%`)* | **`0.8676`** *(pair_acc **`87.72%`**)* | — |
+| `entity_consistency` actor-swap (`mu_corpus`, `n=163`) | `0.9995` *(pair_acc `100%`)* | **`0.9996`** *(pair_acc **`100.00%`**)* | — |
+| Kiểm chứng độc lập within-video `same-p0_ctx` (`n=1.580`) | — | **`AUROC=0.8054`** *(pair_acc **`83.42%`**, `+0.5675 vs +0.1267`)* | — |
+| `alpha_state` (residual scale) / `q_dir` pairwise cos | — | `-0.0718` / `0.0322` *(không collapse)* | **`+0.0194`** / `0.0327` *(không collapse)* |
+
+*Caveat minh bạch:* Kiểm tra within-video `same-p0_ctx` loại trừ phần lớn shortcut `+Δtau`/FiLM `p0_ctx`, dù `t_ctx` vẫn mang `ord_k` và `v_mod` mang `tau` PE. `H-CORE-8` tái lập sạch tín hiệu `q_state_dir` với `alpha_state > 0`.
+
+### 5.2 Tác động trên `VideoEvidenceGraph` (`Trident-12`, `oracle_reach_ev=654/807 = 81.04%`, `41.7s` CPU)
+- `non_graph_base`: `FC@1=20.00%, Strict=6.50%, PE@0.5=49.83%, Dup=22, AdjM=69, IdC=76, ConcSep=28/217, 0.06 ms`.
+- **`object_state_transition_dbOFF` (`query_conditioned`):** **`20.50% (+0.50pp, CI95[+0.0,+1.5], p=1.0, 1W/0L)`**, **`Dup 22→16`**, `2.31 ms` — lần đầu trụ trạng thái phi tuần hoàn cải thiện `FC@1` và giảm `Dup`.
+- **`combined_dbOFF`:** **`22.00% (+2.00pp, CI95[+0.5,+4.0], boot sig=True / McNemar p=0.125, 4W/0L)`**, `6.37 ms`.
+- **`combined_rep_anti_dbOFF`:** **`22.00% (+2.00pp, CI95[-0.5,+4.5], p=0.219, 5W/1L)`**, `PE@0.5=50.40% (+0.57pp)`, **`Dup 22→10 (-55%)`**, `AdjM 69→52`, `IdC 76→74`, `6.36 ms`.
+- Cả `H-CORE-7` lẫn `H-CORE-8` giữ trạng thái **`HOLD`** (`NR-22`/`NR-23`, không nhân rộng 3 seed do hồi quy `Tune Strict -3.00pp`).

@@ -52,6 +52,7 @@ from videntra.localization.counterfactual_negatives import (
     _apply_lexical_swap,
     assert_allowed_chnm_split,
     compute_chnm_margin_loss,
+    compute_state_dir_reversal_loss,
     sample_disjoint_order_swap,
     sample_entity_or_state_swap,
     sample_partial_chain_swap,
@@ -221,10 +222,12 @@ def sample_from_chnm_donor_bank(
     valid_mask = torch.zeros((b_sz,), dtype=torch.bool, device=device)
     donor_cos = torch.zeros((b_sz,), dtype=torch.float32, device=device)
     provenance = ["none"] * b_sz
+    swap_clause_idx = [-1] * b_sz
     if int(bank["size"]) == 0 or not bbs:
         return {
             "clause_embs": out_ce, "word_shares": word_shares.clone(), "rel_ids": rel_ids.clone(),
             "valid_mask": valid_mask, "donor_cos": donor_cos, "provenance": provenance,
+            "swap_clause_idx": swap_clause_idx,
         }
 
     embs_cpu = bank["embs_cpu"]
@@ -301,8 +304,10 @@ def sample_from_chnm_donor_bank(
         for b in bbs:
             out_ce[b][bi, ki_b] = embs_cpu[b][di_b].to(device=device, dtype=dtype)
         valid_mask[bi] = True
-        donor_cos[bi] = sc_b
+        donor_cos_out = donor_cos
+        donor_cos_out[bi] = sc_b
         provenance[bi] = pv_b
+        swap_clause_idx[bi] = int(ki_b)
 
     return {
         "clause_embs": out_ce,
@@ -311,6 +316,7 @@ def sample_from_chnm_donor_bank(
         "valid_mask": valid_mask,
         "donor_cos": donor_cos,
         "provenance": provenance,
+        "swap_clause_idx": swap_clause_idx,
     }
 from videntra.localization.multiscale_vpg import (
     MSTridentVPGTransformer,
@@ -462,9 +468,12 @@ def train_single_seed_with_ckpt(
     use_motion_tokens: bool = True,
     order_debias: bool = True,
     concurrence_gate: bool = True,
+    concurrence_gate_mode: str = "learned",
     arch: str = "order_debiased",
     trident_loss_weight: float = 1.0,
     chnm_loss_weight: float = 0.0,
+    state_dir_loss_weight: float = 0.0,
+    state_mode: str = "query_conditioned",
     chnm_split_name: str = "train_clean",
     init_weights_from: Path | None = None,
     head_warmup_epochs: int = 0,
@@ -506,7 +515,7 @@ def train_single_seed_with_ckpt(
         model_cls = MSTridentVPGTransformer
     else:
         model_cls = OrderDebiasedVPGTransformer
-    model = model_cls(
+    model_kw: dict[str, Any] = dict(
         backbone_dims=backbone_dims,
         d_model=d_model,
         d_grid=d_grid,
@@ -520,7 +529,11 @@ def train_single_seed_with_ckpt(
         use_motion_tokens=use_motion_tokens,
         order_debias=order_debias,
         concurrence_gate=concurrence_gate,
-    ).to(dev)
+        concurrence_gate_mode=concurrence_gate_mode,
+    )
+    if arch == "rel_aware_chnm":
+        model_kw["state_mode"] = state_mode
+    model = model_cls(**model_kw).to(dev)
     warm_start_info: dict[str, Any] | None = None
     if init_weights_from is not None and resume_ckpt is None:
         if not isinstance(model, RelAwareCHNMVPGTransformer):
@@ -555,6 +568,7 @@ def train_single_seed_with_ckpt(
     mid_epoch_ckpts_saved = 0
     chnm_stats: dict[str, int] = {}
     chnm_prov_stats: dict[str, int] = {}
+    state_dir_stats: dict[str, int] = {"steps": 0, "rev_events": 0, "swap_pairs": 0}
     best_ckpt_path = out_dir / f"vpg_transformer_s{seed}.pt"
     best_stage2_ckpt_path = out_dir / f"best_stage2_s{seed}.pt"
     latest_ckpt_path = out_dir / f"latest_s{seed}.pt"
@@ -567,10 +581,13 @@ def train_single_seed_with_ckpt(
         "arch": arch,
         "order_debias": order_debias,
         "concurrence_gate": concurrence_gate,
+        "concurrence_gate_mode": concurrence_gate_mode,
         "strict_order_weight": strict_order_weight,
         "conc_preserve_weight": conc_preserve_weight,
         "trident_loss_weight": trident_loss_weight,
         "chnm_loss_weight": chnm_loss_weight,
+        "state_dir_loss_weight": state_dir_loss_weight,
+        "state_mode": state_mode,
         "boundary_focal_weight": boundary_focal_weight,
         "k4_chain_boost": k4_chain_boost,
         "init_weights_from": str(init_weights_from) if init_weights_from is not None else None,
@@ -730,6 +747,8 @@ def train_single_seed_with_ckpt(
 
                 pos_ml = out["video_match_logit"].float()
                 use_chnm_loss = is_chnm and float(chnm_loss_weight) > 0.0
+                q_dir_sw_step: torch.Tensor | None = None
+                sw_mask_bk_step: torch.Tensor | None = None
                 if use_chnm_loss:
                     # Rotate all 6 relation-aware counterfactuals (1 per step => full 4-axis coverage every 6 steps!)
                     neg_batches: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -776,6 +795,7 @@ def train_single_seed_with_ckpt(
                             chnm_stats["partial_swap"] = chnm_stats.get("partial_swap", 0) + int(p_m.sum().item())
                     elif slot in (1, 3, 5) and int(gt.shape[0]) >= 2:
                         sw_axis = {1: "state_swap", 3: "actor_swap", 5: "object_swap"}[slot]
+                        sw_cidxs: list[int] | None = None
                         if donor_bank is not None and b_texts is not None:
                             q_vids = [str(bk_items[ii].get("video_id", "")) for ii in idx_list] if bk_items else None
                             b_res = sample_from_chnm_donor_bank(
@@ -786,6 +806,7 @@ def train_single_seed_with_ckpt(
                             vm_es, ce_es, ws_es, rel_es, prov_es = (
                                 b_res["valid_mask"], b_res["clause_embs"], b_res["word_shares"], b_res["rel_ids"], b_res["provenance"]
                             )
+                            sw_cidxs = list(b_res.get("swap_clause_idx") or [])
                         else:
                             es_res = sample_entity_or_state_swap(
                                 ce_in, batch["word_shares"], batch["rel_ids"],
@@ -794,6 +815,7 @@ def train_single_seed_with_ckpt(
                             vm_es, ce_es, ws_es, rel_es, prov_es = (
                                 es_res.valid_mask, es_res.clause_embs, es_res.word_shares, es_res.rel_ids, es_res.provenance
                             )
+                            sw_cidxs = list(es_res.swap_indices)
                         if bool(vm_es.any()):
                             es_out = model(
                                 frame_embs=fe_in, clause_embs=ce_es, pts_sec=batch["pts_sec"],
@@ -805,9 +827,35 @@ def train_single_seed_with_ckpt(
                             for vi, pv in zip(vm_es.tolist(), prov_es):
                                 if vi:
                                     chnm_prov_stats[pv] = chnm_prov_stats.get(pv, 0) + 1
+                            if sw_axis == "state_swap" and "q_state_dir" in es_out and sw_cidxs is not None:
+                                q_dir_sw_step = es_out["q_state_dir"]
+                                sm_bk = torch.zeros_like(out["prepost_valid_mask"], dtype=torch.bool)
+                                for bi_s, (vi_s, ki_s) in enumerate(zip(vm_es.tolist(), sw_cidxs)):
+                                    if vi_s and 0 <= int(ki_s) < sm_bk.shape[1]:
+                                        sm_bk[bi_s, int(ki_s)] = True
+                                sw_mask_bk_step = sm_bk
                     loss = loss + float(chnm_loss_weight) * compute_chnm_margin_loss(pos_ml, neg_batches)
                 else:
                     loss = loss + 0.30 * F.binary_cross_entropy_with_logits(pos_ml, torch.ones_like(pos_ml))
+
+                if (
+                    is_chnm
+                    and float(state_dir_loss_weight) > 0.0
+                    and "q_state_dir" in out
+                    and bool(out["prepost_valid_mask"].any())
+                ):
+                    l_sd = compute_state_dir_reversal_loss(
+                        out["q_state_dir"],
+                        out["prepost_delta_v"],
+                        out["prepost_valid_mask"],
+                        q_dir_swap=q_dir_sw_step,
+                        swap_valid_mask=sw_mask_bk_step,
+                    )
+                    loss = loss + float(state_dir_loss_weight) * l_sd
+                    state_dir_stats["steps"] += 1
+                    state_dir_stats["rev_events"] += int(out["prepost_valid_mask"].sum().item())
+                    if sw_mask_bk_step is not None:
+                        state_dir_stats["swap_pairs"] += int((sw_mask_bk_step & out["prepost_valid_mask"].bool()).sum().item())
 
                 b_sz = int(gt.shape[0])
                 neg_mod = max(2, int(neg_every))
@@ -925,6 +973,21 @@ def train_single_seed_with_ckpt(
 
     peak_vram_alloc = round(torch.cuda.max_memory_allocated(0) / (2**20), 2) if dev.type == "cuda" else 0.0
     peak_vram_resv = round(torch.cuda.max_memory_reserved(0) / (2**20), 2) if dev.type == "cuda" else 0.0
+    prepost_telemetry: dict[str, Any] = {}
+    if isinstance(model, RelAwareCHNMVPGTransformer):
+        if model.state_mode == "query_conditioned":
+            prepost_telemetry = {
+                "state_mode": "query_conditioned",
+                "d_state": int(model.d_state),
+                "alpha_state": round(float(model.prepost_delta.alpha_state.detach().item()), 6),
+                "q_proj_weight_norm": round(float(model.prepost_delta.q_proj.weight.detach().float().norm().item()), 6),
+                "v_proj_weight_norm": round(float(model.prepost_delta.v_proj.weight.detach().float().norm().item()), 6),
+            }
+        else:
+            prepost_telemetry = {
+                "state_mode": "global_legacy",
+                "proj_weight_norm": round(float(model.prepost_delta.proj.weight.detach().float().norm().item()), 6),
+            }
     best_report.update({
         "best_score": round(best_score, 6),
         "global_step": global_step,
@@ -936,6 +999,8 @@ def train_single_seed_with_ckpt(
         "warm_start": warm_start_info,
         "chnm_valid_counts": chnm_stats,
         "chnm_provenance_counts": chnm_prov_stats,
+        "state_dir_stats": state_dir_stats,
+        "prepost_telemetry": prepost_telemetry,
         "stage2_best_report": stage2_best_report if use_two_stage else None,
         "donor_bank_size": int(donor_bank["size"]) if donor_bank is not None else 0,
     })
@@ -960,6 +1025,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--arch", choices=("order_debiased", "ms_trident", "rel_aware_chnm"), default="ms_trident")
     parser.add_argument("--trident-loss-weight", type=float, default=1.0)
     parser.add_argument("--chnm-loss-weight", type=float, default=0.0)
+    parser.add_argument("--state-dir-loss-weight", type=float, default=0.0)
+    parser.add_argument("--state-mode", choices=("query_conditioned", "global_legacy"), default="query_conditioned")
     parser.add_argument("--init-weights-from", type=Path, default=None)
     parser.add_argument("--head-warmup-epochs", type=int, default=0)
     parser.add_argument("--lr-head-warmup", type=float, default=3e-4)
@@ -968,6 +1035,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--use-donor-bank", action="store_true")
     parser.add_argument("--order-debias", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--concurrence-gate", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--concurrence-gate-mode", choices=("learned", "explicit_simul_only"), default="learned")
     parser.add_argument("--ckpt-every-sec", type=float, default=600.0)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--runtime-profile", choices=("eco", "balanced", "performance"), default="eco")
@@ -1048,9 +1116,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         k4_chain_boost=args.k4_chain_boost,
         order_debias=args.order_debias,
         concurrence_gate=args.concurrence_gate,
+        concurrence_gate_mode=args.concurrence_gate_mode,
         arch=args.arch,
         trident_loss_weight=args.trident_loss_weight,
         chnm_loss_weight=args.chnm_loss_weight,
+        state_dir_loss_weight=args.state_dir_loss_weight,
+        state_mode=args.state_mode,
         init_weights_from=args.init_weights_from,
         head_warmup_epochs=args.head_warmup_epochs,
         lr_head_warmup=args.lr_head_warmup,

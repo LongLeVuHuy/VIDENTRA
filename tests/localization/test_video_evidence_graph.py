@@ -456,3 +456,94 @@ def test_entity_consistency_no_within_video_inversion_and_corpus_centering() -> 
     neg_corp = float(0.81 * np.dot(gv_corp.base_afg.span_centered_embs[0][0], gv_other_corp.base_afg.span_centered_embs[0][0]))
     assert pos_corp > 0.0, f"Corpus-centered same-actor pair should be positive! pos_corp={pos_corp:.4f}"
     assert pos_corp > neg_corp, f"Corpus-centered same-actor ({pos_corp:.4f}) must beat distractor ({neg_corp:.4f})"
+
+
+def test_query_conditioned_opposite_state_directions_and_zero_interior_dependence() -> None:
+    """H-CORE-7: q_open = -q_close must give exact opposite signed scores on the same Pre->Post with 0.0 interior dependence."""
+    d = 8
+    closed = np.zeros(d, dtype=np.float64); closed[0] = -1.0
+    opened = np.zeros(d, dtype=np.float64); opened[0] = 1.0
+    int_a = np.zeros(d, dtype=np.float64); int_a[3] = 1.0
+    int_b = np.zeros(d, dtype=np.float64); int_b[5] = 1.0
+    ts = np.linspace(0.0, 40.0, 40)
+
+    embs_a = np.zeros((40, d), dtype=np.float64)
+    # Candidate 0: [5, 11] has CLOSED before (1..4) -> OPEN after (12..15)
+    embs_a[1:5] = closed
+    embs_a[5:12] = int_a
+    embs_a[12:16] = opened
+    # Candidate 1: [22, 28] has OPEN before (18..21) -> CLOSED after (29..32)
+    embs_a[18:22] = opened
+    embs_a[22:29] = int_a
+    embs_a[29:33] = closed
+
+    embs_b = embs_a.copy()
+    embs_b[5:12] = int_b
+    embs_b[22:29] = int_b
+
+    q_open = _unit(opened - closed)
+    q_close = -q_open
+    cands = [[(5.0, 11.0), (22.0, 28.0)]]
+    w = PillarWeights(w_temporal=0.0, w_entity=0.0, w_state=1.0, w_evidence=0.0)
+
+    gv_open_a = build_video_evidence_graph(
+        video_id="v_qc",
+        duration_sec=40.0,
+        timestamps_sec=ts,
+        frame_embeddings=embs_a,
+        candidates_per_event=cands,
+        candidate_hit_probs=[np.array([0.5, 0.5])],
+        event_uncertainties=np.array([0.1]),
+        clause_texts=["A man opens the box."],
+        state_direction_vecs=[q_open],
+    )
+    gv_open_b = build_video_evidence_graph(
+        video_id="v_qc",
+        duration_sec=40.0,
+        timestamps_sec=ts,
+        frame_embeddings=embs_b,
+        candidates_per_event=cands,
+        candidate_hit_probs=[np.array([0.5, 0.5])],
+        event_uncertainties=np.array([0.1]),
+        clause_texts=["A man opens the box."],
+        state_direction_vecs=[q_open],
+    )
+    gv_close = build_video_evidence_graph(
+        video_id="v_qc",
+        duration_sec=40.0,
+        timestamps_sec=ts,
+        frame_embeddings=embs_a,
+        candidates_per_event=cands,
+        candidate_hit_probs=[np.array([0.5, 0.5])],
+        event_uncertainties=np.array([0.1]),
+        clause_texts=["A man closes the box."],
+        state_direction_vecs=[q_close],
+    )
+
+    p_open_a = compute_pillar_potentials(gv_open_a, [], w, mode="object_state_transition")["unary_extra"][0][:-1]
+    p_open_b = compute_pillar_potentials(gv_open_b, [], w, mode="object_state_transition")["unary_extra"][0][:-1]
+    p_close = compute_pillar_potentials(gv_close, [], w, mode="object_state_transition")["unary_extra"][0][:-1]
+
+    # Exact zero interior dependence
+    np.testing.assert_allclose(p_open_a, p_open_b, atol=1e-12, rtol=0.0)
+    # Exact opposite signed scores for q_open = -q_close on the same Pre->Post transitions
+    np.testing.assert_allclose(p_open_a, -p_close, atol=1e-12, rtol=0.0)
+    assert p_open_a[0] > 0.0 and p_open_a[1] < 0.0
+    assert p_close[0] < 0.0 and p_close[1] > 0.0
+
+    # Multi-clause video where clause 0 uses q_open and clause 1 uses q_close on the SAME span!
+    gv_mix = build_video_evidence_graph(
+        video_id="v_qc_mix",
+        duration_sec=40.0,
+        timestamps_sec=ts,
+        frame_embeddings=embs_a,
+        candidates_per_event=[[(5.0, 11.0), (22.0, 28.0)], [(5.0, 11.0), (22.0, 28.0)]],
+        candidate_hit_probs=[np.array([0.5, 0.5]), np.array([0.5, 0.5])],
+        event_uncertainties=np.array([0.1, 0.1]),
+        clause_texts=["A person unlatches it.", "A person latches it."],  # non-regex verbs still work!
+        state_direction_vecs=[q_open, q_close],
+    )
+    p_mix = compute_pillar_potentials(gv_mix, [], w, mode="object_state_transition")["unary_extra"]
+    np.testing.assert_allclose(p_mix[0][:-1], -p_mix[1][:-1], atol=1e-12, rtol=0.0)
+    assert p_mix[0][0] > p_mix[0][1]
+    assert p_mix[1][1] > p_mix[1][0]

@@ -558,8 +558,8 @@ def test_rel_aware_chnm_warm_start_from_vpg_v5_and_4axis_grads(tmp_path: Path) -
     assert torch.isfinite(loss).item()
     model.zero_grad(set_to_none=True)
     loss.backward()
-    assert model.prepost_delta.proj.weight.grad is not None
-    assert torch.isfinite(model.prepost_delta.proj.weight.grad).all()
+    assert model.prepost_delta.alpha_state.grad is not None
+    assert torch.isfinite(model.prepost_delta.alpha_state.grad).all()
     assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in model.match_head.parameters())
 
 
@@ -597,8 +597,8 @@ def test_hcore5b_two_stage_freeze_and_differential_lr() -> None:
     loss.backward()
     assert all(p.grad is None for p in bb_groups[0]["params"])
     assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in model.trident_heads.parameters())
-    assert model.prepost_delta.proj.weight.grad is not None
-    assert torch.isfinite(model.prepost_delta.proj.weight.grad).all()
+    assert model.prepost_delta.alpha_state.grad is not None
+    assert torch.isfinite(model.prepost_delta.alpha_state.grad).all()
 
     # Stage 2: unfreeze backbone -> backbone gets finite grads cleanly
     set_backbone_trainable(model, True)
@@ -684,6 +684,146 @@ def test_hcore5b_donor_bank_zero_leakage_and_role_swaps() -> None:
         assert bool(res["valid_mask"][0].item()), f"expected valid donor match for {axis}"
         assert res["provenance"][0].startswith("donor_bank_")
         assert 0.55 <= float(res["donor_cos"][0].item()) <= 0.88
+
+
+def test_hcore7_qcond_multiscale_vpg_exposure_and_warm_start_parity(tmp_path: Path) -> None:
+    """H-CORE-7: verify RelAwareCHNMVPGTransformer exposes query-only q_state_dir,
+    maintains exact warm-start parity with VPG v5 at step=0, supports roundtrip ckpt
+    AND backward-compatible legacy global_legacy state_mode, and trains with L_state_dir.
+    """
+    from videntra.localization.counterfactual_negatives import compute_state_dir_reversal_loss
+    from videntra.localization.multiscale_vpg import (
+        RelAwareCHNMVPGTransformer,
+        load_multiscale_vpg_checkpoint,
+        save_multiscale_vpg_checkpoint,
+        warm_start_from_vpg_v5,
+    )
+    from videntra.localization.vpg_transformer import CrossModalVPGTransformer, save_vpg_checkpoint
+
+    base_v5 = CrossModalVPGTransformer(
+        backbone_dims=BACKBONE_DIMS,
+        d_model=32,
+        d_grid=32,
+        n_heads=4,
+        n_enc_layers=1,
+        n_dec_layers=2,
+        dropout=0.0,
+        use_relation_prior=True,
+        use_motion_tokens=True,
+    ).eval()
+    v5_ckpt = tmp_path / "v5_s42.pt"
+    save_vpg_checkpoint(base_v5, v5_ckpt, extra_meta={"seed": 42})
+
+    model = RelAwareCHNMVPGTransformer(
+        backbone_dims=BACKBONE_DIMS,
+        d_model=32,
+        d_grid=32,
+        n_heads=4,
+        n_enc_layers=1,
+        n_dec_layers=2,
+        dropout=0.0,
+        order_debias=False,
+        concurrence_gate=True,
+        state_mode="query_conditioned",
+        d_state=32,
+    ).eval()
+    info = warm_start_from_vpg_v5(model, v5_ckpt)
+    assert info["unexpected_keys"] == []
+
+    batch = _make_synthetic_batch(bs=2, k_ev=3, m_v=48, rel_ids=[[0, 1, 1], [0, 1, 2]])
+    with torch.no_grad():
+        out = model(**batch)
+    assert out["q_state_dir"].shape == (2, 3, 32)
+    assert out["prepost_delta_v"].shape == (2, 3, 32)
+    assert out["prepost_state_cos"].shape == (2, 3)
+    assert "v_mod" in out and out["v_mod"].shape == (2, 48, 32)
+    # Zero-init alpha_state=0 guarantees exact 0.0 residual at warm-start step=0
+    assert torch.allclose(out["prepost_logit_resid"], torch.zeros_like(out["prepost_logit_resid"]), atol=1e-7)
+
+    # Non-circularity check: perturbing ALL video frames MUST change q_state_dir by EXACT 0.0!
+    batch_alt = {**batch, "frame_embs": {b: v * 0.0 + 3.5 for b, v in batch["frame_embs"].items()}}
+    with torch.no_grad():
+        out_alt = model(**batch_alt)
+    torch.testing.assert_close(out["q_state_dir"], out_alt["q_state_dir"], atol=1e-6, rtol=0.0)
+
+    # Changing clause embeddings MUST change q_state_dir
+    batch_q2 = {**batch, "clause_embs": {b: -v for b, v in batch["clause_embs"].items()}}
+    with torch.no_grad():
+        out_q2 = model(**batch_q2)
+    assert not torch.allclose(out["q_state_dir"], out_q2["q_state_dir"], atol=1e-4)
+
+    # L_state_dir gradient flow through q_proj, v_proj, and discourse encoder
+    model.train()
+    out_t = model(**batch)
+    l_sd = compute_state_dir_reversal_loss(
+        out_t["q_state_dir"], out_t["prepost_delta_v"], out_t["prepost_valid_mask"]
+    )
+    assert torch.isfinite(l_sd).item() and float(l_sd.item()) > 0.0
+    model.zero_grad(set_to_none=True)
+    l_sd.backward()
+    assert model.prepost_delta.q_proj.weight.grad is not None
+    assert model.prepost_delta.v_proj.weight.grad is not None
+    assert torch.isfinite(model.prepost_delta.q_proj.weight.grad).all()
+    assert torch.isfinite(model.prepost_delta.v_proj.weight.grad).all()
+
+    # Roundtrip ckpt preserves query_conditioned state_mode and d_state
+    ck_path = tmp_path / "hcore7_qcond.pt"
+    save_multiscale_vpg_checkpoint(model, ck_path, extra_meta={"h_id": "H-CORE-7"})
+    loaded = load_multiscale_vpg_checkpoint(ck_path, device=torch.device("cpu")).eval()
+    assert isinstance(loaded, RelAwareCHNMVPGTransformer)
+    assert loaded.state_mode == "query_conditioned"
+    assert loaded.d_state == 32
+    with torch.no_grad():
+        assert torch.allclose(model(**batch)["q_state_dir"], loaded(**batch)["q_state_dir"], atol=1e-6)
+
+
+def test_hcore8_explicit_simul_only_concurrence_gate_and_roundtrip(tmp_path: Path) -> None:
+    """H-CORE-8: `concurrence_gate_mode='explicit_simul_only'` must yield exact 0.0 on
+    diagonal & explicit `rel_id==3` (simultaneous) and exact 1.0 on all other pairs,
+    preserving full cross-event competition on sequential/unknown pairs, and roundtrip cleanly.
+    """
+    from videntra.localization.multiscale_vpg import (
+        RelAwareCHNMVPGTransformer,
+        load_multiscale_vpg_checkpoint,
+        save_multiscale_vpg_checkpoint,
+    )
+
+    model = RelAwareCHNMVPGTransformer(
+        backbone_dims=BACKBONE_DIMS,
+        d_model=32,
+        d_grid=32,
+        n_heads=4,
+        n_enc_layers=1,
+        n_dec_layers=2,
+        dropout=0.0,
+        order_debias=False,
+        concurrence_gate=True,
+        concurrence_gate_mode="explicit_simul_only",
+        state_mode="query_conditioned",
+        d_state=32,
+    ).eval()
+    # rel_ids: k=0 start, k=1 before (seq), k=2 simultaneous with k=1
+    batch = _make_synthetic_batch(bs=1, k_ev=3, m_v=24, rel_ids=[[0, 1, 3]])
+    with torch.no_grad():
+        out = model(**batch)
+    g = out["concurrence_gates"][0]
+    expected = torch.tensor([
+        [0.0, 1.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+    ])
+    torch.testing.assert_close(g, expected, atol=0.0, rtol=0.0)
+
+    # Roundtrip preserves exact concurrence_gate_mode
+    ck_path = tmp_path / "hcore8_simul_only.pt"
+    save_multiscale_vpg_checkpoint(model, ck_path, extra_meta={"h_id": "H-CORE-8"})
+    loaded = load_multiscale_vpg_checkpoint(ck_path, device=torch.device("cpu")).eval()
+    assert loaded.concurrence_gate_mode == "explicit_simul_only"
+    with torch.no_grad():
+        g2 = loaded(**batch)["concurrence_gates"][0]
+    torch.testing.assert_close(g2, expected, atol=0.0, rtol=0.0)
+
+
 
 
 

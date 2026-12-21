@@ -82,7 +82,9 @@ def test_video_reversal_and_prepost_delta_zero_double_counting() -> None:
     v_seq[0, 8:10, 1] = 1.0  # Post (0.85, 0.95)
     spans = torch.tensor([[[0.20, 0.80]]])
 
-    head = IntraEventPrePostDelta(d_model=d, min_ctx=0.10, max_ctx=0.20, ctx_frac=0.30)
+    head = IntraEventPrePostDelta(
+        d_model=d, min_ctx=0.10, max_ctx=0.20, ctx_frac=0.30, state_mode="global_legacy"
+    )
     resid0, dv, valid = head(v_seq, spans, tau)
     assert bool(valid[0, 0]) is True
     # Zero-init residual starts cleanly at 0.0
@@ -421,3 +423,90 @@ def test_heterogeneous_backbone_dims_supported() -> None:
     assert bool(e_res.valid_mask.all())
     for bb, d in dims.items():
         assert e_res.clause_embs[bb].shape == (2, 3, d)
+
+
+def test_hcore7_query_conditioned_bilinear_state_delta_and_loss() -> None:
+    """H-CORE-7: query-conditioned bilinear Pre->Post delta satisfies:
+    (a) exact 0.0 interior dependence,
+    (b) opposite signs under v_post <-> v_pre swap,
+    (c) distinct q_state_dir directions for different query embeddings,
+    (d) zero-init residual (alpha_state=0.0) for exact warm-start parity,
+    (e) L_state_dir finite gradients pushing (+delta_v, q) > (-delta_v, q) and > (+delta_v, q_swap).
+    """
+    from videntra.localization.counterfactual_negatives import compute_state_dir_reversal_loss
+
+    torch.manual_seed(7)
+    d = 16
+    tau = torch.linspace(0.05, 0.95, 10).unsqueeze(0).expand(2, -1).contiguous()
+    v_seq = torch.zeros(2, 10, d)
+    # Pre=[0.0,0.2), Interior=[0.2,0.8] (giant decoy!), Post=(0.8,1.0]
+    v_seq[0, 0:2, 0] = 1.0
+    v_seq[0, 2:8, 5] = 999.0
+    v_seq[0, 8:10, 1] = 1.0
+    v_seq[1, 0:2, 2] = 1.0
+    v_seq[1, 2:8, 6] = -777.0
+    v_seq[1, 8:10, 3] = 1.0
+    spans = torch.tensor([[[0.20, 0.80]], [[0.20, 0.80]]])
+
+    q_open = torch.randn(2, 1, d)
+    q_close = -q_open.clone()
+
+    head = IntraEventPrePostDelta(
+        d_model=d, d_state=d, min_ctx=0.10, max_ctx=0.20, ctx_frac=0.30, state_mode="query_conditioned"
+    )
+    # (d) Zero-init residual scale alpha_state = 0.0
+    assert float(head.alpha_state.detach().item()) == 0.0
+    sc_open = head.score_bilinear(v_seq, spans, tau, clause_ctx=q_open)
+    assert bool(sc_open["valid_mask"].all())
+    assert float(sc_open["resid"].detach().abs().max()) == 0.0
+    assert sc_open["q_dir"].shape == (2, 1, d)
+    assert sc_open["v_delta"].shape == (2, 1, d)
+
+    # (a) Exact 0.0 interior dependence
+    v_alt = v_seq.clone()
+    v_alt[:, 2:8, :] = 12345.0
+    sc_alt = head.score_bilinear(v_alt, spans, tau, clause_ctx=q_open)
+    torch.testing.assert_close(sc_open["v_delta"], sc_alt["v_delta"], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(sc_open["state_cos"], sc_alt["state_cos"], atol=0.0, rtol=0.0)
+
+    # (b) Opposite signs under v_post <-> v_pre swap (temporal reversal!)
+    v_rev = torch.flip(v_seq, dims=[1])
+    tau_rev = 1.0 - torch.flip(tau, dims=[1])
+    spans_rev = torch.stack([1.0 - spans[..., 1], 1.0 - spans[..., 0]], dim=-1)
+    sc_rev = head.score_bilinear(v_rev, spans_rev, tau_rev, clause_ctx=q_open)
+    torch.testing.assert_close(sc_rev["v_delta"], -sc_open["v_delta"], atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(sc_rev["state_cos"], -sc_open["state_cos"], atol=1e-6, rtol=0.0)
+
+    # (c) Distinct query embeddings produce distinct q_dir directions (antonyms negate!)
+    sc_close = head.score_bilinear(v_seq, spans, tau, clause_ctx=q_close)
+    assert not torch.allclose(sc_open["q_dir"], sc_close["q_dir"], atol=1e-4)
+    torch.testing.assert_close(sc_close["q_dir"], -sc_open["q_dir"], atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(sc_close["state_cos"], -sc_open["state_cos"], atol=1e-6, rtol=0.0)
+
+    # Verify non-zero alpha_state produces non-zero opposite residual
+    with torch.no_grad():
+        head.alpha_state.fill_(0.5)
+    sc_on = head.score_bilinear(v_seq, spans, tau, clause_ctx=q_open)
+    sc_on_rev = head.score_bilinear(v_rev, spans_rev, tau_rev, clause_ctx=q_open)
+    torch.testing.assert_close(sc_on_rev["resid"], -sc_on["resid"], atol=1e-6, rtol=0.0)
+    with torch.no_grad():
+        head.alpha_state.zero_()
+
+    # (e) L_state_dir gives finite non-zero gradients to W_t and W_v even when alpha_state == 0.0!
+    head.zero_grad(set_to_none=True)
+    sc_p = head.score_bilinear(v_seq, spans, tau, clause_ctx=q_open)
+    q_dir_sw = head.compute_query_dir(q_close)
+    loss_sd = compute_state_dir_reversal_loss(
+        sc_p["q_dir"],
+        sc_p["v_delta"],
+        sc_p["valid_mask"],
+        q_dir_swap=q_dir_sw,
+        swap_valid_mask=torch.tensor([[True], [False]]),
+    )
+    assert torch.isfinite(loss_sd).item() and float(loss_sd.item()) > 0.0
+    loss_sd.backward()
+    assert head.q_proj.weight.grad is not None and torch.isfinite(head.q_proj.weight.grad).all()
+    assert head.v_proj.weight.grad is not None and torch.isfinite(head.v_proj.weight.grad).all()
+    assert float(head.q_proj.weight.grad.abs().sum().item()) > 0.0
+    assert float(head.v_proj.weight.grad.abs().sum().item()) > 0.0
+

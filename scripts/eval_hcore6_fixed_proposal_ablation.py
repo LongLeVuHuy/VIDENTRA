@@ -178,6 +178,7 @@ def _compute_vmod_state_extra(
     dir_vecs_per_ev: Sequence[np.ndarray | None],
     *,
     w_state: float,
+    require_state_cue: bool = True,
 ) -> tuple[list[np.ndarray], int, int]:
     """Return `(unary_extra_list, n_active_clauses, n_nonzero_cands)` using strictly exterior `Pre -> Post`."""
     k_ev = len(gv.candidates_per_event)
@@ -187,7 +188,7 @@ def _compute_vmod_state_extra(
     if w_state <= 0.0:
         return extras, 0, 0
     for k in range(k_ev):
-        if gv.state_cues[k] is None:
+        if require_state_cue and gv.state_cues[k] is None:
             continue
         dv = dir_vecs_per_ev[k] if k < len(dir_vecs_per_ev) else None
         if dv is None or dv.size != v_mod.shape[1]:
@@ -279,46 +280,60 @@ def _run_proxy_counterfactual_probes(
                     if sp > sn:
                         ent_pair_ok += 1
 
-    # Pool of valid exterior v_mod deltas for cross-video state-mismatch distractors
+    # Pool of valid exterior deltas for cross-video state-mismatch distractors
     state_pool: list[tuple[str, np.ndarray]] = []
+    state_pool_qcond: list[tuple[str, np.ndarray]] = []
     for qid in qids:
         sc = state_ctx.get(qid)
         gv, _ = graphs[qid]
         if not sc:
             continue
         ts, v_mod = sc["ts"], sc["v_mod"]
+        v_st = sc.get("v_state_seq")
         for k in range(len(gv.candidates_per_event)):
             s0, e0 = gv.candidates_per_event[k][0]
             dv = _exterior_delta_vec(ts, v_mod, s0, e0, dur=gv.duration_sec)
             if dv is not None:
                 state_pool.append((gv.video_id, dv))
+            if v_st is not None:
+                dv_q = _exterior_delta_vec(ts, v_st, s0, e0, dur=gv.duration_sec)
+                if dv_q is not None:
+                    state_pool_qcond.append((gv.video_id, dv_q))
 
-    def _probe_state(label: str, use_global: bool) -> dict[str, Any]:
+    def _probe_state(label: str, src_mode: str) -> dict[str, Any]:
         pos_sc: list[float] = []
         rev_sc: list[float] = []
         xvid_sc: list[float] = []
         rev_ok = 0
         xvid_ok = 0
+        eff_pool = state_pool_qcond if (src_mode == "query_conditioned" and state_pool_qcond) else state_pool
         for qid in qids:
             gv, _ = graphs[qid]
             sc = state_ctx.get(qid)
             if not sc:
                 continue
-            ts, v_mod = sc["ts"], sc["v_mod"]
+            ts = sc["ts"]
+            v_mat = sc["v_state_seq"] if (src_mode == "query_conditioned" and sc.get("v_state_seq") is not None) else sc["v_mod"]
             for k in range(len(gv.candidates_per_event)):
-                if gv.state_cues[k] is None:
+                if src_mode != "query_conditioned" and gv.state_cues[k] is None:
                     continue
-                target_dv = global_w_vec if use_global else sc["prop_dir_vecs"][k]
+                if src_mode == "model_global_weight":
+                    target_dv = global_w_vec
+                elif src_mode == "query_conditioned":
+                    qc_list = sc.get("qcond_dir_vecs") or ()
+                    target_dv = qc_list[k] if k < len(qc_list) else None
+                else:
+                    target_dv = sc["prop_dir_vecs"][k]
                 if target_dv is None or float(np.linalg.norm(target_dv)) <= 1e-8:
                     continue
                 t_u = target_dv / float(np.linalg.norm(target_dv))
                 obs_k = 1.0 - float(gv.event_uncertainties[k])
                 s0, e0 = gv.candidates_per_event[k][0]
-                d_real = _exterior_delta_vec(ts, v_mod, s0, e0, dur=gv.duration_sec)
+                d_real = _exterior_delta_vec(ts, v_mat, s0, e0, dur=gv.duration_sec)
                 if d_real is None:
                     continue
                 for _ in range(10):
-                    d_vid, d_other = state_pool[int(rng.integers(0, len(state_pool)))]
+                    d_vid, d_other = eff_pool[int(rng.integers(0, len(eff_pool)))]
                     if d_vid != gv.video_id:
                         break
                 else:
@@ -334,14 +349,15 @@ def _run_proxy_counterfactual_probes(
                 if sp > sx:
                     xvid_ok += 1
         n = len(pos_sc)
+        note_map = {
+            "model_global_weight": "Non-circular global learned model.prepost_delta.proj.weight",
+            "query_conditioned": "Non-circular query-conditioned q_state_dir = W_t(q_k) (zero anchor dependence)",
+            "proposals_per_event": "Per-event state_dir_vec from axial anchor (contains anchor circularity; compare vs global/qcond)",
+        }
         return {
             "label": label,
             "n_pairs": n,
-            "note": (
-                "Non-circular global learned model.prepost_delta.proj.weight"
-                if use_global
-                else "Per-event state_dir_vec from axial anchor (contains anchor circularity; compare vs global)"
-            ),
+            "note": note_map[src_mode],
             "vs_temporal_reversal_auroc": round(_auroc_binary(pos_sc, rev_sc), 4),
             "vs_temporal_reversal_pair_acc": round(rev_ok / max(1, n), 4),
             "vs_cross_video_mismatch_auroc": round(_auroc_binary(pos_sc, xvid_sc), 4),
@@ -357,8 +373,9 @@ def _run_proxy_counterfactual_probes(
             "mean_pos": round(float(np.mean(ent_pos)), 4) if ent_pos else 0.0,
             "mean_neg": round(float(np.mean(ent_neg)), 4) if ent_neg else 0.0,
         },
-        "object_state_transition_global_weight": _probe_state("model_global_weight", use_global=True),
-        "object_state_transition_proposals_per_event": _probe_state("proposals_per_event", use_global=False),
+        "object_state_transition_global_weight": _probe_state("model_global_weight", "model_global_weight"),
+        "object_state_transition_query_conditioned": _probe_state("query_conditioned", "query_conditioned"),
+        "object_state_transition_proposals_per_event": _probe_state("proposals_per_event", "proposals_per_event"),
     }
 
 
@@ -479,7 +496,7 @@ def main() -> None:
     ap.add_argument("--max-cands", type=int, default=12)
     ap.add_argument(
         "--state-dir-source",
-        choices=("none", "proposals_per_event", "model_global_weight"),
+        choices=("none", "proposals_per_event", "model_global_weight", "query_conditioned"),
         default="none",
         help="Source for exterior Pre->Post state direction vector in v_mod space.",
     )
@@ -497,6 +514,15 @@ def main() -> None:
     t0_all = perf_counter()
 
     top1_vid, ref_spans, span_meta_map = _extract_top1_and_spans(args.preds_json)
+    preds_raw = json.loads(args.preds_json.read_text(encoding="utf-8"))
+    state_npz_data: Any | None = None
+    state_npz_rel = preds_raw.get("state_features_npz")
+    if state_npz_rel:
+        cand_npz = Path(str(state_npz_rel))
+        if not cand_npz.is_file():
+            cand_npz = args.preds_json.parent / cand_npz.name
+        if cand_npz.is_file():
+            state_npz_data = np.load(str(cand_npz), allow_pickle=False)
     target_qids = set(top1_vid.keys())
     tune_manifest = json.loads((DATA_ROOT / "splits/tune_manifest.json").read_text(encoding="utf-8"))
     records = [
@@ -622,9 +648,11 @@ def main() -> None:
                 mu_corpus=mu_corpus,
             )
             graphs[qid] = (gv, edges)
-            # Load per-event exported state_dir_vec (dim=192, v_mod space) when present
+            # Load per-event exported state_dir_vec & query-conditioned q_state_dir (NON-CIRCULAR) when present
             meta_k = span_meta_map.get(qid, [])
             prop_dvs: list[np.ndarray | None] = []
+            qcond_dvs: list[np.ndarray | None] = []
+            out_qsd = out.get("q_state_dir")
             for k in range(k_ev):
                 n_clauses_tot += 1
                 has_cue = gv.state_cues[k] is not None
@@ -639,11 +667,35 @@ def main() -> None:
                         if has_cue:
                             n_cue_and_valid_clauses += 1
                 prop_dvs.append(dv_arr)
-            if "v_mod" in out:
+                qc_arr: np.ndarray | None = None
+                if k < len(meta_k) and meta_k[k].get("q_state_dir") is not None:
+                    raw_qc = np.asarray(meta_k[k]["q_state_dir"], dtype=np.float64)
+                    if float(np.linalg.norm(raw_qc)) > 1e-8:
+                        qc_arr = raw_qc
+                elif out_qsd is not None and k < out_qsd.shape[1]:
+                    raw_qc = out_qsd[0, k].detach().cpu().numpy().astype(np.float64)
+                    if float(np.linalg.norm(raw_qc)) > 1e-8:
+                        qc_arr = raw_qc
+                qcond_dvs.append(qc_arr)
+            if "v_mod" in out or "v_state_seq" in out:
+                v_mod_np = out["v_mod"][0].detach().cpu().numpy().astype(np.float64) if "v_mod" in out else None
+                v_state_np: np.ndarray | None = None
+                if state_npz_data is not None and f"v_state_seq__{qid}__{vid}" in state_npz_data.files:
+                    v_state_np = np.asarray(state_npz_data[f"v_state_seq__{qid}__{vid}"], dtype=np.float64)
+                elif "v_state_seq" in out:
+                    v_state_np = out["v_state_seq"][0].detach().cpu().numpy().astype(np.float64)
+                elif state_npz_data is not None and "meta__v_proj_weight" in state_npz_data.files and v_mod_np is not None:
+                    w_v = np.asarray(state_npz_data["meta__v_proj_weight"], dtype=np.float64)
+                    v_state_np = v_mod_np @ w_v.T
+                elif hasattr(model, "prepost_delta") and hasattr(model.prepost_delta, "v_proj") and v_mod_np is not None:
+                    w_v = model.prepost_delta.v_proj.weight.detach().float().cpu().numpy().astype(np.float64)
+                    v_state_np = v_mod_np @ w_v.T
                 state_ctx[qid] = {
                     "ts": np.asarray(ts, dtype=np.float64),
-                    "v_mod": out["v_mod"][0].detach().cpu().numpy().astype(np.float64),
+                    "v_mod": v_mod_np if v_mod_np is not None else v_state_np,
+                    "v_state_seq": v_state_np,
                     "prop_dir_vecs": prop_dvs,
+                    "qcond_dir_vecs": qcond_dvs,
                 }
 
     print(
@@ -695,13 +747,20 @@ def main() -> None:
                     gv, edges, w, mode=mode, use_rep_anti=use_rep_anti, w_anti=0.25, w_rep=0.80
                 )
                 sc = state_ctx[qid]
-                dv_list = (
-                    [global_w_vec] * len(gv.candidates_per_event)
-                    if eff_state_src == "model_global_weight"
-                    else sc["prop_dir_vecs"]
-                )
+                if eff_state_src == "model_global_weight":
+                    dv_list = [global_w_vec] * len(gv.candidates_per_event)
+                    req_cue = True
+                    v_state_mat = sc["v_mod"]
+                elif eff_state_src == "query_conditioned":
+                    dv_list = sc.get("qcond_dir_vecs") or [None] * len(gv.candidates_per_event)
+                    req_cue = False
+                    v_state_mat = sc["v_state_seq"] if sc.get("v_state_seq") is not None else sc["v_mod"]
+                else:
+                    dv_list = sc["prop_dir_vecs"]
+                    req_cue = True
+                    v_state_mat = sc["v_mod"]
                 st_extras, n_act, n_nz = _compute_vmod_state_extra(
-                    gv, sc["ts"], sc["v_mod"], dv_list, w_state=w.w_state
+                    gv, sc["ts"], v_state_mat, dv_list, w_state=w.w_state, require_state_cue=req_cue
                 )
                 tot_active_clauses += n_act
                 tot_nonzero_cands += n_nz

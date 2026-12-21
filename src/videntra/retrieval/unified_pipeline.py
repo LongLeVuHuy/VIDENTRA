@@ -209,6 +209,125 @@ class TextEmbeddingDiskCache:
         return len(self._memory_cache)
 
 
+def canonicalize_captured_frame_ledger(
+    entry: Mapping[str, Any],
+    *,
+    frame_ordinals: Sequence[int] | np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Map padded grid signals onto unique decoded presentation-order frames without FPS interpolation.
+
+    For short videos where `unique_frames < grid_len` (e.g. 15->48 or 78->128), consecutive slots
+    repeat the same decoded frame ordinal and `pts_sec = PTS * time_base`. This builds an explicit
+    `valid_frame_mask` selecting the first occurrence of each strictly advancing decoded frame and
+    pools boundary probability mass (`p_start_global`, `p_end_global`) onto those unique frames.
+    """
+    out = dict(entry)
+    ts_raw = np.asarray(entry.get("timestamps_sec", ()), dtype=np.float64)
+    m_raw = int(ts_raw.shape[0]) if ts_raw.ndim == 1 else 0
+    if m_raw == 0:
+        out["valid_frame_mask"] = np.zeros((0,), dtype=bool)
+        out["raw_grid_len"] = 0
+        out["unique_frame_count"] = 0
+        out["duplicate_pts_pairs_masked"] = 0
+        return out
+
+    ords_src = frame_ordinals if frame_ordinals is not None else entry.get("frame_ordinals")
+    ords_raw: np.ndarray | None = None
+    if ords_src is not None:
+        ords_cand = np.asarray(ords_src, dtype=np.int64)
+        if ords_cand.ndim == 1 and ords_cand.shape[0] == m_raw:
+            ords_raw = ords_cand
+
+    valid_mask = np.zeros((m_raw,), dtype=bool)
+    slot_to_u = np.zeros((m_raw,), dtype=np.int64)
+    last_valid_idx = -1
+    u_idx = -1
+    for i in range(m_raw):
+        t_i = float(ts_raw[i])
+        if not math.isfinite(t_i):
+            slot_to_u[i] = max(0, u_idx)
+            continue
+        ord_ok = True
+        if ords_raw is not None:
+            o_i = int(ords_raw[i])
+            ord_ok = (o_i >= 0) and (last_valid_idx < 0 or o_i > int(ords_raw[last_valid_idx]))
+        pts_ok = (last_valid_idx < 0) or (t_i > float(ts_raw[last_valid_idx]))
+        if ord_ok and pts_ok:
+            valid_mask[i] = True
+            u_idx += 1
+            last_valid_idx = i
+        slot_to_u[i] = max(0, u_idx)
+
+    u_count = int(np.sum(valid_mask))
+    out["valid_frame_mask"] = valid_mask
+    out["raw_grid_len"] = m_raw
+    out["unique_frame_count"] = u_count
+    out["duplicate_pts_pairs_masked"] = max(0, m_raw - u_count)
+
+    if u_count == 0:
+        return out
+    if u_count == m_raw:
+        out["timestamps_sec"] = ts_raw
+        if ords_raw is not None:
+            out["frame_ordinals"] = ords_raw
+        return out
+
+    out["timestamps_sec"] = ts_raw[valid_mask]
+    if ords_raw is not None:
+        out["frame_ordinals"] = ords_raw[valid_mask]
+
+    def _slice_valid_2d(val: Any) -> Any:
+        if val is None:
+            return None
+        arr = np.asarray(val)
+        if arr.ndim == 2 and arr.shape[1] == m_raw:
+            return arr[:, valid_mask]
+        return val
+
+    def _pool_prob_2d(val: Any) -> Any:
+        if val is None:
+            return None
+        arr = np.asarray(val, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != m_raw:
+            return val
+        pooled = np.zeros((arr.shape[0], u_count), dtype=np.float64)
+        for k_row in range(arr.shape[0]):
+            np.add.at(pooled[k_row], slot_to_u, arr[k_row])
+        row_sums = pooled.sum(axis=1, keepdims=True)
+        valid_rows = row_sums[:, 0] > 1e-12
+        if np.any(valid_rows):
+            pooled[valid_rows] /= row_sums[valid_rows]
+        return pooled
+
+    def _mean_2d(val: Any) -> Any:
+        if val is None:
+            return None
+        arr = np.asarray(val, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != m_raw:
+            return val
+        sums = np.zeros((arr.shape[0], u_count), dtype=np.float64)
+        cnts = np.bincount(slot_to_u, minlength=u_count).astype(np.float64)
+        for k_row in range(arr.shape[0]):
+            np.add.at(sums[k_row], slot_to_u, arr[k_row])
+        return sums / np.maximum(1.0, cnts)[None, :]
+
+    if "dense_curve" in out:
+        out["dense_curve"] = _slice_valid_2d(out["dense_curve"])
+    if isinstance(out.get("bb_curves"), Mapping):
+        out["bb_curves"] = {b: _slice_valid_2d(mat) for b, mat in out["bb_curves"].items()}
+    if out.get("frame_embeddings") is not None:
+        fe_arr = np.asarray(out["frame_embeddings"])
+        if fe_arr.ndim == 2 and fe_arr.shape[0] == m_raw:
+            out["frame_embeddings"] = fe_arr[valid_mask]
+    if "inside_probs" in out:
+        out["inside_probs"] = _mean_2d(out["inside_probs"])
+    if "p_start_global" in out:
+        out["p_start_global"] = _pool_prob_2d(out["p_start_global"])
+    if "p_end_global" in out:
+        out["p_end_global"] = _pool_prob_2d(out["p_end_global"])
+    return out
+
+
 class UnifiedMultimodalSearchPipeline:
     """Single Source of Truth (SSOT) 7-Stage Multimodal Search Pipeline."""
 
@@ -323,8 +442,14 @@ class UnifiedMultimodalSearchPipeline:
         fast_reranker_mode: str = "lgbm_lambdarank",
         fast_reranker_dir: Path | str | None = None,
         query_bank_path: Path | str | None = None,
+        enable_train_only_hubcal: bool = False,
+        hubcal_stats_path: Path | str | None = None,
+        hubcal_alpha: float = 0.5,
         selective_reloc_config: Mapping[str, Any] | None = None,
         defer_768_encode_mode: str = "deferred",
+        capture_vpg_signals: bool = False,
+        vprg_ground_top_k: bool = False,
+        evidence_calibrator: Mapping[str, Any] | None = None,
     ):
         self.db_path = resolve_env_db_path(db_path)
         self.faiss_path = resolve_env_faiss_path(faiss_path)
@@ -627,8 +752,20 @@ class UnifiedMultimodalSearchPipeline:
             if query_bank_path is not None
             else Path("work/activitynet_videocomp_20261124/query_bank_train_clean.npz")
         )
+        if not (0.0 <= float(hubcal_alpha) <= 1.0):
+            raise ValueError(f"hubcal_alpha must be in [0.0, 1.0], got {hubcal_alpha!r}")
+        self.enable_train_only_hubcal: bool = bool(enable_train_only_hubcal)
+        self.hubcal_stats_path: Path | None = Path(hubcal_stats_path) if hubcal_stats_path is not None else None
+        self.hubcal_alpha: float = float(hubcal_alpha)
+        self._hubcal_cache: dict[tuple[Any, ...], dict[str, tuple[np.ndarray, np.ndarray]] | None] = {}
         self.selective_reloc_config: dict[str, Any] | None = (
             dict(selective_reloc_config) if selective_reloc_config else None
+        )
+        self.capture_vpg_signals: bool = bool(capture_vpg_signals)
+        self._capture_reloc_inputs: bool = bool(capture_vpg_signals)
+        self.vprg_ground_top_k: bool = bool(vprg_ground_top_k)
+        self.evidence_calibrator: dict[str, Any] | None = (
+            dict(evidence_calibrator) if evidence_calibrator is not None else None
         )
         self._selective_u_est: Any | None = None
         self._selective_c_scorer: Any | None = None
@@ -1974,6 +2111,74 @@ class UnifiedMultimodalSearchPipeline:
                 }
         return out_map
 
+    @staticmethod
+    def _select_matching_frame_data(
+        cvid: str,
+        event_sigs_map: Mapping[str, Mapping[str, np.ndarray]],
+        mb48: Mapping[str, Any],
+        mb128: Mapping[str, Any] | None,
+    ) -> Mapping[str, Any] | None:
+        """Select the 48f or 128f frame_data entry whose grid length matches `event_sigs_map[cvid]`."""
+        fd_128 = (
+            (mb128["frame_data"].get(f"full::{cvid}") or mb128["frame_data"].get(cvid))
+            if mb128 is not None
+            else None
+        )
+        fd_48 = mb48["frame_data"].get(f"full::{cvid}") or mb48["frame_data"].get(cvid)
+        ev_sig = event_sigs_map.get(cvid) or {}
+        ps = ev_sig.get("p_start_global")
+        if ps is not None and getattr(ps, "ndim", 0) >= 2:
+            sig_m = int(ps.shape[1])
+            if fd_128 is not None and len(fd_128.get("pts_sec", ())) == sig_m:
+                return fd_128
+            if fd_48 is not None and len(fd_48.get("pts_sec", ())) == sig_m:
+                return fd_48
+        return fd_128 if fd_128 is not None else fd_48
+
+    @staticmethod
+    def _build_reloc_payload_from_frame_data(
+        *,
+        fd: Mapping[str, Any],
+        chain: EventChainLocalizationResult,
+        ev_sig: Mapping[str, Any],
+        cl_embs_mb: Mapping[str, np.ndarray],
+        active_bbs: Sequence[str],
+        sub_clause_rels: Sequence[str],
+        duration_sec: float,
+    ) -> dict[str, Any] | None:
+        """Assemble and canonicalize a relocalization/capture payload onto unique decoded PTS ledger."""
+        ts = np.asarray(fd["pts_sec"], dtype=np.float64)
+        bb_curves: dict[str, np.ndarray] = {}
+        sim_sum = None
+        f_embs_used: dict[str, np.ndarray] = {}
+        for b in active_bbs:
+            if b in fd and b in cl_embs_mb:
+                fe = np.asarray(fd[b], dtype=np.float32)
+                f_embs_used[b] = fe
+                fe_n = fe / np.maximum(1e-6, np.linalg.norm(fe, axis=-1, keepdims=True))
+                ce_n = np.asarray(cl_embs_mb[b], dtype=np.float32)
+                ce_n = ce_n / np.maximum(1e-6, np.linalg.norm(ce_n, axis=-1, keepdims=True))
+                sb = (ce_n @ fe_n.T).astype(np.float64)
+                bb_curves[b] = sb
+                sim_sum = sb if sim_sum is None else (sim_sum + sb)
+        if sim_sum is None or not bb_curves:
+            return None
+        f_rep = f_embs_used["sig400"] if "sig400" in f_embs_used else next(iter(f_embs_used.values()))
+        raw_entry: dict[str, Any] = {
+            "base_spans": np.array([[sp.start_sec, sp.end_sec] for sp in chain.spans], dtype=np.float64),
+            "dense_curve": sim_sum / float(len(bb_curves)),
+            "bb_curves": bb_curves,
+            "frame_embeddings": f_rep,
+            "timestamps_sec": ts,
+            "duration_sec": float(duration_sec),
+            "relations_to_prev": list(sub_clause_rels),
+            "seed_spans": ev_sig.get("seed_spans"),
+            "p_start_global": ev_sig.get("p_start_global"),
+            "p_end_global": ev_sig.get("p_end_global"),
+            "inside_probs": ev_sig.get("inside_probs"),
+        }
+        return canonicalize_captured_frame_ledger(raw_entry, frame_ordinals=fd.get("ordinals"))
+
     def _apply_selective_relocalization_to_chains(
         self,
         *,
@@ -2022,52 +2227,57 @@ class UnifiedMultimodalSearchPipeline:
             )
             self._selective_c_sig = c_sig
 
-        reloc_stats: dict[str, Any] = {"videos_processed": 0, "videos_relocated": 0, "events_relocated": 0}
+        use_ot_cands = bool(cfg.get("use_ot_candidates", False))
+        use_ot_feats = cfg.get("use_ot_features")
+        reloc_stats: dict[str, Any] = {
+            "videos_processed": 0,
+            "videos_relocated": 0,
+            "events_relocated": 0,
+            "videos_prediction_changed": 0,
+            "use_ot_candidates": use_ot_cands,
+            "use_ot_features": use_ot_feats,
+            "ot_flag_true_calls": 0,
+            "ot_generator_calls": 0,
+            "ot_unique_proposals_added": 0,
+            "ot_proposals_selected": 0,
+            "ot_videos_changed": 0,
+        }
         for cvid in list(cand_vids)[:top_n]:
             chain = vpg_chains.get(cvid)
             if chain is None or not chain.spans:
                 continue
-            fd = None
-            if mb128 is not None:
-                fd = mb128["frame_data"].get(f"full::{cvid}") or mb128["frame_data"].get(cvid)
-            if fd is None:
-                fd = mb48["frame_data"].get(f"full::{cvid}") or mb48["frame_data"].get(cvid)
+            fd = self._select_matching_frame_data(cvid, event_sigs_map, mb48, mb128)
             if fd is None or "pts_sec" not in fd:
                 continue
-            ts = np.asarray(fd["pts_sec"], dtype=np.float64)
-            dur = float(self.video_durations.get(cvid, fd.get("duration", ts[-1] if ts.size else 60.0)))
-            bb_curves: dict[str, np.ndarray] = {}
-            sim_sum = None
-            f_embs_used: dict[str, np.ndarray] = {}
-            for b in active_bbs:
-                if b in fd and b in cl_embs_mb:
-                    fe = np.asarray(fd[b], dtype=np.float32)
-                    f_embs_used[b] = fe
-                    fe_n = fe / np.maximum(1e-6, np.linalg.norm(fe, axis=-1, keepdims=True))
-                    ce_n = np.asarray(cl_embs_mb[b], dtype=np.float32)
-                    ce_n = ce_n / np.maximum(1e-6, np.linalg.norm(ce_n, axis=-1, keepdims=True))
-                    sb = (ce_n @ fe_n.T).astype(np.float64)
-                    bb_curves[b] = sb
-                    sim_sum = sb if sim_sum is None else (sim_sum + sb)
-            if sim_sum is None or not bb_curves:
-                continue
-            dense_curve = sim_sum / float(len(bb_curves))
-            f_rep = f_embs_used["sig400"] if "sig400" in f_embs_used else next(iter(f_embs_used.values()))
-            base_spans = np.array([[sp.start_sec, sp.end_sec] for sp in chain.spans], dtype=np.float64)
+            ts_raw = np.asarray(fd["pts_sec"], dtype=np.float64)
+            dur = float(self.video_durations.get(cvid, fd.get("duration", ts_raw[-1] if ts_raw.size else 60.0)))
             ev_sig = event_sigs_map.get(cvid) or {}
-
-            new_spans, meta = selective_relocalize_chain(
-                base_spans=base_spans,
-                dense_curve=dense_curve,
-                frame_embeddings=f_rep,
-                timestamps_sec=ts,
+            payload = self._build_reloc_payload_from_frame_data(
+                fd=fd,
+                chain=chain,
+                ev_sig=ev_sig,
+                cl_embs_mb=cl_embs_mb,
+                active_bbs=active_bbs,
+                sub_clause_rels=sub_clause_rels,
                 duration_sec=dur,
-                relations_to_prev=sub_clause_rels,
-                seed_spans=ev_sig.get("seed_spans"),
-                p_start_global=ev_sig.get("p_start_global"),
-                p_end_global=ev_sig.get("p_end_global"),
-                inside_probs=ev_sig.get("inside_probs"),
-                backbone_curves=bb_curves,
+            )
+            if payload is None:
+                continue
+
+            if use_ot_cands:
+                reloc_stats["ot_flag_true_calls"] += 1
+            new_spans, meta = selective_relocalize_chain(
+                base_spans=payload["base_spans"],
+                dense_curve=payload["dense_curve"],
+                frame_embeddings=payload["frame_embeddings"],
+                timestamps_sec=payload["timestamps_sec"],
+                duration_sec=payload["duration_sec"],
+                relations_to_prev=payload["relations_to_prev"],
+                seed_spans=payload.get("seed_spans"),
+                p_start_global=payload.get("p_start_global"),
+                p_end_global=payload.get("p_end_global"),
+                inside_probs=payload.get("inside_probs"),
+                backbone_curves=payload.get("bb_curves"),
                 uncertainty_estimator=self._selective_u_est,
                 candidate_scorer=self._selective_c_scorer,
                 mode=mode,
@@ -2080,12 +2290,24 @@ class UnifiedMultimodalSearchPipeline:
                 budget_alpha=float(cfg.get("budget_alpha", 0.5)),
                 uncertainty_mass_target=float(cfg.get("uncertainty_mass_target", 1.5)),
                 strict_overlap_penalty=float(cfg.get("strict_overlap_penalty", 0.0)),
+                use_ot_candidates=use_ot_cands,
+                use_ot_features=use_ot_feats,
             )
             reloc_stats["videos_processed"] += 1
+            ot_tel = meta.get("ot_telemetry") or {}
+            reloc_stats["ot_generator_calls"] += int(ot_tel.get("ot_generator_calls", 0))
+            reloc_stats["ot_unique_proposals_added"] += int(ot_tel.get("ot_unique_proposals_added", 0))
+            reloc_stats["ot_proposals_selected"] += int(ot_tel.get("ot_proposals_selected", 0))
+            if ot_tel.get("ot_prediction_changed"):
+                reloc_stats["ot_videos_changed"] += 1
             if meta.get("applied"):
                 reloc_stats["videos_relocated"] += 1
+                reloc_stats["videos_prediction_changed"] += 1
                 reloc_stats["events_relocated"] += int(meta.get("n_relocated", 0))
-                f_ords = fd.get("ordinals")
+                ts = np.asarray(payload["timestamps_sec"], dtype=np.float64)
+                f_ords = payload.get("frame_ordinals")
+                if f_ords is None:
+                    f_ords = fd.get("ordinals")
                 updated_objs = []
                 for idx_sp, sp_old in enumerate(chain.spans):
                     ns = float(new_spans[idx_sp, 0])
@@ -2115,15 +2337,96 @@ class UnifiedMultimodalSearchPipeline:
                     overall_end_sec=max(s.end_sec for s in updated_objs),
                 )
                 if cvid in vpg_signals:
+                    vmask = payload.get("valid_frame_mask")
+                    f_embs_valid = {
+                        b: (
+                            np.asarray(fd[b], dtype=np.float32)[vmask]
+                            if (vmask is not None and len(vmask) == len(fd[b]))
+                            else np.asarray(fd[b], dtype=np.float32)
+                        )
+                        for b in active_bbs
+                        if b in fd
+                    }
                     sa_new = JointVPGTransformerGrounder._compute_span_align_score(
                         ts,
                         tuple(updated_objs),
-                        f_embs_used,
+                        f_embs_valid,
                         cl_embs_mb,
                         tuple(active_bbs),
                     )
                     vpg_signals[cvid] = (vpg_signals[cvid][0], float(sa_new))
         self._last_selective_reloc_stats = reloc_stats
+
+    def _ensure_hubcal_arrays_for_cache(
+        self,
+        cache: Mapping[str, Any],
+        eff_bbs: Sequence[str],
+    ) -> dict[str, tuple[np.ndarray, np.ndarray]] | None:
+        """Load & cache flat train-only frame hubness `(mu, sigma)` arrays aligned to `cache` rows."""
+        if not self.enable_train_only_hubcal:
+            return None
+        if self.hubcal_stats_path is None or not self.hubcal_stats_path.is_file():
+            self._degraded_channels["train_only_hubcal"] = f"missing_stats:{self.hubcal_stats_path}"
+            logger.warning("Train-only hubcal enabled but stats file is missing: %s (falling back to raw)", self.hubcal_stats_path)
+            return None
+
+        n_rows = int(cache[eff_bbs[0]].shape[0])
+        vids_sig = tuple(cache["vids"]) if len(cache["vids"]) <= 64 else (len(cache["vids"]), cache["vids"][0], cache["vids"][-1])
+        ckey = (str(self.hubcal_stats_path), n_rows, vids_sig, tuple(eff_bbs))
+        if ckey in self._hubcal_cache:
+            return self._hubcal_cache[ckey]
+
+        from videntra.retrieval.hubcal_alignment import load_per_backbone_hubness_stats
+
+        try:
+            stats_by_bb = load_per_backbone_hubness_stats(self.hubcal_stats_path)
+            with np.load(str(self.hubcal_stats_path), allow_pickle=False) as z:
+                saved_vids = [str(x) for x in z["video_ids"].tolist()] if "video_ids" in z.files else None
+            vid_to_row = {v: i for i, v in enumerate(saved_vids)} if saved_vids is not None else None
+            starts = cache["reduce_starts"]
+            ends = cache["vid_ends"]
+            aligned: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+            for b in eff_bbs:
+                st_b = stats_by_bb.get(b)
+                if st_b is None:
+                    raise KeyError(f"missing backbone {b} in {self.hubcal_stats_path}")
+                if st_b.mu.ndim == 1 and st_b.mu.shape[0] == n_rows:
+                    mu_flat = np.ascontiguousarray(st_b.mu, dtype=np.float32)
+                    sd_flat = np.ascontiguousarray(np.maximum(st_b.eps, st_b.sigma), dtype=np.float32)
+                elif st_b.mu.ndim == 2 and vid_to_row is not None:
+                    mu_flat = np.empty((n_rows,), dtype=np.float32)
+                    sd_flat = np.empty((n_rows,), dtype=np.float32)
+                    for cvid, s0, e0 in zip(cache["vids"], starts.tolist(), ends.tolist()):
+                        if cvid not in vid_to_row:
+                            raise KeyError(f"video_id {cvid} missing from hubcal stats")
+                        ri = vid_to_row[cvid]
+                        ln = int(e0 - s0)
+                        if ln > st_b.mu.shape[1]:
+                            raise ValueError(f"video {cvid} len {ln} > stats width {st_b.mu.shape[1]}")
+                        mu_flat[s0:e0] = st_b.mu[ri, :ln]
+                        sd_flat[s0:e0] = np.maximum(st_b.eps, st_b.sigma[ri, :ln])
+                elif st_b.mu.ndim == 2 and st_b.mu.size == n_rows:
+                    mu_flat = np.ascontiguousarray(st_b.mu.reshape(-1), dtype=np.float32)
+                    sd_flat = np.ascontiguousarray(np.maximum(st_b.eps, st_b.sigma.reshape(-1)), dtype=np.float32)
+                else:
+                    raise ValueError(f"hubcal shape mismatch for {b}: {st_b.mu.shape} vs n_rows={n_rows}")
+                if not (np.all(np.isfinite(mu_flat)) and np.all(np.isfinite(sd_flat))):
+                    raise ValueError(f"non-finite hubcal stats for {b}")
+                aligned[b] = (mu_flat, sd_flat)
+            self._hubcal_cache[ckey] = aligned
+            return aligned
+        except ValueError as exc:
+            if "Zero-leakage" in str(exc):
+                raise
+            self._degraded_channels["train_only_hubcal"] = str(exc)
+            logger.warning("Train-only hubcal alignment failed (%s); falling back to raw scores", exc)
+            self._hubcal_cache[ckey] = None
+            return None
+        except Exception as exc:
+            self._degraded_channels["train_only_hubcal"] = str(exc)
+            logger.warning("Train-only hubcal load failed (%s); falling back to raw scores", exc)
+            self._hubcal_cache[ckey] = None
+            return None
 
     def _shortlist_3bb_candidates(
         self,
@@ -2218,6 +2521,7 @@ class UnifiedMultimodalSearchPipeline:
             q_norm_by_b[b] = q_b
 
         inv_b = np.float32(1.0 / float(len(eff_bbs)))
+        hubcal_arrays = self._ensure_hubcal_arrays_for_cache(cache, eff_bbs) if self.enable_train_only_hubcal else None
         enforce_kf_gallery = bool(self.video_keyframes)
         n_vids = len(cache["vids"])
         eff_pre_k = max(int(top_k), int(prefilter_top_k))
@@ -2239,21 +2543,52 @@ class UnifiedMultimodalSearchPipeline:
             local_starts[0] = 0
             if len(lengths) > 1:
                 local_starts[1:] = np.cumsum(lengths[:-1], dtype=np.int64)
-            s_sum = np.zeros((int(row_idx.size), n_q), dtype=np.float32)
-            for b in eff_bbs:
-                s_sum += cache[b][row_idx] @ q_norm_by_b[b].T
-            vid_clause_max = np.maximum.reduceat(s_sum * inv_b, local_starts, axis=0)
-            vid_scores = 0.70 * vid_clause_max.mean(axis=1) + 0.30 * vid_clause_max.min(axis=1)
+            if hubcal_arrays is not None:
+                from videntra.retrieval.hubcal_alignment import blend_raw_and_hubcal_scores
+
+                vid_scores_acc = np.zeros((len(lengths),), dtype=np.float64)
+                for b in eff_bbs:
+                    raw_b = cache[b][row_idx] @ q_norm_by_b[b].T
+                    mu_b, sd_b = hubcal_arrays[b]
+                    cal_b = (raw_b - mu_b[row_idx, None]) / sd_b[row_idx, None]
+                    r_max = np.maximum.reduceat(raw_b, local_starts, axis=0)
+                    c_max = np.maximum.reduceat(cal_b, local_starts, axis=0)
+                    r_v = 0.70 * r_max.mean(axis=1) + 0.30 * r_max.min(axis=1)
+                    c_v = 0.70 * c_max.mean(axis=1) + 0.30 * c_max.min(axis=1)
+                    vid_scores_acc += float(inv_b) * blend_raw_and_hubcal_scores(r_v, c_v, alpha=self.hubcal_alpha)
+                vid_scores = vid_scores_acc
+            else:
+                s_sum = np.zeros((int(row_idx.size), n_q), dtype=np.float32)
+                for b in eff_bbs:
+                    s_sum += cache[b][row_idx] @ q_norm_by_b[b].T
+                vid_clause_max = np.maximum.reduceat(s_sum * inv_b, local_starts, axis=0)
+                vid_scores = 0.70 * vid_clause_max.mean(axis=1) + 0.30 * vid_clause_max.min(axis=1)
             cand_vids_iter = [cache["vids"][int(i)] for i in sel_idx]
             cache["_last_used_centroid_prefilter"] = True
         else:
-            n_rows = int(cache[eff_bbs[0]].shape[0])
-            s_sum = np.zeros((n_rows, n_q), dtype=np.float32)
-            for b in eff_bbs:
-                s_sum += cache[b] @ q_norm_by_b[b].T
-            s_mean = s_sum * inv_b
-            vid_clause_max = np.maximum.reduceat(s_mean, cache["reduce_starts"], axis=0)
-            vid_scores = 0.70 * vid_clause_max.mean(axis=1) + 0.30 * vid_clause_max.min(axis=1)
+            if hubcal_arrays is not None:
+                from videntra.retrieval.hubcal_alignment import blend_raw_and_hubcal_scores
+
+                vid_scores_acc = np.zeros((n_vids,), dtype=np.float64)
+                r_starts = cache["reduce_starts"]
+                for b in eff_bbs:
+                    raw_b = cache[b] @ q_norm_by_b[b].T
+                    mu_b, sd_b = hubcal_arrays[b]
+                    cal_b = (raw_b - mu_b[:, None]) / sd_b[:, None]
+                    r_max = np.maximum.reduceat(raw_b, r_starts, axis=0)
+                    c_max = np.maximum.reduceat(cal_b, r_starts, axis=0)
+                    r_v = 0.70 * r_max.mean(axis=1) + 0.30 * r_max.min(axis=1)
+                    c_v = 0.70 * c_max.mean(axis=1) + 0.30 * c_max.min(axis=1)
+                    vid_scores_acc += float(inv_b) * blend_raw_and_hubcal_scores(r_v, c_v, alpha=self.hubcal_alpha)
+                vid_scores = vid_scores_acc
+            else:
+                n_rows = int(cache[eff_bbs[0]].shape[0])
+                s_sum = np.zeros((n_rows, n_q), dtype=np.float32)
+                for b in eff_bbs:
+                    s_sum += cache[b] @ q_norm_by_b[b].T
+                s_mean = s_sum * inv_b
+                vid_clause_max = np.maximum.reduceat(s_mean, cache["reduce_starts"], axis=0)
+                vid_scores = 0.70 * vid_clause_max.mean(axis=1) + 0.30 * vid_clause_max.min(axis=1)
             cand_vids_iter = cache["vids"]
             cache["_last_used_centroid_prefilter"] = False
 
@@ -2470,6 +2805,7 @@ class UnifiedMultimodalSearchPipeline:
         stage_callback: Callable[[str, dict[str, Any]], None] | None = None,
         diversity_lambda: float | None = None,
         lazy_864_fn: Callable[[], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None = None,
+        ground_full_top_k: bool | None = None,
     ) -> list[RankedMoment] | None:
         """Lean 3-stage cascade: 3-BB shortlist -> Adaptive 48f/128f VPG -> Weakest-Event VLM."""
         def _abort(reason: str) -> None:
@@ -2576,6 +2912,11 @@ class UnifiedMultimodalSearchPipeline:
         event_sigs_map: dict[str, dict[str, np.ndarray]] = {}
         rank_hints = {cvid: i for i, cvid in enumerate(cand_vids)}
 
+        should_capture_sigs = bool(
+            self.selective_reloc_config
+            or self.capture_vpg_signals
+            or getattr(self, "_capture_reloc_inputs", False)
+        )
         t_vpg_48f_start = time.perf_counter()
         vpg_chains = self._batch_localize_with_grounder_v2(
             cand_vids,
@@ -2593,7 +2934,7 @@ class UnifiedMultimodalSearchPipeline:
             active_backbones=active_bbs,
             seed_consensus_out=coarse_cons_map if self.c2f_multiscale_fusion else None,
             extra_signals_out=vpg_extras,
-            event_signals_out=event_sigs_map if self.selective_reloc_config else None,
+            event_signals_out=event_sigs_map if should_capture_sigs else None,
         )
         t_vpg_48f_ms = (time.perf_counter() - t_vpg_48f_start) * 1000.0
         if not vpg_chains:
@@ -2643,7 +2984,7 @@ class UnifiedMultimodalSearchPipeline:
                     active_backbones=active_bbs,
                     seed_consensus_out=fine_cons_map if self.c2f_multiscale_fusion else None,
                     extra_signals_out=vpg_extras,
-                    event_signals_out=event_sigs_map if self.selective_reloc_config else None,
+                    event_signals_out=event_sigs_map if should_capture_sigs else None,
                 )
                 t_c2f_128f_ms = (time.perf_counter() - t_c2f_start) * 1000.0
                 if refined:
@@ -2688,6 +3029,7 @@ class UnifiedMultimodalSearchPipeline:
                     c2f_applied = True
 
         t_selective_reloc_ms = 0.0
+        self._last_selective_reloc_stats = {}
         if self.selective_reloc_config and bool(self.selective_reloc_config.get("enabled", True)) and vpg_chains:
             t_sel_start = time.perf_counter()
             self._apply_selective_relocalization_to_chains(
@@ -2763,6 +3105,53 @@ class UnifiedMultimodalSearchPipeline:
                 return pts_m, None
             return pts_m, np.mean(s_acc[:used_cnt], axis=0)
 
+        eff_ground_full = self.vprg_ground_top_k if ground_full_top_k is None else bool(ground_full_top_k)
+        grounding_fallbacks: list[dict[str, Any]] = []
+
+        def _build_pts_fallback_spans(cvid_fb: str, dur_fb: float, kf_fb: Sequence[Mapping[str, Any]], reason_fb: str) -> tuple[dict[str, Any], ...]:
+            grounding_fallbacks.append({"video_id": str(cvid_fb), "reason": reason_fb})
+            fd_fb = mb48["frame_data"].get(f"full::{cvid_fb}") or mb48["frame_data"].get(cvid_fb)
+            pts_fb = np.asarray(fd_fb["pts_sec"], dtype=np.float64) if (fd_fb is not None and "pts_sec" in fd_fb and len(fd_fb["pts_sec"]) > 0) else None
+            if pts_fb is None and kf_fb:
+                pts_vals = [float(k["pts_time"]) for k in kf_fb if k.get("pts_time") is not None and math.isfinite(float(k["pts_time"]))]
+                if pts_vals:
+                    pts_fb = np.asarray(sorted(pts_vals), dtype=np.float64)
+            cl_scores_fb: np.ndarray | None = None
+            if pts_fb is not None and len(pts_fb) > 0 and fd_fb is not None:
+                _, cl_scores_fb = _mb_frame_scores_for_video(cvid_fb, prefer_dense=False, return_clause_matrix=True)
+            k_n = max(1, len(sub_clauses))
+            spans_fb: list[dict[str, Any]] = []
+            for k_i in range(k_n):
+                cid_i = str(sub_clause_ids[k_i]) if k_i < len(sub_clause_ids) else f"e{k_i}"
+                txt_i = str(sub_clauses[k_i]) if k_i < len(sub_clauses) else ""
+                rel_i = str(sub_clause_rels[k_i]) if k_i < len(sub_clause_rels) else ("start" if k_i == 0 else "before")
+                if pts_fb is not None and len(pts_fb) > 0:
+                    if cl_scores_fb is not None and k_i < cl_scores_fb.shape[0] and cl_scores_fb.shape[1] == len(pts_fb):
+                        pk_idx = int(np.argmax(cl_scores_fb[k_i]))
+                    else:
+                        pk_idx = min(len(pts_fb) - 1, int(round((k_i + 0.5) * len(pts_fb) / float(k_n))) - 1)
+                        pk_idx = max(0, pk_idx)
+                    c_t = float(pts_fb[pk_idx])
+                    half_w = max(1.5, min(6.0, dur_fb / float(2 * k_n + 2)))
+                    s_fb = max(0.0, min(dur_fb - 0.5, c_t - half_w))
+                    e_fb = min(dur_fb, max(s_fb + 0.5, c_t + half_w))
+                    sc_fb = float(cl_scores_fb[k_i, pk_idx]) if (cl_scores_fb is not None and k_i < cl_scores_fb.shape[0]) else 0.0
+                else:
+                    seg_w = max(0.5, dur_fb / float(k_n))
+                    s_fb = min(dur_fb - 0.5, float(k_i) * seg_w)
+                    e_fb = min(dur_fb, max(s_fb + 0.5, float(k_i + 1) * seg_w))
+                    sc_fb = 0.0
+                spans_fb.append({
+                    "clause_id": cid_i,
+                    "text": txt_i,
+                    "relation_to_prev": rel_i,
+                    "start_sec": round(s_fb, 2),
+                    "end_sec": round(e_fb, 2),
+                    "score": round(sc_fb, 4),
+                    "status": "fallback_pts_peak",
+                })
+            return tuple(spans_fb)
+
         for cvid in cand_vids:
             z_3bb = (base_3bb_map.get(cvid, 0.0) - mu_3bb) / sd_3bb
             chain_obj = vpg_chains.get(cvid)
@@ -2816,10 +3205,15 @@ class UnifiedMultimodalSearchPipeline:
                         sp0["end_sec"] = round(end_sec, 2)
                         ev_spans_tuple = (sp0,)
             else:
-                rep_fallback = float(kf_list[0]["pts_time"]) if kf_list else 0.5 * v_dur
-                start_sec = max(0.0, rep_fallback - 4.0)
-                end_sec = min(v_dur, rep_fallback + 4.0)
-                ev_spans_tuple = ()
+                if eff_ground_full:
+                    ev_spans_tuple = _build_pts_fallback_spans(cvid, v_dur, kf_list, "head_grounder_missing_pts_fallback")
+                    start_sec = max(0.0, float(min(sp["start_sec"] for sp in ev_spans_tuple)))
+                    end_sec = min(v_dur, max(start_sec + 0.25, float(max(sp["end_sec"] for sp in ev_spans_tuple))))
+                else:
+                    rep_fallback = float(kf_list[0]["pts_time"]) if kf_list else 0.5 * v_dur
+                    start_sec = max(0.0, rep_fallback - 4.0)
+                    end_sec = min(v_dur, rep_fallback + 4.0)
+                    ev_spans_tuple = ()
 
             if kf_list:
                 best_idx, rep_t, _ = _select_best_scoring_keyframe(
@@ -3006,12 +3400,36 @@ class UnifiedMultimodalSearchPipeline:
                 boosted_results.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
                 final_results = boosted_results
                 cand_moments = list(boosted_results)
-        # Extend beyond Top-24 using ranked shortlist videos (e.g. Top-100 AI Challenge) without disturbing Top-24 order
+        # Extend beyond Top-24 using ranked shortlist videos (e.g. Top-100 VPRG / AI Challenge) without disturbing Top-24 order
         if int(top_k) > len(final_results):
             seen_top = {m.video_id for m in final_results}
             min_top_sc = min((float(m.ranking_score) for m in final_results), default=0.5)
+            tail_candidates = [cvid for cvid, _ in shortlist_3bb if cvid not in seen_top][: max(0, int(top_k) - len(final_results))]
+            tail_vpg_chains: dict[str, EventChainLocalizationResult] = {}
+            if eff_ground_full and tail_candidates:
+                for chunk_s in range(0, len(tail_candidates), 32):
+                    chunk_vids = tail_candidates[chunk_s : chunk_s + 32]
+                    chunk_chains = self._batch_localize_with_grounder_v2(
+                        chunk_vids,
+                        sub_clause_ids,
+                        sub_clauses,
+                        sub_clause_rels,
+                        vpg_signals_out=vpg_signals,
+                        telemetry_list_out=grounder_backend_telemetry,
+                        grounder_traces_out=grounder_traces,
+                        rank_hints={cv: len(cand_vids) + chunk_s + i for i, cv in enumerate(chunk_vids)},
+                        stage_tag="lean_stage2_tail_48f",
+                        mb_store_override=mb48,
+                        fallback_mb_store=None,
+                        cl_embs_override=cl_embs_mb,
+                        active_backbones=active_bbs,
+                        extra_signals_out=vpg_extras,
+                    )
+                    tail_vpg_chains.update(chunk_chains)
+                    vpg_chains.update(chunk_chains)
+
             extra_offset = 0
-            for cvid, _s1_sc in shortlist_3bb:
+            for cvid in tail_candidates:
                 if len(final_results) >= int(top_k):
                     break
                 if cvid in seen_top:
@@ -3021,24 +3439,41 @@ class UnifiedMultimodalSearchPipeline:
                 v_dur = float(self.video_durations.get(cvid, 60.0))
                 kf_list = self.video_keyframes.get(cvid, [])
                 mb_pts_v, mb_fscores_v = _mb_frame_scores_for_video(cvid)
+                tail_chain = tail_vpg_chains.get(cvid)
+                if eff_ground_full and tail_chain is not None and tail_chain.spans:
+                    start_sec = max(0.0, min(v_dur, float(tail_chain.overall_start_sec)))
+                    end_sec = max(start_sec + 0.25, min(v_dur, float(tail_chain.overall_end_sec)))
+                    ev_spans_tuple = tail_chain.to_dict_list()
+                    tail_status = "visual+lean_vpg+tail_grounded"
+                elif eff_ground_full:
+                    ev_spans_tuple = _build_pts_fallback_spans(cvid, v_dur, kf_list, "tail_insufficient_frames_or_grounder_pts_fallback")
+                    start_sec = max(0.0, float(min(sp["start_sec"] for sp in ev_spans_tuple)))
+                    end_sec = min(v_dur, max(start_sec + 0.25, float(max(sp["end_sec"] for sp in ev_spans_tuple))))
+                    tail_status = "visual+tail_pts_fallback"
+                else:
+                    ev_spans_tuple = ()
+                    tail_status = "visual+shortlist_top_kf"
+
                 if kf_list:
                     best_idx, rep_t, _ = _select_best_scoring_keyframe(
                         kf_list,
-                        0.0,
-                        v_dur,
+                        start_sec if eff_ground_full else 0.0,
+                        end_sec if eff_ground_full else v_dur,
                         mb_pts=mb_pts_v,
                         mb_frame_scores=mb_fscores_v,
                         kf_matrix=self.video_kf_matrix.get(cvid),
                         query_vec_768=q_vec_768_1d,
                     )
-                    start_sec = max(0.0, rep_t - 4.0)
-                    end_sec = min(v_dur, max(start_sec + 1.0, rep_t + 4.0))
+                    if not eff_ground_full:
+                        start_sec = max(0.0, rep_t - 4.0)
+                        end_sec = min(v_dur, max(start_sec + 1.0, rep_t + 4.0))
                     s_orig_idx, e_orig_idx, rep_orig_idx, ev_indices = _resolve_moment_frame_indices(
                         kf_list, start_sec, end_sec, best_idx
                     )
                 else:
-                    rep_t = 0.5 * v_dur
-                    start_sec, end_sec = max(0.0, rep_t - 4.0), min(v_dur, rep_t + 4.0)
+                    rep_t = 0.5 * (start_sec + end_sec) if eff_ground_full else 0.5 * v_dur
+                    if not eff_ground_full:
+                        start_sec, end_sec = max(0.0, rep_t - 4.0), min(v_dur, rep_t + 4.0)
                     s_orig_idx, e_orig_idx, rep_orig_idx, ev_indices = 0, 0, 0, ()
 
                 ext_sc = round(min_top_sc - 0.01 - 0.001 * float(extra_offset), 5)
@@ -3052,9 +3487,9 @@ class UnifiedMultimodalSearchPipeline:
                     representative_original_frame_index=rep_orig_idx,
                     representative_timestamp_seconds=round(rep_t, 2),
                     ranking_score=ext_sc,
-                    match_status="visual+shortlist_top_kf",
+                    match_status=tail_status,
                     evidence_frame_indices=ev_indices,
-                    event_spans=(),
+                    event_spans=ev_spans_tuple,
                 )
                 final_results.append(mom_ext)
                 cand_moments.append(mom_ext)
@@ -3071,51 +3506,30 @@ class UnifiedMultimodalSearchPipeline:
         t_s2_end = time.perf_counter()
         t_vpg_neural_ms = t_vpg_48f_ms + t_c2f_128f_ms
 
-        if getattr(self, "_capture_reloc_inputs", False):
+        if getattr(self, "_capture_reloc_inputs", False) or self.capture_vpg_signals:
             cap_map: dict[str, dict[str, Any]] = {}
             for m_cap in final_results[:5]:
                 cvid = str(m_cap.video_id)
                 chain_cap = vpg_chains.get(cvid)
                 if chain_cap is None or not chain_cap.spans:
                     continue
-                fd_c = None
-                if mb128 is not None:
-                    fd_c = mb128["frame_data"].get(f"full::{cvid}") or mb128["frame_data"].get(cvid)
-                if fd_c is None:
-                    fd_c = mb48["frame_data"].get(f"full::{cvid}") or mb48["frame_data"].get(cvid)
+                fd_c = self._select_matching_frame_data(cvid, event_sigs_map, mb48, mb128)
                 if fd_c is None or "pts_sec" not in fd_c:
                     continue
                 ts_c = np.asarray(fd_c["pts_sec"], dtype=np.float64)
                 dur_c = float(self.video_durations.get(cvid, fd_c.get("duration", ts_c[-1] if ts_c.size else 60.0)))
-                bb_c: dict[str, np.ndarray] = {}
-                sim_c = None
-                f_used_c: dict[str, np.ndarray] = {}
-                for b in active_bbs:
-                    if b in fd_c and b in cl_embs_mb:
-                        fe_c = np.asarray(fd_c[b], dtype=np.float32)
-                        f_used_c[b] = fe_c
-                        fe_cn = fe_c / np.maximum(1e-6, np.linalg.norm(fe_c, axis=-1, keepdims=True))
-                        ce_cn = np.asarray(cl_embs_mb[b], dtype=np.float32)
-                        ce_cn = ce_cn / np.maximum(1e-6, np.linalg.norm(ce_cn, axis=-1, keepdims=True))
-                        sb_c = (ce_cn @ fe_cn.T).astype(np.float64)
-                        bb_c[b] = sb_c
-                        sim_c = sb_c if sim_c is None else (sim_c + sb_c)
-                if sim_c is None or not bb_c:
-                    continue
                 ev_sig_c = event_sigs_map.get(cvid) or {}
-                cap_map[cvid] = {
-                    "base_spans": np.array([[sp.start_sec, sp.end_sec] for sp in chain_cap.spans], dtype=np.float64),
-                    "dense_curve": sim_c / float(len(bb_c)),
-                    "bb_curves": bb_c,
-                    "frame_embeddings": f_used_c["sig400"] if "sig400" in f_used_c else next(iter(f_used_c.values())),
-                    "timestamps_sec": ts_c,
-                    "duration_sec": dur_c,
-                    "relations_to_prev": list(sub_clause_rels),
-                    "seed_spans": ev_sig_c.get("seed_spans"),
-                    "p_start_global": ev_sig_c.get("p_start_global"),
-                    "p_end_global": ev_sig_c.get("p_end_global"),
-                    "inside_probs": ev_sig_c.get("inside_probs"),
-                }
+                cap_entry = self._build_reloc_payload_from_frame_data(
+                    fd=fd_c,
+                    chain=chain_cap,
+                    ev_sig=ev_sig_c,
+                    cl_embs_mb=cl_embs_mb,
+                    active_bbs=active_bbs,
+                    sub_clause_rels=sub_clause_rels,
+                    duration_sec=dur_c,
+                )
+                if cap_entry is not None:
+                    cap_map[cvid] = cap_entry
             self._last_captured_reloc_inputs = cap_map
 
         if stage_callback is not None:
@@ -3217,8 +3631,38 @@ class UnifiedMultimodalSearchPipeline:
         ranked_vids_out = [m.video_id for m in final_results[:top_k]]
         qg_obj = getattr(routing_plan, "query_graph", None) if routing_plan is not None else None
         parser_status = str(getattr(getattr(qg_obj, "parser", None), "status", None) or "unknown")
+        def _has_valid_spans(mom_chk: RankedMoment) -> bool:
+            if not mom_chk.event_spans or len(mom_chk.event_spans) != len(sub_clauses):
+                return False
+            for sp in mom_chk.event_spans:
+                try:
+                    s_v = float(sp.get("start_sec"))
+                    e_v = float(sp.get("end_sec"))
+                except (TypeError, ValueError):
+                    return False
+                if not (math.isfinite(s_v) and math.isfinite(e_v) and e_v > s_v >= 0.0):
+                    return False
+            return True
+
+        returned_moments = final_results[:top_k]
+        valid_flags = [_has_valid_spans(m) for m in returned_moments]
+        k_targets = sorted({10, 20, 100, int(top_k)})
+        valid_by_k = {str(kv): int(sum(valid_flags[:kv])) for kv in k_targets}
+        vprg_protocol_diag = {
+            "ground_full_top_k": bool(eff_ground_full),
+            "requested_top_k": int(top_k),
+            "shortlist_count": len(shortlist_3bb),
+            "returned_count": len(returned_moments),
+            "valid_span_counts_by_k": valid_by_k,
+            "candidate_coverage": round(float(sum(valid_flags)) / float(max(1, len(returned_moments))), 4),
+            "grounding_fallbacks": grounding_fallbacks,
+            "fallback_count": len(grounding_fallbacks),
+        }
+
         self.last_diagnostics = {
             "original_query": getattr(self, "_last_original_query", query),
+            "selective_reloc": dict(getattr(self, "_last_selective_reloc_stats", {}) or {}),
+            "vprg_protocol": vprg_protocol_diag,
             "lexical_status": "lean_ocr_asr_fused" if lex_boosted_vids else ("lean_ocr_asr_checked" if (lex_counts["ocr_hits"] or lex_counts["asr_hits"] or lex_counts["e5_hits"]) else "lean_no_lexical_hits"),
             "lexical_lean": {**lex_counts, "boosted_vids": lex_boosted_vids[:10]},
             "modality_intent": modality_intent,
@@ -4837,6 +5281,7 @@ class UnifiedMultimodalSearchPipeline:
         stage_callback: Callable[[str, dict[str, Any]], None] | None = None,
         translate_vi: bool = True,
         diversity_lambda: float | None = None,
+        ground_full_top_k: bool | None = None,
     ) -> list[RankedMoment]:
         """Execute full 7-stage multimodal search pipeline."""
         if not query.strip() or self.augmented_embeddings is None or len(self.augmented_embeddings) == 0:
@@ -5048,6 +5493,7 @@ class UnifiedMultimodalSearchPipeline:
                 stage_callback=stage_callback,
                 diversity_lambda=diversity_lambda,
                 lazy_864_fn=_compute_768_and_864,
+                ground_full_top_k=ground_full_top_k,
             )
             if lean_out is not None:
                 return lean_out

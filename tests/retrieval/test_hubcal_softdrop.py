@@ -174,3 +174,154 @@ def test_drop_dtw_handles_outliers_and_log_softmax_shift_invariance() -> None:
     f1 = log_softmax_pool_fusion({"a": s1, "b": s2}, weights={"a": 0.6, "b": 0.4}, tau=0.5)
     f2 = log_softmax_pool_fusion({"a": s1 + 100.0, "b": s2 - 50.0}, weights={"a": 0.6, "b": 0.4}, tau=0.5)
     np.testing.assert_allclose(f1, f2, atol=1e-9)
+
+
+def test_blend_raw_and_hubcal_and_npz_split_guard(tmp_path) -> None:
+    from videntra.retrieval.hubcal_alignment import (
+        blend_raw_and_hubcal_scores,
+        load_per_backbone_hubness_stats,
+    )
+
+    raw = np.array([0.2, 0.5, 0.1, 0.8], dtype=np.float32)
+    cal = np.array([1.5, -0.2, 0.1, 0.9], dtype=np.float32)
+    b0 = blend_raw_and_hubcal_scores(raw, cal, alpha=0.0)
+    b1 = blend_raw_and_hubcal_scores(raw, cal, alpha=1.0)
+    bh = blend_raw_and_hubcal_scores(raw, cal, alpha=0.5)
+    np.testing.assert_allclose(bh, 0.5 * b0 + 0.5 * b1, atol=1e-6)
+    with pytest.raises(ValueError, match="alpha"):
+        blend_raw_and_hubcal_scores(raw, cal, alpha=1.5)
+
+    # Zero-leakage guard on loading saved stats
+    bad_path = tmp_path / "bad_stats.npz"
+    np.savez(
+        bad_path,
+        split_name=np.array("tune"),
+        n_queries=np.array(100),
+        seed=np.array(42),
+        sig400_mu=np.zeros((2, 4), dtype=np.float32),
+        sig400_sigma=np.ones((2, 4), dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="Zero-leakage"):
+        load_per_backbone_hubness_stats(bad_path)
+
+    good_path = tmp_path / "good_stats.npz"
+    np.savez(
+        good_path,
+        split_name=np.array("train_clean"),
+        n_queries=np.array(100),
+        seed=np.array(42),
+        sig400_mu=np.zeros((2, 4), dtype=np.float32),
+        sig400_sigma=np.ones((2, 4), dtype=np.float32),
+    )
+    loaded = load_per_backbone_hubness_stats(good_path)
+    assert "sig400" in loaded
+    assert loaded["sig400"].split_name == "train_clean"
+    assert loaded["sig400"].mu.shape == (2, 4)
+
+
+def test_unified_pipeline_train_only_hubcal_flag(tmp_path) -> None:
+    """Default OFF = bit-for-bit identity; ON = single-query invariant, <2ms overhead, graceful missing fallback."""
+    from time import perf_counter
+    from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
+
+    rng = np.random.default_rng(2026)
+    n_v, m_f, dim = 16, 12, 32
+    vids = [f"v{i:02d}" for i in range(n_v)]
+    hub_dir = np.zeros(dim, dtype=np.float32)
+    hub_dir[0] = 1.0
+    spec_dir = np.zeros(dim, dtype=np.float32)
+    spec_dir[1] = 1.0
+
+    # Video 0 is a generic hub; Video 1 has the specific matching frame
+    frame_data: dict[str, dict] = {}
+    all_frames = np.zeros((n_v, m_f, dim), dtype=np.float32)
+    for i, vid in enumerate(vids):
+        if i == 0:
+            arr = _l2(hub_dir[None, :] + 0.05 * rng.standard_normal((m_f, dim)).astype(np.float32))
+        elif i == 1:
+            arr = _l2(0.1 * rng.standard_normal((m_f, dim)).astype(np.float32))
+            arr[4] = spec_dir
+        else:
+            arr = _l2(0.3 * hub_dir[None, :] + 0.25 * rng.standard_normal((m_f, dim)).astype(np.float32))
+        all_frames[i] = arr
+        frame_data[f"full::{vid}"] = {
+            "pts_sec": np.linspace(0.0, 10.0, m_f, dtype=np.float32),
+            "pe_bigg": arr,
+            "pe_l": arr,
+            "sig400": arr,
+        }
+
+    qbank = _l2(hub_dir[None, :] + 0.20 * rng.standard_normal((80, dim)).astype(np.float32))
+    stats = fit_frame_hubness_stats(all_frames, qbank, split_name="train_clean", max_queries=80, seed=42)
+    stats_path = tmp_path / "hubcal_train_clean.npz"
+    np.savez(
+        stats_path,
+        split_name=np.array("train_clean"),
+        n_queries=np.array(stats.n_queries),
+        seed=np.array(stats.seed),
+        video_ids=np.array(vids),
+        pe_bigg_mu=stats.mu,
+        pe_bigg_sigma=stats.sigma,
+        pe_l_mu=stats.mu,
+        pe_l_sigma=stats.sigma,
+        sig400_mu=stats.mu,
+        sig400_sigma=stats.sigma,
+    )
+
+    q_a = _l2(0.72 * hub_dir + 0.69 * spec_dir)[None, :]
+    q_b = _l2(rng.standard_normal((2, dim)).astype(np.float32))
+    cl_a = {"pe_bigg": q_a, "pe_l": q_a, "sig400": q_a}
+    cl_b = {"pe_bigg": q_b, "pe_l": q_b, "sig400": q_b}
+
+    pipe_default = UnifiedMultimodalSearchPipeline(lazy_load=True)
+    pipe_off = UnifiedMultimodalSearchPipeline(
+        lazy_load=True,
+        enable_train_only_hubcal=False,
+        hubcal_stats_path=stats_path,
+    )
+    assert pipe_default.enable_train_only_hubcal is False
+    mb_def = {"frame_data": frame_data}
+    mb_off = {"frame_data": frame_data}
+    res_def = pipe_default._shortlist_3bb_candidates(mb_def, (), None, cl_embs_override=cl_a, top_k=10)
+    res_off = pipe_off._shortlist_3bb_candidates(mb_off, (), None, cl_embs_override=cl_a, top_k=10)
+    # Exact bit-for-bit identity when OFF
+    assert res_def == res_off
+    assert res_def[0][0] == "v00"  # raw cosine slightly prefers hub frame v00
+
+    # ON with missing stats path: graceful fallback without crash
+    pipe_miss = UnifiedMultimodalSearchPipeline(
+        lazy_load=True,
+        enable_train_only_hubcal=True,
+        hubcal_stats_path=tmp_path / "does_not_exist.npz",
+    )
+    res_miss = pipe_miss._shortlist_3bb_candidates({"frame_data": frame_data}, (), None, cl_embs_override=cl_a, top_k=10)
+    assert res_miss == res_def
+    assert "train_only_hubcal" in pipe_miss._degraded_channels
+
+    # ON with train-only stats: promotes specific match v01, single-query invariant, <2ms overhead
+    pipe_on = UnifiedMultimodalSearchPipeline(
+        lazy_load=True,
+        enable_train_only_hubcal=True,
+        hubcal_stats_path=stats_path,
+        hubcal_alpha=0.5,
+    )
+    mb_on = {"frame_data": frame_data}
+    res_solo = pipe_on._shortlist_3bb_candidates(mb_on, (), None, cl_embs_override=cl_a, top_k=10)
+    assert res_solo[0][0] == "v01"
+
+    # Run another query in between and confirm exact single-query invariance (atol=1e-6)
+    _ = pipe_on._shortlist_3bb_candidates(mb_on, (), None, cl_embs_override=cl_b, top_k=10)
+    res_after = pipe_on._shortlist_3bb_candidates(mb_on, (), None, cl_embs_override=cl_a, top_k=10)
+    assert [v for v, _ in res_solo] == [v for v, _ in res_after]
+    np.testing.assert_allclose([s for _, s in res_solo], [s for _, s in res_after], atol=1e-6, rtol=0.0)
+
+    # Overhead check (<2ms per query on warm cache)
+    t0 = perf_counter()
+    for _ in range(50):
+        pipe_default._shortlist_3bb_candidates(mb_def, (), None, cl_embs_override=cl_a, top_k=10)
+    base_ms = (perf_counter() - t0) * 1000.0 / 50.0
+    t1 = perf_counter()
+    for _ in range(50):
+        pipe_on._shortlist_3bb_candidates(mb_on, (), None, cl_embs_override=cl_a, top_k=10)
+    on_ms = (perf_counter() - t1) * 1000.0 / 50.0
+    assert (on_ms - base_ms) < 2.0, f"HubCal overhead too high: {on_ms - base_ms:.3f}ms"

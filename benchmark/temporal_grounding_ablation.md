@@ -115,3 +115,22 @@
    - `entity_consistency` đã sửa **`NR-20` (`AUROC 0.4106 → 0.9995–1.0000`)**, nhưng ở cấp độ chọn span *trong cùng một video*, đa số span chia sẻ cùng actor nên tín hiệu `same_entity` khá phẳng (`+0.00pp`).
    - `object_state_transition` không điều kiện hóa (`1` vector `model.prepost_delta.proj.weight` toàn cục) không thể mô hình hóa đồng thời các cặp động từ trái nghĩa (`open` vs `close`, `AUROC=0.0559`); hướng tiếp theo nếu muốn kích hoạt cần **cue-conditioned direction prototypes** (`open`, `close`, `enter`, `exit`, ...).
 3. **Bằng chứng Pareto rõ ràng (`NR-21`):** `H-CORE-5b` cải thiện `VPRG Dev` (`IoU 0.7 = 40.21%`, `R@100@0.7 = 43.25%`) và `oracle_reach_ev=80.92%`, nhưng `L_conc_preserve (w=0.20)` đến `ep=6` làm tăng `AdjM 25→37` và hạ `Tune Strict FC@1` (`12.50% → 9.50%, p=0.03125`).
+
+---
+
+## 5. Wave 7–8: Chẩn đoán `NR-21`/`NR-22`/`NR-23` & Zero-Leakage Complementary Span Fusion
+
+Receipts:
+- `H-CORE-7` (`w_conc=0.05`): [eval_receipt.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore7_qcond_state/s42_wconc005/eval_tune_vprg/eval_receipt.json), [concurrence_gate_probe.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore7_qcond_state/s42_wconc005/concurrence_gate_probe.json)
+- `H-CORE-8` (`explicit_simul_only`): [eval_receipt.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore8_explicit_simul_qstate/s42/eval_tune_vprg/eval_receipt.json), [vs_refs_video_clustered_stats.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore8_explicit_simul_qstate/s42/eval_tune_vprg/vs_refs_video_clustered_stats.json)
+- Zero-Leakage OOF Fusion: [fusion_results.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore7_fusion/fusion_results.json) (`330.6s` CPU, fit trên `train_clean` internal val `300q`, `seed=20261125`)
+
+| Phương pháp / Probe | `Tune FC@1` | `Tune Strict` (`1e-6s`) | `AdjM` | `ConcSep` | `VPRG R@10@0.5` (`+D1-1b`) | `VPRG R@10@0.7` (`+D1-1b`) | `VPRG R@100@0.7` (`+D1-1b`) | Trạng thái |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `H-CORE-7` (`w_conc=0.05`, `cg=learned ~0.55`) | 25.50% | 9.50% *(`-3.00pp, p=0.03125`)* | 36 | 57/217 | 60.10% *(raw `58.64%`)* | 40.15% *(raw `39.05%`)* | 43.25% | `HOLD` (`NR-22`) |
+| `H-CORE-7` **post-hoc `cg=False` (`1.0` eval)** | **27.00%** *(`+1.50pp`)* | **11.00%** *(`+1.50pp, 3W/0L`)* | **30** | 65/217 | **61.13%** *(`+1.03pp`, raw `59.67%`)* | **41.12%** *(`+0.97pp`, raw `39.96%`)* | — | Inference-time sharpening (`#111`) |
+| **`H-CORE-8` (`explicit_simul_only` train=eval `1.0`)** | 25.50% | 9.50% *(`-3.00pp, 0W/6L, p=0.03125`)* | 35 | 61/217 | 60.10% *(raw `58.64%`)* | **`40.39%`** *(raw `39.29%`)* | **`43.37%`** *(best clean 1s)* | `HOLD` (`NR-23`) |
+| **`V5_plus_G_e2e` + `H-CORE-4b` `dur_gate_tight_oof`** | **29.50%** *(`Δ=0.00pp`)* | **`14.00%`** *(`+1.50pp [0.0,+3.5], 3W/0L, p=0.250`)* | — | 74/209 | **60.46%** (`3-BB`) / **60.58%** (`2-BB`) | 39.90% / 39.72% | — | `[ZERO-LEAKAGE LOCKED-PARAM]` |
+
+- **Phát hiện nhân quả (`NR-23`):** Toggling `concurrence_gate=False` sau khi huấn luyện ở `H-CORE-7` (`#111`, `conc_gate_proj` kẹt ở `mean=0.5489`) tạo bước nhảy lớn (`Tune +1.5/+1.5pp`, `VPRG +1.03/+0.97pp → 61.13%/41.12%`). Tuy nhiên, khi huấn luyện sạch `explicit_simul_only` (`g=1.0` từ step 0) trong `H-CORE-8`, **hiện tượng này không tái lập** (`Tune` giữ `25.50% / 9.50%`, `AdjM=35`, `VPRG 60.10% / 40.39%`), chứng minh `#111` là **hiệu ứng competition-sharpening lúc suy luận (`train @ 0.55 → eval @ 1.0`)**, còn hồi quy **`Strict -3.00pp (0W/6L)`** xuyên suốt `H-CORE-5b/7/8` xuất phát từ **chế độ huấn luyện đa nhiệm Stage-2 `48f→128f`**.
+- **Complementary Fusion (`dur_gate_tight_oof`: `tau=0.2, ratio=0.75`, `0.010 ms/q` CPU, `0 MiB` VRAM):** Không có rò rỉ (`0` tuning trên `Tune`/`VPRG`; lưu ý nhỏ là `train_clean_internal_val_300q` cũng là tập early-stopping của `V5`/`H4b`). Trên `V5+G Tune`: giữ nguyên `FC@1=29.50%`, `K>=4=15.93%`, `K>=6=6.06%`, `<5s=30.95%`, nâng `Strict 12.50% → 14.00% (+1.50pp)`, giảm `over>2x 23.34% → 22.58%`. Trên `VPRG Dev + D1-1b`: `GT<10s +5.99pp (42.61%) / +5.14pp (41.97%)` và `over>1.5x -4.77pp / -4.09pp`.

@@ -110,6 +110,7 @@ class VideoEvidenceGraph:
     state_cues: tuple[str | None, ...]
     state_direction_vec: np.ndarray | None
     base_afg: SparseVideoGraph
+    state_direction_vecs: tuple[np.ndarray | None, ...] | None = None
 
 
 def extract_state_transition_cues(clause_texts: Sequence[str]) -> tuple[str | None, ...]:
@@ -178,6 +179,7 @@ def build_video_evidence_graph(
     has_object_index: bool = False,
     pts_source: str = "pts_x_time_base",
     state_direction_vec: np.ndarray | None = None,
+    state_direction_vecs: Sequence[np.ndarray | None] | None = None,
     coact_matrix: np.ndarray | None = None,
     mu_corpus: np.ndarray | None = None,
 ) -> VideoEvidenceGraph:
@@ -203,6 +205,18 @@ def build_video_evidence_graph(
         n_dv = float(np.linalg.norm(dv))
         if n_dv > 1e-8:
             dir_vec = dv / n_dv
+
+    dir_vecs_t: tuple[np.ndarray | None, ...] | None = None
+    if state_direction_vecs is not None:
+        normed_list: list[np.ndarray | None] = []
+        for raw_dv in state_direction_vecs:
+            if raw_dv is None:
+                normed_list.append(None)
+                continue
+            dv_k = np.asarray(raw_dv, dtype=np.float64).ravel()
+            n_k = float(np.linalg.norm(dv_k))
+            normed_list.append((dv_k / n_k) if n_k > 1e-8 else None)
+        dir_vecs_t = tuple(normed_list)
 
     base_afg = build_sparse_video_graph(
         video_id=video_id,
@@ -266,6 +280,7 @@ def build_video_evidence_graph(
         state_cues=state_cues,
         state_direction_vec=dir_vec,
         base_afg=base_afg,
+        state_direction_vecs=dir_vecs_t,
     )
 
 
@@ -278,16 +293,23 @@ def _compute_exterior_state_delta_scores(gv: VideoEvidenceGraph, k: int) -> np.n
     """
     c_k = len(gv.candidates_per_event[k])
     scores = np.zeros((c_k,), dtype=np.float64)
-    if gv.state_cues[k] is None or gv.state_direction_vec is None:
+    has_qcond_k = (
+        gv.state_direction_vecs is not None
+        and k < len(gv.state_direction_vecs)
+        and gv.state_direction_vecs[k] is not None
+    )
+    dir_v: np.ndarray | None = gv.state_direction_vecs[k] if has_qcond_k else gv.state_direction_vec
+    if not has_qcond_k and gv.state_cues[k] is None:
+        return scores
+    if dir_v is None:
         return scores
     if gv.frame_embeddings.shape[0] < 3 or gv.timestamps_sec.size < 3:
         return scores
-    if gv.state_direction_vec.size != gv.frame_embeddings.shape[1]:
+    if dir_v.size != gv.frame_embeddings.shape[1]:
         return scores
 
     ts = gv.timestamps_sec
     fe = gv.frame_embeddings
-    dir_v = gv.state_direction_vec
     obs_k = 1.0 - float(gv.event_uncertainties[k])
     if obs_k <= 1e-6:
         return scores

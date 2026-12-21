@@ -68,3 +68,20 @@ Receipt: [v5_plus_hcore4b_d11b_vprg.json](file:///D:/PROJECT/VIDENTRA/work/exper
   - `H-CORE-3`: [train_receipt.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore3_order_debiased/full_s20261213/train_receipt.json), [eval_receipt.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore3_order_debiased/full_s20261213/eval_tune200q/eval_receipt.json)
   - `H-CORE-4b` / `H-CORE-5` / `H-CORE-5b`: [hcore4b train_receipt.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore4b_adaptive_trident/full_s20261213/train_receipt.json), [hcore5 eval_receipt.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore5_chnm/s42_warmstart/eval_tune_vprg/eval_receipt.json), [hcore5b eval_receipt.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore5b_diff_lr_bank/s42_warmstart/eval_tune_vprg/eval_receipt.json)
 - **Trạng thái Champion (NGHIÊM NGẶT):** **Champion mặc định hiện tại (`vpg_sota_v4/rl`) được giữ NGUYÊN KHÔNG ĐỔI.** Không thăng hạng bất kỳ mô hình mới nào (kể cả ứng viên thắng `4/4` `H-CORE-1 D1-1b` hay `[EXPLORATORY] DurGateTight`) lên Champion production trước khi chạy **single-shot verification trên `Valid-Confirm`** và chốt khóa theo đúng quy trình `AGENTS.md`.
+
+---
+
+## 5. Wave 7–8: Tích hợp `D1-1b` Feature Flag (`6/6` models), Fusion `H-CORE-7 + H-CORE-4b` & Giao thức `Valid-Confirm`
+
+- **Tích hợp `D1-1b` an toàn tuyệt đối (rollbackable feature flag, mặc định `OFF`):**
+  - `src/videntra/retrieval/hubcal_alignment.py`: thêm `blend_raw_and_hubcal_scores()` & `load_per_backbone_hubness_stats()` (chặn `ValueError("Zero-leakage")` ngoài `ALLOWED_HUB_SPLITS`).
+  - `src/videntra/retrieval/unified_pipeline.py`: thêm `enable_train_only_hubcal=False`, `hubcal_stats_path=None`, `hubcal_alpha=0.5` trong `_shortlist_3bb_candidates` (bit-for-bit giống baseline khi `OFF`, single-query invariant `atol=1e-6`, `<2 ms` overhead, fallback an toàn khi thiếu file stats).
+- **Xác nhận `D1-1b` thắng `6/6` mô hình độc lập trên `VPRG Dev (N=4.885)` (video-clustered `10.000×` CI95):**
+  - Bổ sung từ Wave 7–8: **`H-CORE-7`** (`+1.46pp [+0.29,+2.80], 32W/8L, 58.64→60.10%`) và **`H-CORE-8`** (`@0.3 +1.70pp [+0.29,+3.30]`, **`@0.5 +1.46pp [+0.29,+2.80], 32W/8L, 58.64→60.10%`**, **`@0.7 +1.09pp [+0.06,+2.23], 24W/6L, 39.29→40.39%`**).
+- **`H-CORE-7 (1s) + H-CORE-4b (1s) + D1-1b` trên `VPRG Dev (N=4.885)`** (receipt: [hcore7_plus_hcore4b_d11b_vprg.json](file:///D:/PROJECT/VIDENTRA/work/experiments/hcore7_fusion/hcore7_plus_hcore4b_d11b_vprg.json), `142.2s` CPU, giữ `V5` availability mask):
+  - **`h7_plus_h4b_span_avg` (0 hyperparams):** **`R@10@0.5 = 60.71%` (`3-BB`) / `60.64%` (`2-BB`)**, **`R@100@0.5 = 64.72%`** *(mốc số học cao nhất trên `VPRG Dev`; vs `h7_only`: `R@10@0.3 +1.09pp [+0.06,+2.14]`; vs `v5_only`: `+0.55pp [-0.79,+1.88]` — tất cả delta vs `v5`/`v5+h4b` cắt qua `0`)*.
+  - **`h7_plus_h4b_dgt_oof` (`tau=0.2, ratio=0.75`):** `60.34% @0.5 / 40.15% @0.7 / GT<10s 41.97% / over>1.5x 29.85%` (`3-BB`), `60.40% / 40.15% / 42.18% / 29.81%` (`2-BB`) *(vs `h7_only`: `R@10@0.3 +1.22pp [+0.18,+2.34]`)*.
+- **Giao thức Single-Shot `Valid-Confirm` / `val_2` (`Holm-Bonferroni M=2, α=0.025/0.05` — CHƯA CHẠY):**
+  - **Nhánh Chính (`H_confirm_1` — Ứng viên thăng hạng duy nhất):** **`D1-1b`** (`enable_train_only_hubcal=True, alpha=0.5`, `6/6` models, `0 MiB` VRAM, `<2 ms` CPU, `0` extra checkpoint).
+  - **Nhánh Phụ Đồng kiểm chứng (`H_confirm_2` — Read-only co-eval, KHÔNG mặc định serving):** **`V5 + H-CORE-4b (dur_gate_tight_oof: tau=0.2, ratio=0.75) + D1-1b`** (chỉ thăng hạng nếu `H_confirm_2 > H_confirm_1` với `CI95_low > 0` sau Holm-Bonferroni).
+  - **Champion mặc định (`vpg_sota_v4/rl`)** và mọi tập niêm phong **`Valid-Confirm`, `Test`, `fresh_test`, `val_2`, `tvr_val`** tiếp tục giữ nguyên **100% chưa chạm**.

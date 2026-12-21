@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import math
+from pathlib import Path
 from typing import Mapping, Sequence
 
 import numpy as np
@@ -125,6 +126,85 @@ def fit_frame_hubness_stats(
         eps=float(eps),
         query_bank_sha256=qb_sha,
     )
+
+
+def blend_raw_and_hubcal_scores(
+    raw_scores: np.ndarray,
+    cal_scores: np.ndarray,
+    *,
+    alpha: float = 0.5,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Single-query z-score blend of raw and train-only hubness-calibrated gallery scores (`D1-1b`)."""
+    a = float(alpha)
+    if not (0.0 <= a <= 1.0):
+        raise ValueError(f"hubcal alpha must be in [0.0, 1.0], got {alpha!r}")
+    r = np.asarray(raw_scores, dtype=np.float64)
+    c = np.asarray(cal_scores, dtype=np.float64)
+    if r.shape != c.shape:
+        raise ValueError(f"raw_scores shape {r.shape} != cal_scores shape {c.shape}")
+    r_mu = np.mean(r, axis=-1, keepdims=True)
+    r_sd = np.maximum(float(eps), np.std(r, axis=-1, keepdims=True))
+    c_mu = np.mean(c, axis=-1, keepdims=True)
+    c_sd = np.maximum(float(eps), np.std(c, axis=-1, keepdims=True))
+    return (1.0 - a) * ((r - r_mu) / r_sd) + a * ((c - c_mu) / c_sd)
+
+
+def load_per_backbone_hubness_stats(
+    path: Path | str,
+) -> dict[str, FrameHubnessStats]:
+    """Load saved per-backbone train-only `FrameHubnessStats` from an `.npz` file.
+
+    Strictly rejects any `split_name` outside `ALLOWED_HUB_SPLITS` (zero transductive leakage).
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Hubness stats file not found: {p}")
+    with np.load(str(p), allow_pickle=False) as z:
+        split_name = str(np.asarray(z["split_name"]).item()).strip().lower() if "split_name" in z.files else ""
+        if split_name not in ALLOWED_HUB_SPLITS:
+            raise ValueError(
+                f"Zero-leakage violation: loaded hubness stats split_name={split_name!r} is forbidden; "
+                f"allowed={sorted(ALLOWED_HUB_SPLITS)}"
+            )
+        n_q = int(np.asarray(z["n_queries"]).item()) if "n_queries" in z.files else 0
+        seed = int(np.asarray(z["seed"]).item()) if "seed" in z.files else 0
+        eps = float(np.asarray(z["eps"]).item()) if "eps" in z.files else 1e-6
+        qb_sha = str(np.asarray(z["query_bank_sha256"]).item()) if "query_bank_sha256" in z.files else ""
+
+        out: dict[str, FrameHubnessStats] = {}
+        for k in z.files:
+            if k.endswith("_mu"):
+                bb = k[:-3]
+                sig_k = f"{bb}_sigma"
+                if sig_k in z.files:
+                    mu = np.asarray(z[k], dtype=np.float32)
+                    sd = np.maximum(eps, np.asarray(z[sig_k], dtype=np.float32))
+                    out[bb] = FrameHubnessStats(
+                        mu=mu,
+                        sigma=sd,
+                        n_queries=n_q,
+                        seed=seed,
+                        split_name=split_name,
+                        backbone=bb,
+                        eps=eps,
+                        query_bank_sha256=qb_sha,
+                    )
+        if not out and "mu" in z.files and "sigma" in z.files:
+            bb = str(np.asarray(z["backbone"]).item()) if "backbone" in z.files else "default"
+            mu = np.asarray(z["mu"], dtype=np.float32)
+            sd = np.maximum(eps, np.asarray(z["sigma"], dtype=np.float32))
+            out[bb] = FrameHubnessStats(
+                mu=mu,
+                sigma=sd,
+                n_queries=n_q,
+                seed=seed,
+                split_name=split_name,
+                backbone=bb,
+                eps=eps,
+                query_bank_sha256=qb_sha,
+            )
+    return out
 
 
 def apply_frame_hubness_calibration(

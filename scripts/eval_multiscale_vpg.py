@@ -405,6 +405,11 @@ def main() -> None:
         torch.cuda.reset_peak_memory_stats(dev)
 
     preds_new: dict[str, Any] = {}
+    state_npz: dict[str, np.ndarray] = {}
+    if hasattr(model, "prepost_delta") and getattr(model.prepost_delta, "state_mode", "") == "query_conditioned":
+        state_npz["meta__alpha_state"] = np.array([float(model.prepost_delta.alpha_state.detach().cpu().item())], dtype=np.float32)
+        state_npz["meta__q_proj_weight"] = model.prepost_delta.q_proj.weight.detach().float().cpu().numpy()
+        state_npz["meta__v_proj_weight"] = model.prepost_delta.v_proj.weight.detach().float().cpu().numpy()
     lat_ms: list[float] = []
 
     with torch.inference_mode():
@@ -456,9 +461,21 @@ def main() -> None:
                         sp_np = enforce_monotonic_start_order(sp_np, dur_v, relations_to_prev=rels)
                     vm_val = float(torch.sigmoid(out["video_match_logit"][0].float()).item())
                     has_pp = "prepost_delta_v" in out
+                    has_qdir = "q_state_dir" in out
                     pp_dv = out["prepost_delta_v"][0].float().cpu().numpy() if has_pp else None
+                    pp_qdir = out["q_state_dir"][0].float().cpu().numpy() if has_qdir else None
+                    pp_cos = out["prepost_state_cos"][0].float().cpu().numpy().tolist() if "prepost_state_cos" in out else None
                     pp_val = out["prepost_valid_mask"][0].cpu().numpy().tolist() if has_pp else None
                     pp_res = out["prepost_logit_resid"][0].float().cpu().numpy().tolist() if has_pp else None
+                    if has_qdir and "v_mod" in out:
+                        vm_np = out["v_mod"][0].float().cpu().numpy()
+                        skey = f"{qid}__{vid}"
+                        state_npz[f"v_mod__{skey}"] = vm_np.astype(np.float16)
+                        if "meta__v_proj_weight" in state_npz:
+                            w_v = state_npz["meta__v_proj_weight"]
+                            state_npz[f"v_state_seq__{skey}"] = (vm_np @ w_v.T).astype(np.float16)
+                        state_npz[f"pts_sec__{skey}"] = ts_np.astype(np.float32)
+                        state_npz[f"duration_sec__{skey}"] = np.array([dur_v], dtype=np.float32)
                     spans_d = []
                     for k in range(len(evs)):
                         sd: dict[str, Any] = {
@@ -467,10 +484,19 @@ def main() -> None:
                             "end_sec": round(float(sp_np[k, 1]), 4),
                             "status": "supported",
                         }
+                        if pp_qdir is not None:
+                            qvec = [round(float(x), 6) for x in pp_qdir[k].tolist()]
+                            sd["q_state_dir"] = qvec
+                            sd["state_dir_vec"] = qvec
                         if pp_dv is not None and pp_val is not None and pp_res is not None:
-                            sd["state_dir_vec"] = [round(float(x), 6) for x in pp_dv[k].tolist()]
+                            if pp_qdir is None:
+                                sd["state_dir_vec"] = [round(float(x), 6) for x in pp_dv[k].tolist()]
+                            else:
+                                sd["prepost_delta_vec"] = [round(float(x), 6) for x in pp_dv[k].tolist()]
                             sd["prepost_valid"] = bool(pp_val[k])
                             sd["prepost_logit_resid"] = round(float(pp_res[k]), 6)
+                            if pp_cos is not None:
+                                sd["prepost_state_cos"] = round(float(pp_cos[k]), 6)
                         spans_d.append(sd)
                     entries.append({"video_id": vid, "vid_match": vm_val, "event_spans": spans_d, "rank0": rank_idx})
                 else:
@@ -566,8 +592,16 @@ def main() -> None:
         compute_telemetry={"latency_p50_ms": p50, "latency_p95_ms": p95, "peak_vram_alloc_mib": peak_alloc, "peak_vram_resv_mib": peak_resv},
         artifact_paths={"ckpt_path": str(args.ckpt_path), "out_dir": str(args.out_dir)},
     )
+    state_npz_path: Path | None = None
+    if state_npz:
+        state_npz_path = args.out_dir / "state_features_tune200q.npz"
+        np.savez_compressed(state_npz_path, **state_npz)
+    proposals_payload: dict[str, Any] = {"preds": preds_new, "gallery": sorted(gallery)}
+    if state_npz_path is not None:
+        proposals_payload["state_features_npz"] = str(state_npz_path)
+        proposals_payload["state_dir_source"] = "query_conditioned"
     atomic_write_text(json.dumps({"preds": preds_new, "gallery": sorted(gallery)}, ensure_ascii=False), args.out_dir / "preds.json")
-    atomic_write_text(json.dumps({"preds": preds_new, "gallery": sorted(gallery)}, ensure_ascii=False), args.out_dir / "proposals_tune200q.json")
+    atomic_write_text(json.dumps(proposals_payload, ensure_ascii=False), args.out_dir / "proposals_tune200q.json")
     atomic_write_text(json.dumps(receipt, indent=2) + "\n", args.out_dir / "eval_receipt.json")
     print(json.dumps(receipt, indent=2), flush=True)
 

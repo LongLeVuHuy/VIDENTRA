@@ -295,29 +295,55 @@ def sample_repeat_duplication(
 
 
 class IntraEventPrePostDelta(nn.Module):
-    """Orthogonal outside-span `Pre -> Post` state-transition delta (`delta_v = norm(v_post - v_pre)`).
+    """Orthogonal outside-span `Pre -> Post` state-transition delta.
 
     Strictly masks out the interior `[s_k, e_k]` so there is ZERO unary double-counting with `v_in`.
-    Zero-initializes the residual projection for safe plug-in integration.
+    Modes:
+    - `query_conditioned` (`H-CORE-7` default): bilinear scorer
+      `q_dir = norm(W_t(q_k))`, `v_delta = norm(W_v(v_post - v_pre))`,
+      `resid = alpha_state * (v_delta * q_dir).sum(-1) * valid_mask` with zero-init `alpha_state=0.0`
+      so warm-start from `VPG v5` starts identically at step 0 while `L_state_dir` trains `W_t, W_v`
+      from step 1.
+    - `global_legacy`: Wave 5 backward-compatible single global vector (`proj`).
     """
 
-    def __init__(self, d_model: int, *, min_ctx: float = 0.02, max_ctx: float = 0.12, ctx_frac: float = 0.25) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        *,
+        d_state: int | None = None,
+        state_mode: str = "query_conditioned",
+        min_ctx: float = 0.02,
+        max_ctx: float = 0.12,
+        ctx_frac: float = 0.25,
+    ) -> None:
         super().__init__()
         self.d_model = int(d_model)
+        self.d_state = int(d_state) if d_state is not None else int(d_model)
+        self.state_mode = str(state_mode).strip().lower()
+        if self.state_mode not in {"query_conditioned", "global_legacy"}:
+            raise ValueError(f"Unsupported state_mode={state_mode!r}")
         self.min_ctx = float(min_ctx)
         self.max_ctx = float(max_ctx)
         self.ctx_frac = float(ctx_frac)
-        self.proj = nn.Linear(self.d_model, 1)
-        nn.init.zeros_(self.proj.weight)
-        nn.init.zeros_(self.proj.bias)
+        if self.state_mode == "query_conditioned":
+            self.q_proj = nn.Linear(self.d_model, self.d_state, bias=False)
+            self.v_proj = nn.Linear(self.d_model, self.d_state, bias=False)
+            nn.init.orthogonal_(self.q_proj.weight)
+            nn.init.orthogonal_(self.v_proj.weight)
+            self.alpha_state = nn.Parameter(torch.zeros(()))
+        else:
+            self.proj = nn.Linear(self.d_model, 1)
+            nn.init.zeros_(self.proj.weight)
+            nn.init.zeros_(self.proj.bias)
 
-    def compute_delta(
+    def _compute_raw_delta(
         self,
         v_seq: torch.Tensor,
         spans: torch.Tensor,
         tau: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return `(delta_v, valid_mask)` where `delta_v` is `(B, K, D)` and `valid_mask` is `(B, K)`."""
+        """Return unnormalized `(v_post - v_pre, valid_mask)` strictly outside `[s, e]`."""
         v_f = v_seq.float()
         sp = spans.float()
         s = sp[..., 0:1]  # (B, K, 1)
@@ -332,27 +358,144 @@ class IntraEventPrePostDelta(nn.Module):
 
         pre_sum = pre_mask.sum(dim=-1, keepdim=True)
         post_sum = post_mask.sum(dim=-1, keepdim=True)
-        valid = ((pre_sum.squeeze(-1) > 0.0) & (post_sum.squeeze(-1) > 0.0))
+        valid = (pre_sum.squeeze(-1) > 0.0) & (post_sum.squeeze(-1) > 0.0)
 
         w_pre = pre_mask / torch.clamp(pre_sum, min=1.0)
         w_post = post_mask / torch.clamp(post_sum, min=1.0)
         v_pre = torch.einsum("bkm,bmd->bkd", w_pre, v_f)
         v_post = torch.einsum("bkm,bmd->bkd", w_post, v_f)
+        return (v_post - v_pre) * valid.unsqueeze(-1).float(), valid
 
-        raw_delta = v_post - v_pre
+    def compute_delta(
+        self,
+        v_seq: torch.Tensor,
+        spans: torch.Tensor,
+        tau: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(delta_v, valid_mask)` where `delta_v` is `(B, K, d_model)` and `valid_mask` is `(B, K)`."""
+        raw_delta, valid = self._compute_raw_delta(v_seq, spans, tau)
         delta_v = F.normalize(raw_delta, dim=-1, eps=1e-6) * valid.unsqueeze(-1).float()
         return delta_v.to(dtype=v_seq.dtype), valid
+
+    def compute_query_dir(self, clause_ctx: torch.Tensor) -> torch.Tensor:
+        """Return normalized query-only state direction `q_dir = norm(W_t(q_k))` (`(B, K, d_state)`)."""
+        if self.state_mode != "query_conditioned":
+            raise RuntimeError("compute_query_dir requires state_mode='query_conditioned'")
+        q_proj_w = self.q_proj.weight.float()
+        q_lat = F.linear(clause_ctx.float(), q_proj_w)
+        return F.normalize(q_lat, dim=-1, eps=1e-6).to(dtype=clause_ctx.dtype)
+
+    def score_bilinear(
+        self,
+        v_seq: torch.Tensor,
+        spans: torch.Tensor,
+        tau: torch.Tensor,
+        clause_ctx: torch.Tensor | None = None,
+        q_emb: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Compute query-conditioned bilinear Pre->Post outputs in a single pass."""
+        if self.state_mode != "query_conditioned":
+            resid, dv, valid = self.forward(v_seq, spans, tau)
+            return {
+                "resid": resid,
+                "q_dir": torch.zeros_like(dv),
+                "v_delta": dv,
+                "state_cos": torch.zeros_like(resid),
+                "valid_mask": valid,
+            }
+        ctx = clause_ctx if clause_ctx is not None else q_emb
+        raw_delta, valid = self._compute_raw_delta(v_seq, spans, tau)
+        v_lat = F.linear(raw_delta.float(), self.v_proj.weight.float())
+        valid_f = valid.float()
+        v_delta = F.normalize(v_lat, dim=-1, eps=1e-6) * valid_f.unsqueeze(-1)
+        if ctx is not None:
+            q_lat = F.linear(ctx.float(), self.q_proj.weight.float())
+            q_dir = F.normalize(q_lat, dim=-1, eps=1e-6)
+            state_cos = (v_delta * q_dir).sum(dim=-1) * valid_f
+            resid = self.alpha_state.float() * state_cos
+        else:
+            q_dir = torch.zeros_like(v_delta)
+            state_cos = torch.zeros_like(valid_f)
+            resid = torch.zeros_like(valid_f)
+        out_dt = v_seq.dtype
+        return {
+            "resid": resid.to(dtype=out_dt),
+            "q_dir": q_dir.to(dtype=out_dt),
+            "v_delta": v_delta.to(dtype=out_dt),
+            "state_cos": state_cos.to(dtype=out_dt),
+            "valid_mask": valid,
+        }
 
     def forward(
         self,
         v_seq: torch.Tensor,
         spans: torch.Tensor,
         tau: torch.Tensor,
+        clause_ctx: torch.Tensor | None = None,
+        q_emb: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return `(logit_residual, delta_v, valid_mask)`."""
+        """Return `(logit_residual, delta_v, valid_mask)` (backward-compatible 3-tuple)."""
+        if self.state_mode == "query_conditioned":
+            out = self.score_bilinear(v_seq, spans, tau, clause_ctx=clause_ctx, q_emb=q_emb)
+            return out["resid"], out["v_delta"], out["valid_mask"]
         delta_v, valid = self.compute_delta(v_seq, spans, tau)
         resid = self.proj(delta_v).squeeze(-1) * valid.to(dtype=delta_v.dtype)
         return resid, delta_v, valid
+
+
+def compute_state_dir_reversal_loss(
+    q_dir: torch.Tensor,
+    v_delta: torch.Tensor,
+    valid_mask: torch.Tensor,
+    *,
+    q_dir_swap: torch.Tensor | None = None,
+    swap_valid_mask: torch.Tensor | None = None,
+    margin_rev: float = 0.35,
+    margin_swap: float = 0.30,
+    temp: float = 4.0,
+    w_rev: float = 0.40,
+    w_swap: float = 0.60,
+    w_inbatch: float = 0.35,
+) -> torch.Tensor:
+    """Contrastive state-direction loss (`H-CORE-7`) preventing rank-1 collapse.
+
+    Combines:
+    1. Temporal reversal margin: `cos(q_k, +v_delta) > cos(q_k, -v_delta)` on valid exterior events.
+    2. State-swap query margin (when `q_dir_swap` supplied): `cos(q_k, +v_delta) > cos(q_swap, +v_delta)`.
+    3. In-batch symmetric InfoNCE across distinct valid `(q_i, v_i)` pairs to enforce directional diversity.
+    """
+    q_f = q_dir.float()
+    v_f = v_delta.float()
+    vm = valid_mask.bool()
+    loss = q_f.new_zeros(())
+    if not bool(vm.any()):
+        return loss
+
+    # 1. Temporal reversal: push (+v_delta, q_k) above (-v_delta, q_k)
+    cos_pos = (v_f * q_f).sum(dim=-1)
+    gap_rev = 2.0 * cos_pos[vm]
+    loss = loss + float(w_rev) * F.softplus(float(temp) * (float(margin_rev) - gap_rev)).mean()
+
+    # 2. Antonym/state-swapped query negative on exact same +v_delta
+    if q_dir_swap is not None and swap_valid_mask is not None:
+        sm = swap_valid_mask.bool() & vm
+        if bool(sm.any()):
+            cos_sw = (v_f * q_dir_swap.float()).sum(dim=-1)
+            gap_sw = cos_pos[sm] - cos_sw[sm]
+            loss = loss + float(w_swap) * F.softplus(float(temp) * (float(margin_swap) - gap_sw)).mean()
+
+    # 3. In-batch symmetric InfoNCE (guarantees distinct q_dir directions, preventing constant-vector collapse)
+    q_flat = q_f[vm]
+    v_flat = v_f[vm]
+    n_valid = int(q_flat.shape[0])
+    if n_valid >= 2 and float(w_inbatch) > 0.0:
+        logits = float(temp) * (q_flat @ v_flat.T)
+        targets = torch.arange(n_valid, device=logits.device)
+        ce_q2v = F.cross_entropy(logits, targets)
+        ce_v2q = F.cross_entropy(logits.T, targets)
+        loss = loss + float(w_inbatch) * 0.5 * (ce_q2v + ce_v2q)
+
+    return loss
 
 
 class ReliabilityGatedSoftMinPool(nn.Module):
