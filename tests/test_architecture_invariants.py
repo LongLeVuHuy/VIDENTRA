@@ -122,6 +122,10 @@ def test_modal_worker_and_app_functions_are_acyclic() -> None:
         ("videntra.contracts.validation", "videntra.contracts.evidence"),
         ("videntra.localization.refine", "videntra.retrieval.alignment"),
         ("videntra.retrieval.alignment", "videntra.localization.refine"),
+        ("videntra.fusion", "videntra.retrieval"),
+        ("videntra.retrieval", "videntra.fusion"),
+        ("videntra.pipelines", "videntra.retrieval"),
+        ("videntra.retrieval", "videntra.pipelines"),
     ],
 )
 def test_decoupled_pairs_import_in_both_orders(first: str, second: str) -> None:

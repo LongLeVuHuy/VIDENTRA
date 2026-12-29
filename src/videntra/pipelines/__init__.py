@@ -1,26 +1,7 @@
 """Orchestrated search pipeline stages (fast, lean VPG cascade, and legacy fallback)."""
 from __future__ import annotations
 
-from .context import (
-    LexicalRetrievalStageOutput,
-    QueryAnalysisResult,
-    VisualRetrievalStageOutput,
-)
-from .lean_cascade import run_lean_vpg_cascade
-from .lexical_stage import run_lexical_stage
-from .localization_finalize_stage import refine_and_finalize_moments
-from .query_stage import (
-    analyze_query_stage,
-    apply_relation_rerank,
-    execute_fast_search,
-)
-from .rerank_stage import (
-    Stage6CandidatesOutput,
-    Stage6RerankOutput,
-    build_stage6_candidates,
-    rerank_stage6_candidates,
-)
-from .visual_stage import run_visual_and_videoprism_stage
+from typing import Any
 
 __all__ = [
     "LexicalRetrievalStageOutput",
@@ -38,3 +19,30 @@ __all__ = [
     "run_lexical_stage",
     "run_visual_and_videoprism_stage",
 ]
+
+_EXPORTS = {
+    "LexicalRetrievalStageOutput": "context",
+    "QueryAnalysisResult": "context",
+    "VisualRetrievalStageOutput": "context",
+    "analyze_query_stage": "query_stage",
+    "apply_relation_rerank": "query_stage",
+    "execute_fast_search": "query_stage",
+    "run_lean_vpg_cascade": "lean_cascade",
+    "run_lexical_stage": "lexical_stage",
+    "run_visual_and_videoprism_stage": "visual_stage",
+    "Stage6CandidatesOutput": "rerank_stage",
+    "Stage6RerankOutput": "rerank_stage",
+    "build_stage6_candidates": "rerank_stage",
+    "rerank_stage6_candidates": "rerank_stage",
+    "refine_and_finalize_moments": "localization_finalize_stage",
+}
+
+
+def __getattr__(name: str) -> Any:
+    mod_name = _EXPORTS.get(name)
+    if mod_name is not None:
+        from importlib import import_module
+
+        mod = import_module(f".{mod_name}", __name__)
+        return getattr(mod, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
