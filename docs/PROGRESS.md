@@ -1,5 +1,9 @@
 # Tiến độ triển khai VIDENTRA
 
+## 30/12/2026 — Chuẩn bị prompt refactor cho Antigravity
+
+- Soạn [prompt bảo trì VIDENTRA](plans/antigravity_maintainability_refactor.md) gồm kiểm tra dependency khi bàn giao, khóa hành vi tìm kiếm, tách stage và thư viện dùng chung, gỡ import vòng và cập nhật tài liệu. Phạm vi lần này chỉ gồm tài liệu. Chưa triển khai refactor hay chạy benchmark.
+
 ## 21/12/2026 (6) — Wave 7–8: Query-Conditioned `Pre→Post` (`H-CORE-7/8`), Tích hợp `D1-1b` Feature Flag & OOF Span Fusion
 
 - **Khắc phục `#91` bằng Query-Conditioned Bilinear `Pre→Post` (`H-CORE-7`, TDD `27 passed`):** Nâng cấp `IntraEventPrePostDelta` ([`counterfactual_negatives.py`](../src/videntra/localization/counterfactual_negatives.py), [`multiscale_vpg.py`](../src/videntra/localization/multiscale_vpg.py)) sang bilinear có điều kiện theo truy vấn (`q_dir = norm(W_t(t_ctx))` chỉ phụ thuộc văn bản, `v_delta = norm(W_v(v_post - v_pre))` hoàn toàn ngoài biên `[s,e]`, `alpha_state=0.0` zero-init) + `L_state_dir` (đối chứng đảo chiều thời gian + antonym từ donor bank `32.6K` + in-batch InfoNCE chống sụp đổ hạng 1). Tương thích ngược `global_legacy` với `H-CORE-5/5b`.
