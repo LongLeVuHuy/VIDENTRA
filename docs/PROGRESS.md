@@ -2,6 +2,7 @@
 
 ## 30/12/2026 — Chuẩn bị prompt refactor cho Antigravity
 
+- Bổ sung cây thư mục đích và quy tắc phân biệt code thực nghiệm với dữ liệu trong `data/`, model trong `models/` và đầu ra trong `work/`. Thêm bước kiểm tra đường dẫn bằng fixture khi chuyển script. Không di chuyển dữ liệu.
 - Soạn [prompt bảo trì VIDENTRA](plans/antigravity_maintainability_refactor.md) gồm kiểm tra dependency khi bàn giao, khóa hành vi tìm kiếm, tách stage và thư viện dùng chung, gỡ import vòng và cập nhật tài liệu. Phạm vi lần này chỉ gồm tài liệu. Chưa triển khai refactor hay chạy benchmark.
 
 ## 21/12/2026 (6) — Wave 7–8: Query-Conditioned `Pre→Post` (`H-CORE-7/8`), Tích hợp `D1-1b` Feature Flag & OOF Span Fusion

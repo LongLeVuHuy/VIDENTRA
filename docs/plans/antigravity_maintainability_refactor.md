@@ -11,6 +11,85 @@ Bạn là kỹ sư phụ trách bảo trì VIDENTRA. Hãy **trực tiếp sửa 
 - Tôn trọng mọi thay đổi có trước, kể cả file đã bị xóa, staged và untracked. Không reset, clean, stash, checkout đè, `git add .`, force-push hay tự khôi phục file. Không xóa dữ liệu, lịch sử thực nghiệm hoặc script chỉ vì không thấy import. Không tự commit nội dung có sẵn của chủ repo. Nếu cần đưa một file có sẵn vào Git, liệt kê chính xác file và xin phép riêng. Không push.
 - Tách theo trách nhiệm. Ưu tiên module đã có. Tránh đổi tên hàng loạt, tạo thư mục rỗng, chuyển nguyên khối code sang file khác, hoặc truyền toàn bộ pipeline qua `Any`, `**locals()` hay một dict khổng lồ để che dependency. Giữ diff nhỏ, không trộn format toàn repo.
 
+## Cấu trúc thư mục đích
+
+Dùng cây sau để quyết định nơi đặt code ở P2–P5. Các nhánh trong `data/` phản ánh bố cục hiện có trên máy. Các nhóm code mới chỉ tạo khi có triển khai và test đi kèm. Giữ các module chuyên biệt đang hoạt động dù sơ đồ rút gọn không liệt kê mọi file.
+
+```text
+VIDENTRA/
+├── src/videntra/                  # Thư viện Python dùng chung
+│   ├── core/                      # Kiểu và interface dùng xuyên domain khi cần
+│   ├── contracts/                 # Schema và validation hiện có
+│   ├── config/                    # Đọc cấu hình và phân giải đường dẫn
+│   ├── registry/                  # Đăng ký dataset và asset
+│   ├── ingestion/                 # Tiếp nhận và decode video
+│   ├── sampling/                   # Chọn frame
+│   ├── timeline/                   # PTS và ánh xạ frame
+│   ├── indexing/                   # Xây dựng chỉ mục
+│   ├── storage/                    # Adapter lưu trữ và feature store
+│   ├── query/                      # Phân tích truy vấn
+│   ├── encoders/                   # Mã hóa văn bản, ảnh và video
+│   ├── ocr/                        # Nhận dạng chữ
+│   ├── asr/                        # Nhận dạng lời nói
+│   ├── evidence/                   # Chuẩn hóa bằng chứng
+│   ├── relations/                  # Quan hệ giữa các thực thể
+│   ├── retrieval/                  # Truy hồi ứng viên theo từng nguồn
+│   ├── fusion/                     # Kết hợp bằng chứng giữa các nguồn
+│   ├── ranking/                    # Xếp hạng và rerank
+│   ├── localization/               # Định vị sự kiện theo thời gian
+│   ├── pipelines/                  # Điều phối stage, nhánh fast, lean và fallback
+│   ├── evaluation/                 # Metric và evaluator
+│   ├── benchmarks/                 # Adapter và protocol đặc thù benchmark
+│   ├── runtime/                    # Thiết bị, bộ nhớ, cache và telemetry
+│   ├── ops/                        # Tiện ích vận hành
+│   ├── api/                        # FastAPI và SSE
+│   └── cli/                        # Các lệnh CLI, duy trì videntra.cli:main
+├── experiments/                    # Mã chạy từng nghiên cứu
+│   ├── activitynet/
+│   ├── videocomp/
+│   ├── vprg/
+│   ├── tvr/
+│   ├── ablations/
+│   └── diagnostics/
+├── scripts/                        # Lệnh vận hành mỏng, gọi thư viện
+│   ├── prepare/
+│   ├── train/
+│   ├── evaluate/
+│   ├── benchmark/
+│   └── maintenance/
+├── configs/                        # File cấu hình và preset
+├── data/                           # Dữ liệu cục bộ
+│   ├── datasets.json               # Registry cục bộ do DatasetRegistryManager quản lý
+│   ├── datasets/                   # Mỗi dataset một thư mục theo ID
+│   │   ├── activitynet/            # media, annotations, keyframes, provenance, snapshots
+│   │   ├── youcook2/               # media, annotations, keyframes, provenance, snapshots
+│   │   └── tvr/                    # annotations, downloads, features
+│   ├── processed/                  # Artifact phục vụ truy hồi
+│   │   ├── catalog/                # SQLite corpus_metadata.db
+│   │   ├── visual_keyframes/       # FAISS và embedding keyframe
+│   │   ├── visual_clips/           # Chỉ mục clip, subclip và manifest
+│   │   └── text_evidence/          # Chỉ mục OCR, ASR và caption
+│   └── cache/
+│       ├── query_embeddings/       # Vector truy vấn
+│       ├── query_plans/            # Kết quả phân rã truy vấn
+│       └── calibration/            # Tham số hiệu chỉnh
+├── models/                         # Trọng số và tài nguyên model cục bộ
+├── work/                           # Artifact của từng lần chạy
+│   ├── checkpoints/
+│   ├── experiments/
+│   └── external_benchmarks/
+├── benchmark/                      # Báo cáo, protocol lock và receipt đã chọn
+├── tests/                          # Test theo domain tương ứng với source
+└── docs/                           # Kiến trúc, hướng dẫn, kế hoạch và nhật ký
+```
+
+### Quy tắc sắp xếp và bảo toàn dữ liệu
+
+1. **Chuyển code theo nơi sử dụng.** Logic tái sử dụng đặt trong `src/videntra/`. Lệnh dùng thường xuyên đặt trong `scripts/`. Runner riêng cho một giả thuyết hoặc dataset đặt trong `experiments/`. Kết quả chạy giữ ở `work/`. Thư viện và đường phục vụ không được import ngược từ hai thư mục chứa runner.
+2. **Bảo toàn import cũ.** Nếu tách `pipelines/` hay `fusion/`, giữ đường dẫn công khai qua lớp chuyển tiếp mỏng tại `retrieval/unified_pipeline.py` và `retrieval/fusion.py` khi cần. Nếu chuyển `cli.py` thành package, xuất `main` qua `cli/__init__.py`, kiểm tra cả `videntra` và `python -m videntra`. Tránh để `cli.py` và `cli/` cạnh tranh cùng tên. Giữ nguyên `test_queries/`, `validation/` và các run cũ trong `work/`.
+3. **Giữ dữ liệu tại chỗ.** Không di chuyển, đổi tên, tái tạo, xóa hay tự đưa vào Git dữ liệu dưới `data/`, `models/`, `work/`. Không chạy migration, rebuild index hoặc dọn cache trong đợt này. Giữ các ngoại lệ đang được Git quản lý. Các dataset có thể có cấu trúc con khác nhau. Không tạo thêm thư mục dữ liệu chỉ vì có runner cùng tên.
+4. **Dùng đường dẫn hiện có.** Tra `src/videntra/config/paths.py`, `src/videntra/registry/datasets.py` và `.env.example`. Bảo toàn `data_root`, registry, thứ tự ưu tiên tham số CLI, biến `VIDENTRA_DB_PATH`, `VIDENTRA_FAISS_PATH`, `VIDENTRA_MODEL_DIR`, giá trị mặc định và fallback hiện hữu. Không hard-code đường dẫn máy cá nhân. Khi chuyển script, rà lại mọi phép tính root từ `__file__`.
+
 ## P0 — Kiểm tra khả năng bàn giao
 
 - [ ] Ghi nhận `git rev-parse HEAD`, `git status --short -uall`, diff staged và unstaged trước khi sửa. Đối chiếu commit trong `graphify-out/GRAPH_REPORT.md` với HEAD. Kiểm tra lại bằng AST trên source hiện tại, gồm cả import trong hàm. Phân biệt import tĩnh, lời gọi thật và phụ thuộc tùy chọn.
@@ -50,6 +129,8 @@ $py = ".\.venv\Scripts\python.exe"
 
 ## P5 — Sắp xếp entry point và tài liệu
 
+- [ ] Lập bảng đường dẫn cũ → đường dẫn đích → caller → cách giữ tương thích theo cây trên. Chuyển từng nhóm code đã có test. Ghi lý do nếu giữ nguyên vị trí. Trong `PROJECT.md`, chỉ rõ nơi đặt dữ liệu nguồn, chỉ mục đã xử lý, cache, model và đầu ra thực nghiệm.
+- [ ] Chạy `& $py -m pytest -q tests/config/test_data_paths.py tests/registry/test_asset_roots.py tests/registry/test_dataset_manager.py` trước và sau khi chuyển entry point. Dùng `tmp_path` và biến môi trường giả để kiểm tra đường dẫn mặc định, override, lệnh cũ và lệnh mới cùng trỏ tới một bộ fixture. Không ghi vào kho dữ liệu thật.
 - [ ] Phân loại toàn bộ script hiện hữu theo chuẩn bị dữ liệu, train, evaluate, benchmark, ablation, diagnostics và vận hành. Tách code nghiên cứu khỏi đường phục vụ mặc định. Chỉ chuyển file khi đã rà import, subprocess, CI, đường dẫn tương đối và lệnh trong tài liệu. Bảo toàn lệnh cũ qua entry point mỏng khi cần.
 - [ ] Cập nhật `scripts/README.md` với từng lệnh, mục đích và nhóm tương ứng. Cập nhật `PROJECT.md` bằng sơ đồ gọi thực tế, chỉ rõ vị trí sửa khi thêm retrieval branch, thay ranking, hoặc thêm evaluator. Phân biệt luồng phục vụ với runner thực nghiệm. Đồng bộ README và tài liệu benchmark nếu có thay đổi liên quan. Không thay số liệu khoa học.
 
