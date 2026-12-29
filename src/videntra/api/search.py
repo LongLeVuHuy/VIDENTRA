@@ -11,13 +11,20 @@ import uuid
 
 from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from videntra.query.rules import RuleBasedQueryParser
 from videntra.query.schemas import QueryGraph
 from videntra.retrieval.branches import VisualBranch, OCRBranch, ASRBranch
 from videntra.retrieval.fusion import MultimodalMomentFusion
 from videntra.ranking.ranker import RelationAwareRanker
+
+
+def _validate_non_blank_text(value: str, field_name: str) -> str:
+    """Reject empty or whitespace-only inputs while preserving valid query text verbatim."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must contain at least one non-whitespace character")
+    return value
 
 
 class SearchRequest(BaseModel):
@@ -33,6 +40,11 @@ class SearchRequest(BaseModel):
     diversity_lambda: float | None = Field(default=None, ge=0.0, le=1.0, description="Optional MMR diversity lambda")
     translate_vi: bool = Field(default=True, description="Automatically translate Vietnamese queries to English")
 
+    @field_validator("query")
+    @classmethod
+    def _check_query_non_blank(cls, value: str) -> str:
+        return _validate_non_blank_text(value, "query")
+
 
 class RelevanceFeedbackRequest(BaseModel):
     query: str = Field(..., min_length=1, description="Original search query")
@@ -43,6 +55,11 @@ class RelevanceFeedbackRequest(BaseModel):
     top_k: int = Field(default=10, ge=1, le=200)
     diversity_lambda: float | None = Field(default=None, ge=0.0, le=1.0)
 
+    @field_validator("query")
+    @classmethod
+    def _check_query_non_blank(cls, value: str) -> str:
+        return _validate_non_blank_text(value, "query")
+
 
 class SimilarSearchRequest(BaseModel):
     video_id: str = Field(..., min_length=1, description="Reference video ID")
@@ -52,6 +69,11 @@ class SimilarSearchRequest(BaseModel):
     ranking_mode: Literal["moment", "diverse_video"] = Field(default="diverse_video")
     filters: dict[str, Any] = Field(default_factory=dict, description="Optional filters")
     exclude_self: bool = Field(default=False, description="Optionally exclude reference video")
+
+    @field_validator("video_id")
+    @classmethod
+    def _check_video_id_non_blank(cls, value: str) -> str:
+        return _validate_non_blank_text(value, "video_id")
 
 
 class SearchResponse(BaseModel):
@@ -66,6 +88,7 @@ class SearchResponse(BaseModel):
     timings: dict[str, Any]
     diagnostics: dict[str, Any] = Field(default_factory=dict)
     video_durations: dict[str, float] = Field(default_factory=dict)
+    evidence_assessment: dict[str, Any] | None = None
     next_cursor: str | None = None
     truncated: bool = False
     synthetic: bool | None = None
@@ -296,6 +319,92 @@ def _format_pipeline_search_payload(
     rel_assessments = search_result.get("relation_assessments") or []
     for result, assessment in zip(results, rel_assessments):
         result["relation_assessment"] = assessment
+    evidence_assessment = search_result.get("evidence_assessment")
+    if evidence_assessment is None:
+        from videntra.ranking.evidence_reliability import (
+            assess_search_evidence,
+            extract_required_literal_specs,
+            extract_required_literals,
+            load_evidence_calibrator,
+        )
+        from videntra.retrieval.lexical_evidence import verify_literal_evidence
+
+        ev_pool = search_result.get("evidence_pool") or {}
+        pool_scores = ev_pool.get("evidence_pool_scores") or diag_raw.get("evidence_pool_scores")
+        if isinstance(pool_scores, (list, tuple)) and pool_scores:
+            top_sc = [float(s) for s in pool_scores]
+        else:
+            top_sc = [float(r.get("ranking_score", 0.0)) for r in results]
+
+        pool_raw_vis = ev_pool.get("evidence_pool_raw_visual_scores") or diag_raw.get("evidence_pool_raw_visual_scores")
+        if isinstance(pool_raw_vis, (list, tuple)) and pool_raw_vis:
+            raw_vis: list[float] | None = [float(s) for s in pool_raw_vis]
+        else:
+            raw_vis_map = diag_raw.get("top_raw_visual_scores") or {}
+            if isinstance(raw_vis_map, dict) and raw_vis_map:
+                raw_vis = [
+                    float(raw_vis_map.get(str(r.get("video_id", "")), r.get("ranking_score", 0.0)))
+                    for r in results
+                ]
+            else:
+                raw_vis = [
+                    float(getattr(m, "visual_score"))
+                    for m in moments
+                    if getattr(m, "visual_score", None) is not None
+                ] or None
+
+        top1_spans = results[0].get("event_spans", []) if results else []
+        ev_sc = [float(sp.get("score", 0.0)) for sp in top1_spans if isinstance(sp, dict)]
+        rel_st = str((rel_assessments[0] or {}).get("status", "unknown")) if rel_assessments else "unknown"
+        top1_vid = str(results[0].get("video_id", "")) if results else ""
+        orig_query = str(
+            ev_pool.get("original_query")
+            or diag_raw.get("original_query")
+            or getattr(pipeline, "_last_original_query", "")
+            or ""
+        )
+        req_specs = extract_required_literal_specs(orig_query, query_graph_dict)
+        req_lits, lit_mod = extract_required_literals(orig_query, query_graph_dict)
+        lit_ver: dict[str, Any] | None = None
+        if req_lits and top1_vid:
+            top1_res = results[0]
+            s_ms = float(top1_res.get("moment_start_seconds", 0.0)) * 1000.0
+            e_ms = float(top1_res.get("moment_end_seconds", 0.0)) * 1000.0
+            top1_ev = list(top1_res.get("evidence") or ())
+            if rel_assessments and isinstance(rel_assessments[0], dict):
+                top1_ev.extend(rel_assessments[0].get("evidence") or ())
+            lit_ver = verify_literal_evidence(
+                getattr(pipeline, "db_conn", None),
+                top1_vid,
+                req_lits,
+                start_ms=s_ms,
+                end_ms=e_ms,
+                modality=lit_mod,
+                literal_specs=req_specs,
+                moment_evidence=top1_ev,
+            )
+            lex_hit_verified = bool(lit_ver.get("verified_all") and lit_ver.get("matched_in_scope"))
+        else:
+            lex_hit_verified = False
+
+        ev_cal = getattr(pipeline, "evidence_calibrator", None)
+        if ev_cal is None:
+            ev_cal = load_evidence_calibrator()
+        ev_uncs = diag_raw.get("event_uncertainties")
+        evidence_assessment = assess_search_evidence(
+            top_scores=top_sc,
+            raw_visual_scores=raw_vis,
+            event_scores=ev_sc,
+            event_uncertainties=ev_uncs,
+            required_literals=req_lits,
+            literal_verification=lit_ver,
+            lexical_hit_top1=lex_hit_verified,
+            relation_status=rel_st,
+            speaker_mismatch=bool(lit_ver.get("speaker_mismatch", False)) if lit_ver else False,
+            calibrator=ev_cal,
+        )
+    if isinstance(evidence_assessment, dict) and "calibrator_info" in evidence_assessment:
+        diag_summary["evidence_calibrator"] = evidence_assessment["calibrator_info"]
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
     sr_timings = dict(search_result.get("timings") or {})
     lock_wait_ms = float(sr_timings.get("lock_wait_ms", 0.0))
@@ -327,6 +436,7 @@ def _format_pipeline_search_payload(
         "timings": timings_out,
         "diagnostics": diag_summary,
         "video_durations": video_durations_out,
+        "evidence_assessment": evidence_assessment,
         "truncated": False,
         "synthetic": None,
     }

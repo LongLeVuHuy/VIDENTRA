@@ -587,7 +587,7 @@ def main() -> None:
     canon_decomposer = _CanonicalClauseDecomposer(canon_clause_map)
 
     # Parity check: offline store sig400 vs online sig400 on first 50 unique Tune clauses
-    from scripts.run_activitynet_videocomp_pipeline import _load_split_feature_store
+    from videntra.storage.feature_store import load_split_feature_store as _load_split_feature_store
     tune_store = _load_split_feature_store(_REPO_ROOT / "work/activitynet_videocomp_20261124", "tune")
     tmap = tune_store["text_str_to_idx"]
     tvecs_sig400 = tune_store["text_vecs"]["sig400"]

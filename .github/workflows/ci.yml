@@ -2,17 +2,74 @@ name: VIDENTRA CI
 
 on:
   push:
-    branches: ["main"]
+    branches: ["**"]
   pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: videntra-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
+  propose:
+    if: >-
+      github.event_name == 'push' && !github.event.deleted &&
+      github.ref != 'refs/heads/main' &&
+      github.repository == 'LongLeVuHuy/VIDENTRA' &&
+      github.actor_id == '151668526' && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      number: ${{ steps.pr.outputs.number }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Open or reuse the owner's pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          head="$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME"
+          number=$(gh api -X GET "$api/pulls" -f state=open -f head="$head" -f base=main --jq '.[0].number // empty')
+          if [[ -z "$number" ]]; then
+            ahead=$(gh api "$api/compare/main...$GITHUB_SHA" --jq .ahead_by)
+            if [[ "$ahead" == 0 ]]; then exit 0; fi
+            number=$(gh api "$api/pulls" -f base=main -f head="$GITHUB_REF_NAME" \
+              -f title="Merge $GITHUB_REF_NAME into main" \
+              -f body="Automatic checks for the owner's branch. Merge requires a successful test run on the current revision." --jq .number)
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+  test:
+    if: github.event_name == 'pull_request' || !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      base: ${{ steps.candidate.outputs.base }}
+    env:
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Test the branch combined with current main
+        if: github.event_name == 'push' && github.ref != 'refs/heads/main'
+        id: candidate
+        run: |
+          base=$(git rev-parse refs/remotes/origin/main)
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          git -c user.name=CI -c user.email=ci@localhost merge --no-commit --no-ff "$base"
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
           cache: "pip"
@@ -26,8 +83,38 @@ jobs:
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install -e ".[dev]"
 
+      - name: Verify pinned TVRetrieval evaluator for parity tests
+        run: |
+          file=work/external_benchmarks/upstream/TVRetrieval/standalone_eval/eval.py
+          mkdir -p "$(dirname "$file")"
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/jayleicn/TVRetrieval/7e819959a1213731c6bfa8857098885c7a474e88/standalone_eval/eval.py -o "$file"
+          echo "7ba192993f461e92235614f5033dc5700155ca2cf61d2d0b8f98cbc211786f3a  $file" | sha256sum -c -
+
       - name: Run VIDENTRA environment preflight
         run: python -m videntra doctor
 
       - name: Run automated test suite
         run: python -m pytest -q
+
+  merge:
+    needs: [propose, test]
+    if: success() && needs.propose.outputs.number != '' && needs.test.outputs.base != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge only the tested head and base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.propose.outputs.number }}
+          BASE: ${{ needs.test.outputs.base }}
+        run: |
+          set -euo pipefail
+          path="repos/$GITHUB_REPOSITORY/pulls/$PR"
+          gh api "$path" | jq -e '
+            .state == "open" and .draft == false and
+            .head.repo.full_name == env.GITHUB_REPOSITORY and
+            .head.ref == env.GITHUB_REF_NAME and .head.sha == env.GITHUB_SHA and
+            .base.ref == "main" and .base.sha == env.BASE'
+          gh api -X PUT "$path/merge" -f sha="$GITHUB_SHA" -f merge_method=merge | jq -e '.merged == true'

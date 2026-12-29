@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use VIDENTRA in your research or engineering projects, please cite it using the metadata below."
+title: "VIDENTRA: Video Intelligence, Evidence & Temporal Retrieval Architecture"
+type: software
+authors:
+  - family-names: "Le Vu Huy"
+    given-names: "Long"
+repository-code: "https://github.com/LongLeVuHuy/VIDENTRA"
+url: "https://github.com/LongLeVuHuy/VIDENTRA"
+keywords:
+  - multimodal-video-retrieval
+  - temporal-video-grounding
+  - video-paragraph-grounding
+  - event-chain-retrieval
+  - local-first-ai
+  - activitynet-captions
+  - videocomp
+version: "0.1.0"
+date-released: "2026-12-06"

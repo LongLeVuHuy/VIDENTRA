@@ -1,0 +1,54 @@
+{
+  "schema_version": "1.0.0",
+  "track_id": "track2_vcmr_tvr_val",
+  "locked_date": "2026-12-14",
+  "benchmark_name": "TVR VCMR Validation (TVRetrieval standalone_eval + DeMUL Protocol)",
+  "dataset": {
+    "name": "TVR (TV Show Retrieval)",
+    "license": "CC-BY-NC-SA-4.0",
+    "eval_split": "val",
+    "expected_queries": 10895,
+    "expected_videos": 2179,
+    "query_type_distribution": {"v": 8097, "vt": 1834, "t": 964},
+    "modalities": "full_modality (video + subtitles)",
+    "dev_split_rule": "hold_out_whole_episodes_from_tvr_train_release_never_tune_on_val"
+  },
+  "upstream_reference": {
+    "evaluator_repo": "https://github.com/jayleicn/TVRetrieval",
+    "evaluator_commit_sha": "7e819959a1213731c6bfa8857098885c7a474e88",
+    "evaluator_file": "standalone_eval/eval.py",
+    "matched_sota_paper": "Yang et al., DeMUL, IEEE TCSVT 2026, vol. 36, no. 10, doi:10.1109/TCSVT.2026.3705906",
+    "matched_sota_repo": "https://github.com/iLearn-Lab/TCSVT26-DeMUL",
+    "matched_sota_commit_sha": "96a332fb3ada5ebc9a367944f729f55fb42a7ded",
+    "matched_sota_checkpoint": "checkpoints/demul_tvr/model.ckpt",
+    "matched_sota_targets_percent": {
+      "VCMR_0.5_R1": 21.37, "VCMR_0.5_R5": 34.11, "VCMR_0.5_R10": 39.31, "VCMR_0.5_R100": 47.43,
+      "VCMR_0.7_R1": 11.92, "VCMR_0.7_R5": 25.27, "VCMR_0.7_R10": 31.34, "VCMR_0.7_R100": 39.79
+    },
+    "open_sota_reference": {
+      "paper": "DiTraR, arXiv:2611.27931v1 (2026-11-20)",
+      "single_scorer_VCMR_R1_0.5_0.7": [20.23, 11.07],
+      "ensemble_VCMR_R1_0.5_0.7": [22.83, 12.76],
+      "full_plus_qwen3.5_27b_VCMR_R1_0.5_0.7": [24.36, 13.55]
+    }
+  },
+  "evaluation_contract": {
+    "task_type": "VCMR",
+    "evaluator_implementation": "pinned_upstream_TVRetrieval_standalone_eval_eval.py",
+    "iou_comparison_operator": "greater_than_or_equal (>=)",
+    "iou_thresholds": [0.5, 0.7],
+    "recall_cutoffs": [1, 5, 10, 100],
+    "max_pred_per_query": 100,
+    "allow_multiple_moments_per_video": true,
+    "force_diverse_video": false,
+    "nms_policy": "per_video_temporal_nms_strict_gt_0.7_then_global_sort_top100",
+    "primary_development_metric": "VCMR_0.7_R1",
+    "subgroup_reporting": ["v", "t", "vt"],
+    "candidate_pool_declaration_required": "must_declare_own_exhaustive_vs_hero_top10_shortlist"
+  },
+  "statistical_protocol": {
+    "paired_bootstrap_resamples": 10000,
+    "resample_unit": "vid_name (episode/video-level cluster)",
+    "confidence_level": 0.95
+  }
+}

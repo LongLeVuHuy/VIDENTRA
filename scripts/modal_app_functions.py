@@ -24,6 +24,11 @@ from scripts.modal_videntra_worker import (
 )
 
 app = modal.App(DEFAULT_MODAL_APP_NAME)
+
+
+def build_modal_app() -> modal.App:
+    """Return global-scope Modal App defining CPU sync, L4, and L40S functions."""
+    return app
 vol = modal.Volume.from_name(DEFAULT_VOLUME_NAME, create_if_missing=True)
 _MAX_CONTAINERS = max(1, int(os.environ.get("VIDENTRA_MODAL_MAX_CONTAINERS", "4")))
 _REPO_SCRIPTS = Path(__file__).resolve().parent

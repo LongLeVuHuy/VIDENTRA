@@ -1,0 +1,3771 @@
+{
+  "metadata": {
+    "purpose": "Expanded Multilingual Functional Contract & Metamorphic Robustness Suite (dev=128 + independent=192)",
+    "created": "2026-12-14",
+    "total_queries": 320,
+    "dev_queries": 128,
+    "independent_queries": 192,
+    "categories": 16
+  },
+  "queries": [
+    {
+      "id": "OV001",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A man plays basketball outdoors.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "short single action",
+      "split": "dev"
+    },
+    {
+      "id": "OV002",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A dog jumps over a wooden fence.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "short single action",
+      "split": "dev"
+    },
+    {
+      "id": "OV003",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A chef slices tomatoes on a board.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "short single action",
+      "split": "dev"
+    },
+    {
+      "id": "OV004",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A swimmer dives into a pool.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "short single action",
+      "split": "dev"
+    },
+    {
+      "id": "OV005",
+      "category": "en_short",
+      "lang": "en",
+      "query": "Two children ride bicycles down a path.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "short single action",
+      "split": "dev"
+    },
+    {
+      "id": "OV006",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A guitarist strums an acoustic guitar.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "short single action",
+      "split": "dev"
+    },
+    {
+      "id": "OV007",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A woman paints a landscape on canvas.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "short single action",
+      "split": "dev"
+    },
+    {
+      "id": "OV008",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A runner sprints along a track.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "short single action",
+      "split": "dev"
+    },
+    {
+      "id": "OV009",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Một người đàn ông chạy rồi uống nước.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_RUN_DRINK",
+      "expected_order_keywords": [
+        "chạy",
+        "uống"
+      ],
+      "notes": "VI forward 2 events",
+      "split": "dev"
+    },
+    {
+      "id": "OV010",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Người phụ nữ cắt rau sau đó cho vào chảo.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_CUT_PAN",
+      "expected_order_keywords": [
+        "cắt",
+        "chảo"
+      ],
+      "notes": "VI forward 2 events",
+      "split": "dev"
+    },
+    {
+      "id": "OV011",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Cầu thủ đá bóng vào lưới rồi giơ tay ăn mừng.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_SOCCER_CELEB",
+      "expected_order_keywords": [
+        "đá",
+        "mừng"
+      ],
+      "notes": "VI forward 2 events",
+      "split": "dev"
+    },
+    {
+      "id": "OV012",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Một cô gái chơi đàn piano trên sân khấu.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "VI single event",
+      "split": "dev"
+    },
+    {
+      "id": "OV013",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Đầu bếp đánh trứng trong bát rồi đổ vào nồi.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_EGG_POT",
+      "expected_order_keywords": [
+        "trứng",
+        "nồi"
+      ],
+      "notes": "VI cooking",
+      "split": "dev"
+    },
+    {
+      "id": "OV014",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Người thợ mộc cưa gỗ sau đó đánh bóng mặt bàn.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "cưa",
+        "bóng"
+      ],
+      "notes": "VI sequential",
+      "split": "dev"
+    },
+    {
+      "id": "OV015",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Hai vận động viên bắt tay rồi bước ra sân đấu.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "bắt tay",
+        "sân"
+      ],
+      "notes": "VI sequential",
+      "split": "dev"
+    },
+    {
+      "id": "OV016",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Một em bé mở hộp quà và mỉm cười.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "notes": "VI simple",
+      "split": "dev"
+    },
+    {
+      "id": "OV017",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Mot nguoi dan ong chay sau do uong nuoc.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_RUN_DRINK",
+      "expected_order_keywords": [
+        "chay",
+        "uong"
+      ],
+      "notes": "VI ASCII forward",
+      "split": "dev"
+    },
+    {
+      "id": "OV018",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Nguoi phu nu cat rau roi cho vao chao.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_CUT_PAN",
+      "expected_order_keywords": [
+        "cat",
+        "chao"
+      ],
+      "notes": "VI ASCII",
+      "split": "dev"
+    },
+    {
+      "id": "OV019",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Cau thu da bong vao luoi sau do gio tay an mung.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_SOCCER_CELEB",
+      "expected_order_keywords": [
+        "da",
+        "mung"
+      ],
+      "notes": "VI ASCII",
+      "split": "dev"
+    },
+    {
+      "id": "OV020",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Dau bep danh trung trong bat roi do vao noi.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_EGG_POT",
+      "expected_order_keywords": [
+        "trung",
+        "noi"
+      ],
+      "notes": "VI ASCII",
+      "split": "dev"
+    },
+    {
+      "id": "OV021",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Mot co gai choi dan guitar trong phong.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "VI ASCII single",
+      "split": "dev"
+    },
+    {
+      "id": "OV022",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Nguoi dan ong leo nui roi cam co tren dinh.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "leo",
+        "co"
+      ],
+      "notes": "VI ASCII 2 events",
+      "split": "dev"
+    },
+    {
+      "id": "OV023",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Hai nguoi di bo tren bai bien vao buoi chieu.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "VI ASCII single",
+      "split": "dev"
+    },
+    {
+      "id": "OV024",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Anh ay mo cua xe sau do buoc xuong duong.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "mo",
+        "buoc"
+      ],
+      "notes": "VI ASCII 2 events",
+      "split": "dev"
+    },
+    {
+      "id": "OV025",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Một người đang chạy marathon then uống nước.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_RUN_DRINK",
+      "expected_order_keywords": [
+        "chạy",
+        "uống"
+      ],
+      "notes": "mixed VI-EN",
+      "split": "dev"
+    },
+    {
+      "id": "OV026",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Chef cắt rau trên bàn rồi pours sauce vào chảo.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_CUT_PAN",
+      "expected_order_keywords": [
+        "cắt",
+        "chảo"
+      ],
+      "notes": "mixed VI-EN",
+      "split": "dev"
+    },
+    {
+      "id": "OV027",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Một player đang shoot basketball trên sân indoor.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "mixed VI-EN",
+      "split": "dev"
+    },
+    {
+      "id": "OV028",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Người đàn ông mở laptop sau đó joins video call.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "laptop",
+        "call"
+      ],
+      "notes": "mixed VI-EN",
+      "split": "dev"
+    },
+    {
+      "id": "OV029",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Cô gái vẽ sketch bằng bút chì then tô màu nước.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "sketch",
+        "màu"
+      ],
+      "notes": "mixed VI-EN",
+      "split": "dev"
+    },
+    {
+      "id": "OV030",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Hai học sinh thuyết trình trước slide PowerPoint.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "mixed VI-EN",
+      "split": "dev"
+    },
+    {
+      "id": "OV031",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Một người đàn ông chơi guitar acoustic while một người hát.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_SING_GUITAR",
+      "expected_relation": "simultaneous",
+      "notes": "mixed simultaneous",
+      "split": "dev"
+    },
+    {
+      "id": "OV032",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Người phụ nữ giữ tấm bảng ghi \"SALE 50%\" rồi mỉm cười.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_literal": "SALE 50%",
+      "notes": "mixed OCR",
+      "split": "dev"
+    },
+    {
+      "id": "OV033",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "A man runs along the track then he drinks water from a bottle.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_RUN_DRINK",
+      "expected_order_keywords": [
+        "runs",
+        "drinks"
+      ],
+      "notes": "EN canonical",
+      "split": "dev"
+    },
+    {
+      "id": "OV034",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "A woman chops fresh vegetables and then puts them into a frying pan.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_CUT_PAN",
+      "expected_order_keywords": [
+        "chops",
+        "pan"
+      ],
+      "notes": "EN canonical",
+      "split": "dev"
+    },
+    {
+      "id": "OV035",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "The soccer player kicks the ball into the net then raises both arms to celebrate.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_SOCCER_CELEB",
+      "expected_order_keywords": [
+        "kicks",
+        "celebrate"
+      ],
+      "notes": "EN canonical",
+      "split": "dev"
+    },
+    {
+      "id": "OV036",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "A cook whisks eggs in a bowl and next pours the mixture into a hot pot.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_EGG_POT",
+      "expected_order_keywords": [
+        "whisks",
+        "pot"
+      ],
+      "notes": "EN canonical",
+      "split": "dev"
+    },
+    {
+      "id": "OV037",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "First a swimmer stretches by the pool, next she dives in, and finally she climbs out.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": "MG_SWIM_3",
+      "expected_order_keywords": [
+        "stretches",
+        "dives",
+        "climbs"
+      ],
+      "notes": "EN 3 events",
+      "split": "dev"
+    },
+    {
+      "id": "OV038",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "A swimmer stretches beside the pool. She dives into the water. She climbs up the ladder.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": "MG_SWIM_3",
+      "expected_order_keywords": [
+        "stretches",
+        "dives",
+        "climbs"
+      ],
+      "notes": "EN 3 sentences",
+      "split": "dev"
+    },
+    {
+      "id": "OV039",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "A mechanic lifts the car hood then inspects the engine before closing the hood.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "lifts",
+        "inspects",
+        "closing"
+      ],
+      "notes": "EN 3 events",
+      "split": "dev"
+    },
+    {
+      "id": "OV040",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "The dancer bows to the crowd after finishing her spinning routine.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "finishing",
+        "bows"
+      ],
+      "notes": "paraphrase after",
+      "split": "dev"
+    },
+    {
+      "id": "OV041",
+      "category": "reverse_chrono",
+      "lang": "en",
+      "query": "Before the man drinks water from a bottle, the man runs along the track.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_RUN_DRINK",
+      "expected_order_keywords": [
+        "runs",
+        "drinks"
+      ],
+      "notes": "leading Before",
+      "split": "dev"
+    },
+    {
+      "id": "OV042",
+      "category": "reverse_chrono",
+      "lang": "en",
+      "query": "The man drinks water from a bottle after the man runs along the track.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_RUN_DRINK",
+      "expected_order_keywords": [
+        "runs",
+        "drinks"
+      ],
+      "notes": "inline after",
+      "split": "dev"
+    },
+    {
+      "id": "OV043",
+      "category": "reverse_chrono",
+      "lang": "vi",
+      "query": "Trước khi uống nước, người đàn ông chạy dọc đường đua.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_RUN_DRINK",
+      "expected_order_keywords": [
+        "chạy",
+        "uống"
+      ],
+      "notes": "VI leading Truoc khi",
+      "split": "dev"
+    },
+    {
+      "id": "OV044",
+      "category": "reverse_chrono",
+      "lang": "vi",
+      "query": "Trước khi cho vào chảo, người phụ nữ cắt rau.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_CUT_PAN",
+      "expected_order_keywords": [
+        "cắt",
+        "chảo"
+      ],
+      "notes": "VI leading Truoc khi",
+      "split": "dev"
+    },
+    {
+      "id": "OV045",
+      "category": "reverse_chrono",
+      "lang": "en",
+      "query": "The woman puts chopped vegetables into a pan after she chops them.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_CUT_PAN",
+      "expected_order_keywords": [
+        "chops",
+        "pan"
+      ],
+      "notes": "EN inline after",
+      "split": "dev"
+    },
+    {
+      "id": "OV046",
+      "category": "reverse_chrono",
+      "lang": "en",
+      "query": "Before raising his arms to celebrate, the soccer player kicks the ball into the net.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_SOCCER_CELEB",
+      "expected_order_keywords": [
+        "kicks",
+        "celebrate"
+      ],
+      "notes": "leading Before",
+      "split": "dev"
+    },
+    {
+      "id": "OV047",
+      "category": "reverse_chrono",
+      "lang": "en",
+      "query": "After whisking eggs in a bowl, the cook pours the mixture into a pot.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_EGG_POT",
+      "expected_order_keywords": [
+        "whisking",
+        "pours"
+      ],
+      "notes": "leading After",
+      "split": "dev"
+    },
+    {
+      "id": "OV048",
+      "category": "reverse_chrono",
+      "lang": "vi",
+      "query": "Sau khi đá bóng vào lưới, cầu thủ giơ tay ăn mừng.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_SOCCER_CELEB",
+      "expected_order_keywords": [
+        "đá",
+        "mừng"
+      ],
+      "notes": "VI leading Sau khi",
+      "split": "dev"
+    },
+    {
+      "id": "OV049",
+      "category": "simultaneous",
+      "lang": "en",
+      "query": "A woman sings while another person plays guitar.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_SING_GUITAR",
+      "expected_relation": "simultaneous",
+      "notes": "EN while",
+      "split": "dev"
+    },
+    {
+      "id": "OV050",
+      "category": "simultaneous",
+      "lang": "vi",
+      "query": "Một người phụ nữ hát trong khi người khác chơi đàn guitar.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_SING_GUITAR",
+      "expected_relation": "simultaneous",
+      "notes": "VI trong khi",
+      "split": "dev"
+    },
+    {
+      "id": "OV051",
+      "category": "simultaneous",
+      "lang": "en",
+      "query": "A chef stirs soup meanwhile a baker kneads dough nearby.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous",
+      "notes": "meanwhile",
+      "split": "dev"
+    },
+    {
+      "id": "OV052",
+      "category": "simultaneous",
+      "lang": "en",
+      "query": "Two cyclists pedal uphill at the same time spectators cheer from the roadside.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous",
+      "notes": "at the same time",
+      "split": "dev"
+    },
+    {
+      "id": "OV053",
+      "category": "simultaneous",
+      "lang": "vi",
+      "query": "Trẻ em vẽ tranh trong lúc giáo viên viết lên bảng.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous",
+      "notes": "VI trong luc",
+      "split": "dev"
+    },
+    {
+      "id": "OV054",
+      "category": "simultaneous",
+      "lang": "en",
+      "query": "A drummer keeps a steady beat simultaneously a bassist plays a solo.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous",
+      "notes": "simultaneously",
+      "split": "dev"
+    },
+    {
+      "id": "OV055",
+      "category": "simultaneous",
+      "lang": "vi",
+      "query": "Một người thuyết minh cùng lúc màn hình chiếu biểu đồ.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous",
+      "notes": "VI cung luc",
+      "split": "dev"
+    },
+    {
+      "id": "OV056",
+      "category": "simultaneous",
+      "lang": "en",
+      "query": "Rain pours outside while a cat sleeps on a windowsill.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous",
+      "notes": "EN while",
+      "split": "dev"
+    },
+    {
+      "id": "OV057",
+      "category": "negation",
+      "lang": "en",
+      "query": "A chef cuts vegetables without adding salt.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "expected_polarity": "negative",
+      "metamorphic_group_id": null,
+      "notes": "without negation",
+      "split": "dev"
+    },
+    {
+      "id": "OV058",
+      "category": "negation",
+      "lang": "en",
+      "query": "A cyclist rides down the street not wearing a helmet.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "expected_polarity": "negative",
+      "metamorphic_group_id": null,
+      "notes": "not negation",
+      "split": "dev"
+    },
+    {
+      "id": "OV059",
+      "category": "negation",
+      "lang": "vi",
+      "query": "Người đầu bếp chiên cá nhưng không bỏ ớt.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "expected_polarity": "negative",
+      "metamorphic_group_id": null,
+      "notes": "VI khong negation",
+      "split": "dev"
+    },
+    {
+      "id": "OV060",
+      "category": "negation",
+      "lang": "en",
+      "query": "The runner finishes the race and never slows down.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "expected_polarity": "negative",
+      "metamorphic_group_id": null,
+      "notes": "never negation",
+      "split": "dev"
+    },
+    {
+      "id": "OV061",
+      "category": "negation",
+      "lang": "en",
+      "query": "A pianist plays the piece without looking at the sheet music.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "expected_polarity": "negative",
+      "metamorphic_group_id": null,
+      "notes": "without negation",
+      "split": "dev"
+    },
+    {
+      "id": "OV062",
+      "category": "negation",
+      "lang": "vi",
+      "query": "Cậu bé chưa mở cửa mà đứng ngoài chờ.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "expected_polarity": "negative",
+      "metamorphic_group_id": null,
+      "notes": "VI chua negation",
+      "split": "dev"
+    },
+    {
+      "id": "OV063",
+      "category": "negation",
+      "lang": "en",
+      "query": "The driver waits at the crosswalk and doesn't turn left.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "expected_polarity": "negative",
+      "metamorphic_group_id": null,
+      "notes": "contraction negation",
+      "split": "dev"
+    },
+    {
+      "id": "OV064",
+      "category": "negation",
+      "lang": "en",
+      "query": "A woman holds a sign reading \"NOT FOR SALE\" then she walks away.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "expected_polarity": "positive",
+      "expected_literal": "NOT FOR SALE",
+      "metamorphic_group_id": null,
+      "notes": "quoted negation stays positive",
+      "split": "dev"
+    },
+    {
+      "id": "OV065",
+      "category": "ocr_literal",
+      "lang": "en",
+      "query": "A person holds a sign reading \"BEFORE AND AFTER\" then she smiles.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "expected_literal": "BEFORE AND AFTER",
+      "metamorphic_group_id": null,
+      "notes": "quoted temporal keywords",
+      "split": "dev"
+    },
+    {
+      "id": "OV066",
+      "category": "ocr_literal",
+      "lang": "en",
+      "query": "A banner shows \"NOW, THEN AND FOREVER\" before the crowd claps.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "expected_literal": "NOW, THEN AND FOREVER",
+      "metamorphic_group_id": null,
+      "notes": "quoted comma+then",
+      "split": "dev"
+    },
+    {
+      "id": "OV067",
+      "category": "ocr_literal",
+      "lang": "vi",
+      "query": "Một người giơ tấm biển ghi \"TRƯỚC VÀ SAU\" rồi bước đi.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "expected_literal": "TRƯỚC VÀ SAU",
+      "metamorphic_group_id": null,
+      "notes": "VI quoted temporal",
+      "split": "dev"
+    },
+    {
+      "id": "OV068",
+      "category": "ocr_literal",
+      "lang": "en",
+      "query": "The scoreboard displays \"02:15.5\" while the players huddle.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "expected_literal": "02:15.5",
+      "metamorphic_group_id": null,
+      "notes": "quoted timestamp+decimal",
+      "split": "dev"
+    },
+    {
+      "id": "OV069",
+      "category": "ocr_literal",
+      "lang": "en",
+      "query": "A storefront has a neon sign reading “OPEN 24 HOURS” above the door.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "expected_literal": "OPEN 24 HOURS",
+      "metamorphic_group_id": null,
+      "notes": "Unicode curly quotes",
+      "split": "dev"
+    },
+    {
+      "id": "OV070",
+      "category": "ocr_literal",
+      "lang": "en",
+      "query": "A slide shows «STAGE 1, THEN STAGE 2» then the speaker points at it.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "expected_literal": "STAGE 1, THEN STAGE 2",
+      "metamorphic_group_id": null,
+      "notes": "guillemets",
+      "split": "dev"
+    },
+    {
+      "id": "OV071",
+      "category": "ocr_literal",
+      "lang": "en",
+      "query": "The exact text \"ZXQVIDENTRA82641\" appears on a scoreboard.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "expected_literal": "ZXQVIDENTRA82641",
+      "metamorphic_group_id": null,
+      "notes": "rare token OCR",
+      "split": "dev"
+    },
+    {
+      "id": "OV072",
+      "category": "ocr_literal",
+      "lang": "en",
+      "query": "A truck passes with \"12.5 TONS MAX\" painted on the side.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "expected_literal": "12.5 TONS MAX",
+      "metamorphic_group_id": null,
+      "notes": "decimal inside quote",
+      "split": "dev"
+    },
+    {
+      "id": "OV073",
+      "category": "asr_literal",
+      "lang": "en",
+      "query": "A coach says keep your eyes on the ball then blows a whistle.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "notes": "ASR speech",
+      "split": "dev"
+    },
+    {
+      "id": "OV074",
+      "category": "asr_literal",
+      "lang": "en",
+      "query": "The host says welcome back everyone before introducing the guest.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "notes": "ASR speech",
+      "split": "dev"
+    },
+    {
+      "id": "OV075",
+      "category": "asr_literal",
+      "lang": "vi",
+      "query": "Người dẫn chương trình nói xin chào quý vị rồi vẫy tay.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "notes": "VI ASR speech",
+      "split": "dev"
+    },
+    {
+      "id": "OV076",
+      "category": "asr_literal",
+      "lang": "en",
+      "query": "A chef speaking about olive oil pours it into a heated skillet.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "notes": "ASR speaking",
+      "split": "dev"
+    },
+    {
+      "id": "OV077",
+      "category": "asr_literal",
+      "lang": "en",
+      "query": "Two engineers discussing battery voltage test a circuit board.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "notes": "ASR discussing",
+      "split": "dev"
+    },
+    {
+      "id": "OV078",
+      "category": "asr_literal",
+      "lang": "en",
+      "query": "The referee shouts play on after a brief collision.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "notes": "ASR + after",
+      "split": "dev"
+    },
+    {
+      "id": "OV079",
+      "category": "asr_literal",
+      "lang": "vi",
+      "query": "Huấn luyện viên hét cố lên khi cầu thủ chạy về đích.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "notes": "VI ASR",
+      "split": "dev"
+    },
+    {
+      "id": "OV080",
+      "category": "asr_literal",
+      "lang": "en",
+      "query": "A teacher says open chapter three then writes an equation.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "notes": "ASR + then",
+      "split": "dev"
+    },
+    {
+      "id": "OV081",
+      "category": "spatial",
+      "lang": "en",
+      "query": "A red backpack sits to the left of a bicycle near a bench.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "spatial left of",
+      "split": "dev"
+    },
+    {
+      "id": "OV082",
+      "category": "spatial",
+      "lang": "en",
+      "query": "A dog stands in front of a parked car on a driveway.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "spatial in front of",
+      "split": "dev"
+    },
+    {
+      "id": "OV083",
+      "category": "spatial",
+      "lang": "vi",
+      "query": "Con mèo ngồi phía trên chiếc ghế sofa cạnh cửa sổ.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "VI spatial",
+      "split": "dev"
+    },
+    {
+      "id": "OV084",
+      "category": "spatial",
+      "lang": "en",
+      "query": "A cup rests next to a laptop on a wooden desk.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "spatial next to",
+      "split": "dev"
+    },
+    {
+      "id": "OV085",
+      "category": "spatial",
+      "lang": "en",
+      "query": "A child hides behind a large tree then peeks out.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "notes": "spatial behind + seq",
+      "split": "dev"
+    },
+    {
+      "id": "OV086",
+      "category": "spatial",
+      "lang": "vi",
+      "query": "Chiếc xe đạp dựng bên phải cổng trường học.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "VI spatial right",
+      "split": "dev"
+    },
+    {
+      "id": "OV087",
+      "category": "spatial",
+      "lang": "en",
+      "query": "A lamp hangs above a dining table inside a bright kitchen.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "spatial above/inside",
+      "split": "dev"
+    },
+    {
+      "id": "OV088",
+      "category": "spatial",
+      "lang": "en",
+      "query": "A cat crawls under a parked bench before jumping onto it.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "notes": "spatial under + before",
+      "split": "dev"
+    },
+    {
+      "id": "OV089",
+      "category": "object_counts",
+      "lang": "en",
+      "query": "Three dogs run across a grassy field together.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "count 3 dogs",
+      "split": "dev"
+    },
+    {
+      "id": "OV090",
+      "category": "object_counts",
+      "lang": "en",
+      "query": "Two cyclists ride side by side down a mountain road.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "count 2 persons",
+      "split": "dev"
+    },
+    {
+      "id": "OV091",
+      "category": "object_counts",
+      "lang": "vi",
+      "query": "Hai chiếc ô tô đỗ trước tòa nhà kính.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "VI count 2 cars",
+      "split": "dev"
+    },
+    {
+      "id": "OV092",
+      "category": "object_counts",
+      "lang": "en",
+      "query": "Four chairs surround a round wooden table.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "count 4 chairs",
+      "split": "dev"
+    },
+    {
+      "id": "OV093",
+      "category": "object_counts",
+      "lang": "en",
+      "query": "Five apples sit in a basket before a woman picks one up.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "notes": "count 5 apples + seq",
+      "split": "dev"
+    },
+    {
+      "id": "OV094",
+      "category": "object_counts",
+      "lang": "vi",
+      "query": "Ba người đàn ông khiêng một chiếc thuyền ra bờ biển.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "VI count 3",
+      "split": "dev"
+    },
+    {
+      "id": "OV095",
+      "category": "object_counts",
+      "lang": "en",
+      "query": "Two horses gallop past a barn then stop near a fence.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "notes": "count 2 horses + seq",
+      "split": "dev"
+    },
+    {
+      "id": "OV096",
+      "category": "object_counts",
+      "lang": "en",
+      "query": "A juggler tosses three balls into the air repeatedly.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "count 3 balls",
+      "split": "dev"
+    },
+    {
+      "id": "OV097",
+      "category": "repeated_actions",
+      "lang": "en",
+      "query": "A gymnast jumps onto a mat, walks back, and jumps onto the mat again.",
+      "expected_k_min": 1,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null,
+      "notes": "repeated jump",
+      "split": "dev"
+    },
+    {
+      "id": "OV098",
+      "category": "repeated_actions",
+      "lang": "en",
+      "query": "The basketball player dribbles, shoots a free throw, then shoots a second free throw.",
+      "expected_k_min": 2,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null,
+      "notes": "repeated shot",
+      "split": "dev"
+    },
+    {
+      "id": "OV099",
+      "category": "repeated_actions",
+      "lang": "en",
+      "query": "A weightlifter lifts the barbell, drops it, rests, and lifts the barbell once more.",
+      "expected_k_min": 1,
+      "expected_k_max": 4,
+      "metamorphic_group_id": null,
+      "notes": "repeated lift",
+      "split": "dev"
+    },
+    {
+      "id": "OV100",
+      "category": "repeated_actions",
+      "lang": "vi",
+      "query": "Vận động viên nhảy qua xà rồi quay lại nhảy lần nữa.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "notes": "VI repeated action",
+      "split": "dev"
+    },
+    {
+      "id": "OV101",
+      "category": "repeated_actions",
+      "lang": "en",
+      "query": "She waves at the camera. She checks her phone. She waves at the camera again.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null,
+      "notes": "3-sentence repeated wave",
+      "split": "dev"
+    },
+    {
+      "id": "OV102",
+      "category": "repeated_actions",
+      "lang": "en",
+      "query": "A drummer hits the cymbal then plays a snare roll then hits the cymbal again.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null,
+      "notes": "repeated cymbal",
+      "split": "dev"
+    },
+    {
+      "id": "OV103",
+      "category": "repeated_actions",
+      "lang": "en",
+      "query": "A skater falls on the ice, stands up, and falls a second time.",
+      "expected_k_min": 1,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null,
+      "notes": "repeated fall",
+      "split": "dev"
+    },
+    {
+      "id": "OV104",
+      "category": "repeated_actions",
+      "lang": "vi",
+      "query": "Người thợ gõ búa xuống đinh rồi kiểm tra rồi gõ tiếp.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null,
+      "notes": "VI repeated hammer",
+      "split": "dev"
+    },
+    {
+      "id": "OV105",
+      "category": "long_chain",
+      "lang": "en",
+      "query": "A chef enters the kitchen. He washes his hands. He chops onions. He heats oil in a pan. He fries the onions. He serves the dish.",
+      "expected_k_min": 6,
+      "expected_k_max": 6,
+      "metamorphic_group_id": null,
+      "notes": "K=6 chain",
+      "split": "dev"
+    },
+    {
+      "id": "OV106",
+      "category": "long_chain",
+      "lang": "en",
+      "query": "A cyclist puts on a helmet. She checks the tires. She mounts the bike. She rides up a hill. She stops at the summit. She drinks water.",
+      "expected_k_min": 6,
+      "expected_k_max": 6,
+      "metamorphic_group_id": null,
+      "notes": "K=6 chain",
+      "split": "dev"
+    },
+    {
+      "id": "OV107",
+      "category": "long_chain",
+      "lang": "en",
+      "query": "A painter sets up an easel. He squeezes paint onto a palette. He dips a brush in water. He sketches an outline. He fills in the sky. He steps back to inspect the painting.",
+      "expected_k_min": 6,
+      "expected_k_max": 6,
+      "metamorphic_group_id": null,
+      "notes": "K=6 chain",
+      "split": "dev"
+    },
+    {
+      "id": "OV108",
+      "category": "long_chain",
+      "lang": "en",
+      "query": "First the diver walks onto the board. Next she bounces twice. Then she leaps forward. After that she tucks in midair. Finally she enters the water cleanly.",
+      "expected_k_min": 4,
+      "expected_k_max": 5,
+      "metamorphic_group_id": null,
+      "notes": "K=5 chain",
+      "split": "dev"
+    },
+    {
+      "id": "OV109",
+      "category": "long_chain",
+      "lang": "en",
+      "query": "The musician opens the case. He takes out the violin. He tunes the strings. He rosins the bow. He lifts the instrument. He plays a melody. He bows to the audience.",
+      "expected_k_min": 7,
+      "expected_k_max": 7,
+      "metamorphic_group_id": null,
+      "notes": "K=7 chain",
+      "split": "dev"
+    },
+    {
+      "id": "OV110",
+      "category": "long_chain",
+      "lang": "vi",
+      "query": "Người đàn ông mở cửa phòng. Anh ấy bật đèn. Anh ấy ngồi vào bàn. Anh ấy mở máy tính. Anh ấy gõ bàn phím.",
+      "expected_k_min": 5,
+      "expected_k_max": 5,
+      "metamorphic_group_id": null,
+      "notes": "VI K=5 chain",
+      "split": "dev"
+    },
+    {
+      "id": "OV111",
+      "category": "long_chain",
+      "lang": "en",
+      "query": "A gardener digs a hole. She places a sapling inside. She covers the roots with soil. She presses the dirt down. She waters the plant. She puts away the shovel.",
+      "expected_k_min": 6,
+      "expected_k_max": 6,
+      "metamorphic_group_id": null,
+      "notes": "K=6 chain",
+      "split": "dev"
+    },
+    {
+      "id": "OV112",
+      "category": "long_chain",
+      "lang": "en",
+      "query": "A baker measures flour. He cracks two eggs. He pours in milk. He mixes the batter. He greases a pan. He pours the batter in. He places the pan in the oven. He takes out a baked cake.",
+      "expected_k_min": 8,
+      "expected_k_max": 8,
+      "metamorphic_group_id": null,
+      "notes": "K=8 chain",
+      "split": "dev"
+    },
+    {
+      "id": "OV113",
+      "category": "ambiguous",
+      "lang": "vi",
+      "query": "Người mặc áo xanh đi phía sau chiếc xe.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "blue/green + behind ambiguity",
+      "split": "dev"
+    },
+    {
+      "id": "OV114",
+      "category": "ambiguous",
+      "lang": "en",
+      "query": "Someone moves something quickly near the edge.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "underspecified entities",
+      "split": "dev"
+    },
+    {
+      "id": "OV115",
+      "category": "ambiguous",
+      "lang": "en",
+      "query": "A person enters a room, greets another person, picks up an object.",
+      "expected_k_min": 2,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null,
+      "notes": "comma unknown relations",
+      "split": "dev"
+    },
+    {
+      "id": "OV116",
+      "category": "ambiguous",
+      "lang": "vi",
+      "query": "Ai đó đang làm việc gì đó trong xưởng tối.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "VI vague",
+      "split": "dev"
+    },
+    {
+      "id": "OV117",
+      "category": "ambiguous",
+      "lang": "en",
+      "query": "A dog chases a cat behind a fence.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "spatial attachment ambiguity",
+      "split": "dev"
+    },
+    {
+      "id": "OV118",
+      "category": "ambiguous",
+      "lang": "en",
+      "query": "They prepare the equipment before starting.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "notes": "pronoun ambiguity",
+      "split": "dev"
+    },
+    {
+      "id": "OV119",
+      "category": "ambiguous",
+      "lang": "vi",
+      "query": "Hai người nói chuyện rồi một người đi về.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "notes": "coref ambiguity",
+      "split": "dev"
+    },
+    {
+      "id": "OV120",
+      "category": "ambiguous",
+      "lang": "en",
+      "query": "A bright flash occurs near the corner of the screen.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "notes": "generic visual event",
+      "split": "dev"
+    },
+    {
+      "id": "OV121",
+      "category": "no_answer",
+      "lang": "en",
+      "query": "A purple penguin plays a crystal violin on the surface of Neptune.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "is_no_answer": true,
+      "metamorphic_group_id": null,
+      "notes": "impossible sci-fi",
+      "split": "dev"
+    },
+    {
+      "id": "OV122",
+      "category": "no_answer",
+      "lang": "en",
+      "query": "The exact text \"ZXQVIDENTRA82641\" appears on a golden spaceship.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "is_no_answer": true,
+      "expected_literal": "ZXQVIDENTRA82641",
+      "metamorphic_group_id": null,
+      "notes": "nonexistent OCR token",
+      "split": "dev"
+    },
+    {
+      "id": "OV123",
+      "category": "no_answer",
+      "lang": "vi",
+      "query": "Một con rồng máy màu bạc đang giải toán tích phân trên sao Hỏa.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "is_no_answer": true,
+      "metamorphic_group_id": null,
+      "notes": "VI impossible",
+      "split": "dev"
+    },
+    {
+      "id": "OV124",
+      "category": "no_answer",
+      "lang": "en",
+      "query": "A fluorescent green giraffe pilots an underwater submarine inside a teacup.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "is_no_answer": true,
+      "metamorphic_group_id": null,
+      "notes": "impossible scene",
+      "split": "dev"
+    },
+    {
+      "id": "OV125",
+      "category": "no_answer",
+      "lang": "en",
+      "query": "A Victorian clockwork robot bakes a holographic pineapple pizza on Saturn.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "is_no_answer": true,
+      "metamorphic_group_id": null,
+      "notes": "impossible scene",
+      "split": "dev"
+    },
+    {
+      "id": "OV126",
+      "category": "no_answer",
+      "lang": "en",
+      "query": "The exact text \"KLMNONEXIST99412\" flashes across a medieval castle wall.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "is_no_answer": true,
+      "expected_literal": "KLMNONEXIST99412",
+      "metamorphic_group_id": null,
+      "notes": "nonexistent OCR",
+      "split": "dev"
+    },
+    {
+      "id": "OV127",
+      "category": "no_answer",
+      "lang": "vi",
+      "query": "Phi hành gia cưỡi voi ma mút băng qua miệng núi lửa Mặt Trăng.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "is_no_answer": true,
+      "metamorphic_group_id": null,
+      "notes": "VI impossible",
+      "split": "dev"
+    },
+    {
+      "id": "OV128",
+      "category": "no_answer",
+      "lang": "en",
+      "query": "A translucent dolphin plays chess against an octopus on an asteroid.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "is_no_answer": true,
+      "metamorphic_group_id": null,
+      "notes": "impossible scene",
+      "split": "dev"
+    },
+    {
+      "id": "OV129",
+      "split": "independent",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A boy kicks a soccer ball across a grassy field.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV130",
+      "split": "independent",
+      "category": "en_short",
+      "lang": "en",
+      "query": "An old man feeds pigeons on a park bench.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV131",
+      "split": "independent",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A skater lands a clean jump on ice.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV132",
+      "split": "independent",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A potter shapes clay on a spinning wheel.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV133",
+      "split": "independent",
+      "category": "en_short",
+      "lang": "en",
+      "query": "Two hikers cross a wooden suspension bridge.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV134",
+      "split": "independent",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A baker dusts powdered sugar over pastries.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV135",
+      "split": "independent",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A pianist presses keys during a solo recital.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV136",
+      "split": "independent",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A welder sparks bright light onto a steel beam.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV137",
+      "split": "independent",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A florist trims rose stems with sharp shears.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV138",
+      "split": "independent",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A drummer performs an energetic solo on stage.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV139",
+      "split": "independent",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A diver glides past coral under clear water.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV140",
+      "split": "independent",
+      "category": "en_short",
+      "lang": "en",
+      "query": "A waiter balances three ceramic plates on one arm.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV141",
+      "split": "independent",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Người đầu bếp thái hành tây rồi phi thơm trong chảo.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_CHEF",
+      "expected_order_keywords": [
+        "thái",
+        "chảo"
+      ]
+    },
+    {
+      "id": "OV142",
+      "split": "independent",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Con chó nhảy qua hàng rào sau đó bắt lấy quả bóng.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_DOG",
+      "expected_order_keywords": [
+        "nhảy",
+        "bóng"
+      ]
+    },
+    {
+      "id": "OV143",
+      "split": "independent",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Cô gái đội mũ bảo hiểm rồi đạp xe lên dốc.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_BIKE",
+      "expected_order_keywords": [
+        "mũ",
+        "xe"
+      ]
+    },
+    {
+      "id": "OV144",
+      "split": "independent",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Nam kình ngư khởi động trên bờ rồi nhảy xuống bể bơi.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_SWIM",
+      "expected_order_keywords": [
+        "khởi động",
+        "bể"
+      ]
+    },
+    {
+      "id": "OV145",
+      "split": "independent",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Họa sĩ pha màu trên bảng sau đó vẽ lên khung vải.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_PAINT",
+      "expected_order_keywords": [
+        "pha",
+        "vải"
+      ]
+    },
+    {
+      "id": "OV146",
+      "split": "independent",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Người pha chế rót cà phê rồi vẽ hình trái tim bằng bọt sữa.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_COFFEE",
+      "expected_order_keywords": [
+        "cà phê",
+        "bọt sữa"
+      ]
+    },
+    {
+      "id": "OV147",
+      "split": "independent",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Võ sĩ quấn băng tay sau đó đấm bao cát liên tục.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_BOX",
+      "expected_order_keywords": [
+        "băng",
+        "bao cát"
+      ]
+    },
+    {
+      "id": "OV148",
+      "split": "independent",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Một em bé xếp những khối gỗ đầy màu sắc trên thảm.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV149",
+      "split": "independent",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Người làm vườn tỉa cành cây rồi tưới nước cho hoa.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "tỉa",
+        "tưới"
+      ]
+    },
+    {
+      "id": "OV150",
+      "split": "independent",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Hai người chơi cờ vua suy nghĩ rồi đi quân mã.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "cờ",
+        "quân mã"
+      ]
+    },
+    {
+      "id": "OV151",
+      "split": "independent",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Chàng trai mở cốp xe rồi lấy chiếc vali màu đen ra.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "cốp",
+        "vali"
+      ]
+    },
+    {
+      "id": "OV152",
+      "split": "independent",
+      "category": "vi_diacritics",
+      "lang": "vi",
+      "query": "Cô giáo viết công thức lên bảng trắng trong lớp học.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV153",
+      "split": "independent",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Nguoi dau bep thai hanh tay roi phi thom trong chao.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_CHEF",
+      "expected_order_keywords": [
+        "thai",
+        "chao"
+      ]
+    },
+    {
+      "id": "OV154",
+      "split": "independent",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Con cho nhay qua hang rao sau do bat lay qua bong.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_DOG",
+      "expected_order_keywords": [
+        "nhay",
+        "bong"
+      ]
+    },
+    {
+      "id": "OV155",
+      "split": "independent",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Co gai doi mu bao hiem roi dap xe len doc.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_BIKE",
+      "expected_order_keywords": [
+        "mu",
+        "xe"
+      ]
+    },
+    {
+      "id": "OV156",
+      "split": "independent",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Nam kinh ngu khoi dong tren bo roi nhay xuong be boi.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_SWIM",
+      "expected_order_keywords": [
+        "khoi dong",
+        "be"
+      ]
+    },
+    {
+      "id": "OV157",
+      "split": "independent",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Hoa si pha mau tren bang sau do ve len khung vai.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_PAINT",
+      "expected_order_keywords": [
+        "pha",
+        "vai"
+      ]
+    },
+    {
+      "id": "OV158",
+      "split": "independent",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Nguoi pha che rot ca phe roi ve hinh trai tim bang bot sua.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_COFFEE",
+      "expected_order_keywords": [
+        "ca phe",
+        "bot sua"
+      ]
+    },
+    {
+      "id": "OV159",
+      "split": "independent",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Vo si quan bang tay sau do dam bao cat lien tuc.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_BOX",
+      "expected_order_keywords": [
+        "bang",
+        "bao cat"
+      ]
+    },
+    {
+      "id": "OV160",
+      "split": "independent",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Mot nguoi dan ong dang sua chiec xe dap trong san.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV161",
+      "split": "independent",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Cau be mo tu lanh roi lay chai nuoc cam.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "tu lanh",
+        "nuoc cam"
+      ]
+    },
+    {
+      "id": "OV162",
+      "split": "independent",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Hai co gai chup anh cung nhau truoc cong vien.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV163",
+      "split": "independent",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Nguoi tho cat toc chai toc roi dung tong do cat gon.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "chai",
+        "tong do"
+      ]
+    },
+    {
+      "id": "OV164",
+      "split": "independent",
+      "category": "vi_no_diacritics",
+      "lang": "vi",
+      "query": "Chi ay cam o buoc ra khoi quan ca phe trong mua.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV165",
+      "split": "independent",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Chef thái onions trên thớt then phi thơm trong frying pan.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_CHEF",
+      "expected_order_keywords": [
+        "thái",
+        "frying pan"
+      ]
+    },
+    {
+      "id": "OV166",
+      "split": "independent",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Con dog nhảy qua wooden fence rồi catches the ball.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_DOG",
+      "expected_order_keywords": [
+        "nhảy",
+        "ball"
+      ]
+    },
+    {
+      "id": "OV167",
+      "split": "independent",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Cô gái đeo helmet sau đó rides bicycle lên đồi.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_BIKE",
+      "expected_order_keywords": [
+        "helmet",
+        "bicycle"
+      ]
+    },
+    {
+      "id": "OV168",
+      "split": "independent",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Swimmer khởi động bên pool rồi dives into the water.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_SWIM",
+      "expected_order_keywords": [
+        "khởi động",
+        "water"
+      ]
+    },
+    {
+      "id": "OV169",
+      "split": "independent",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Artist pha màu trên palette then paints onto canvas.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_PAINT",
+      "expected_order_keywords": [
+        "palette",
+        "canvas"
+      ]
+    },
+    {
+      "id": "OV170",
+      "split": "independent",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Barista rót espresso rồi pours steamed milk hình heart.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_COFFEE",
+      "expected_order_keywords": [
+        "espresso",
+        "milk"
+      ]
+    },
+    {
+      "id": "OV171",
+      "split": "independent",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Boxer quấn hand wraps sau đó hits heavy bag mạnh.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_BOX",
+      "expected_order_keywords": [
+        "wraps",
+        "bag"
+      ]
+    },
+    {
+      "id": "OV172",
+      "split": "independent",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Một cameraman chỉnh tripod while MC đang phỏng vấn.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous"
+    },
+    {
+      "id": "OV173",
+      "split": "independent",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Người chơi nhấn keyboard rồi nhấp mouse vào menu.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "keyboard",
+        "mouse"
+      ]
+    },
+    {
+      "id": "OV174",
+      "split": "independent",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Xe tải dừng cạnh biển báo \"WEIGHT LIMIT 10T\" rồi đi tiếp.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_literal": "WEIGHT LIMIT 10T"
+    },
+    {
+      "id": "OV175",
+      "split": "independent",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Cô gái mở laptop để check email buổi sáng.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV176",
+      "split": "independent",
+      "category": "mixed_vi_en",
+      "lang": "vi",
+      "query": "Một violinist chơi nhạc while pianist đệm đàn phía sau.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_MUSIC",
+      "expected_relation": "simultaneous"
+    },
+    {
+      "id": "OV177",
+      "split": "independent",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "The chef dices onions then sautes them in a hot pan.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_CHEF",
+      "expected_order_keywords": [
+        "dices",
+        "pan"
+      ]
+    },
+    {
+      "id": "OV178",
+      "split": "independent",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "A dog leaps over a fence and next catches a rubber ball.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_DOG",
+      "expected_order_keywords": [
+        "leaps",
+        "ball"
+      ]
+    },
+    {
+      "id": "OV179",
+      "split": "independent",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "A young woman straps on a helmet then pedals a bicycle uphill.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_BIKE",
+      "expected_order_keywords": [
+        "helmet",
+        "bicycle"
+      ]
+    },
+    {
+      "id": "OV180",
+      "split": "independent",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "A swimmer warms up on the deck and next plunges into the pool.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_SWIM",
+      "expected_order_keywords": [
+        "warms",
+        "pool"
+      ]
+    },
+    {
+      "id": "OV181",
+      "split": "independent",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "The painter mixes colors on a palette then brushes them onto canvas.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_PAINT",
+      "expected_order_keywords": [
+        "mixes",
+        "canvas"
+      ]
+    },
+    {
+      "id": "OV182",
+      "split": "independent",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "A barista pulls espresso then pours latte art with steamed milk.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_COFFEE",
+      "expected_order_keywords": [
+        "espresso",
+        "milk"
+      ]
+    },
+    {
+      "id": "OV183",
+      "split": "independent",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "The boxer wraps his hands and then punches a heavy punching bag.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_BOX",
+      "expected_order_keywords": [
+        "wraps",
+        "bag"
+      ]
+    },
+    {
+      "id": "OV184",
+      "split": "independent",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "First the barista grinds coffee beans, next she tamps the grounds, and finally she brews espresso.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "grinds",
+        "tamps",
+        "brews"
+      ]
+    },
+    {
+      "id": "OV185",
+      "split": "independent",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "A baker rolls dough flat. He spreads tomato sauce. He adds cheese slices.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "rolls",
+        "spreads",
+        "adds"
+      ]
+    },
+    {
+      "id": "OV186",
+      "split": "independent",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "A student opens a notebook then writes down three math equations.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "notebook",
+        "equations"
+      ]
+    },
+    {
+      "id": "OV187",
+      "split": "independent",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "A photographer attaches a lens and next snaps several portraits.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "lens",
+        "portraits"
+      ]
+    },
+    {
+      "id": "OV188",
+      "split": "independent",
+      "category": "paraphrase_multi",
+      "lang": "en",
+      "query": "The pilot puts on headphones then checks the cockpit instruments.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "headphones",
+        "instruments"
+      ]
+    },
+    {
+      "id": "OV189",
+      "split": "independent",
+      "category": "reverse_chrono",
+      "lang": "en",
+      "query": "Before sauteing them in a pan, the chef dices onions.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_CHEF",
+      "expected_order_keywords": [
+        "dices",
+        "pan"
+      ]
+    },
+    {
+      "id": "OV190",
+      "split": "independent",
+      "category": "reverse_chrono",
+      "lang": "vi",
+      "query": "Trước khi phi thơm trong chảo, người đầu bếp thái hành tây.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_CHEF",
+      "expected_order_keywords": [
+        "thái",
+        "chảo"
+      ]
+    },
+    {
+      "id": "OV191",
+      "split": "independent",
+      "category": "reverse_chrono",
+      "lang": "en",
+      "query": "The dog catches the ball after it jumps over the fence.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_DOG",
+      "expected_order_keywords": [
+        "jumps",
+        "catches"
+      ]
+    },
+    {
+      "id": "OV192",
+      "split": "independent",
+      "category": "reverse_chrono",
+      "lang": "vi",
+      "query": "Sau khi nhảy qua hàng rào, con chó bắt lấy quả bóng.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_DOG",
+      "expected_order_keywords": [
+        "nhảy",
+        "bóng"
+      ]
+    },
+    {
+      "id": "OV193",
+      "split": "independent",
+      "category": "reverse_chrono",
+      "lang": "en",
+      "query": "Before riding her bike uphill, the girl fastens her helmet.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_BIKE",
+      "expected_order_keywords": [
+        "helmet",
+        "uphill"
+      ]
+    },
+    {
+      "id": "OV194",
+      "split": "independent",
+      "category": "reverse_chrono",
+      "lang": "vi",
+      "query": "Trước khi đạp xe lên dốc, cô gái đội mũ bảo hiểm.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_BIKE",
+      "expected_order_keywords": [
+        "mũ",
+        "xe"
+      ]
+    },
+    {
+      "id": "OV195",
+      "split": "independent",
+      "category": "reverse_chrono",
+      "lang": "en",
+      "query": "After mixing paint on a palette, the artist brushes it onto canvas.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_PAINT",
+      "expected_order_keywords": [
+        "mixing",
+        "canvas"
+      ]
+    },
+    {
+      "id": "OV196",
+      "split": "independent",
+      "category": "reverse_chrono",
+      "lang": "vi",
+      "query": "Sau khi pha màu trên bảng, họa sĩ vẽ lên khung vải.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_PAINT",
+      "expected_order_keywords": [
+        "pha",
+        "vải"
+      ]
+    },
+    {
+      "id": "OV197",
+      "split": "independent",
+      "category": "reverse_chrono",
+      "lang": "en",
+      "query": "Before hitting the heavy bag, the boxer wraps both hands.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_BOX",
+      "expected_order_keywords": [
+        "wraps",
+        "bag"
+      ]
+    },
+    {
+      "id": "OV198",
+      "split": "independent",
+      "category": "reverse_chrono",
+      "lang": "vi",
+      "query": "Sau khi quấn băng tay, võ sĩ đấm bao cát liên tục.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_BOX",
+      "expected_order_keywords": [
+        "băng",
+        "bao cát"
+      ]
+    },
+    {
+      "id": "OV199",
+      "split": "independent",
+      "category": "reverse_chrono",
+      "lang": "en",
+      "query": "The chef washes the cutting board after slicing fresh carrots.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "slicing",
+        "washes"
+      ]
+    },
+    {
+      "id": "OV200",
+      "split": "independent",
+      "category": "reverse_chrono",
+      "lang": "vi",
+      "query": "Trước khi ăn mừng chiến thắng, tay vợt bắt tay đối thủ.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_order_keywords": [
+        "bắt tay",
+        "ăn mừng"
+      ]
+    },
+    {
+      "id": "OV201",
+      "split": "independent",
+      "category": "simultaneous",
+      "lang": "en",
+      "query": "A violinist plays a melody while a pianist accompanies from behind.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_MUSIC",
+      "expected_relation": "simultaneous"
+    },
+    {
+      "id": "OV202",
+      "split": "independent",
+      "category": "simultaneous",
+      "lang": "vi",
+      "query": "Nghệ sĩ vĩ cầm kéo đàn trong khi người chơi piano đệm nhạc phía sau.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": "MG_IND_MUSIC",
+      "expected_relation": "simultaneous"
+    },
+    {
+      "id": "OV203",
+      "split": "independent",
+      "category": "simultaneous",
+      "lang": "en",
+      "query": "Two children build a sandcastle while ocean waves crash nearby.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous"
+    },
+    {
+      "id": "OV204",
+      "split": "independent",
+      "category": "simultaneous",
+      "lang": "vi",
+      "query": "Hai đứa trẻ xây lâu đài cát trong lúc sóng biển vỗ vào bờ.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous"
+    },
+    {
+      "id": "OV205",
+      "split": "independent",
+      "category": "simultaneous",
+      "lang": "en",
+      "query": "A speaker points at slides meanwhile a translator interprets from the side.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous"
+    },
+    {
+      "id": "OV206",
+      "split": "independent",
+      "category": "simultaneous",
+      "lang": "vi",
+      "query": "Diễn giả chỉ vào màn hình cùng lúc phiên dịch viên nói qua micro.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous"
+    },
+    {
+      "id": "OV207",
+      "split": "independent",
+      "category": "simultaneous",
+      "lang": "en",
+      "query": "Raindrops hit the windshield at the same time wipers sweep side to side.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous"
+    },
+    {
+      "id": "OV208",
+      "split": "independent",
+      "category": "simultaneous",
+      "lang": "vi",
+      "query": "Mưa rơi trên kính chắn gió khi đang gạt cần gạt nước qua lại.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous"
+    },
+    {
+      "id": "OV209",
+      "split": "independent",
+      "category": "simultaneous",
+      "lang": "en",
+      "query": "A juggler keeps four balls aloft simultaneously a clown rides a unicycle.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous"
+    },
+    {
+      "id": "OV210",
+      "split": "independent",
+      "category": "simultaneous",
+      "lang": "vi",
+      "query": "Một người giữ thăng bằng trên dây trong khi khán giả vỗ tay bên dưới.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous"
+    },
+    {
+      "id": "OV211",
+      "split": "independent",
+      "category": "simultaneous",
+      "lang": "en",
+      "query": "A firefighter sprays water while another rescues a cat from a ladder.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous"
+    },
+    {
+      "id": "OV212",
+      "split": "independent",
+      "category": "simultaneous",
+      "lang": "vi",
+      "query": "Cô gái vừa hát trong lúc cậu bạn trai gảy đàn guitar.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_relation": "simultaneous"
+    },
+    {
+      "id": "OV213",
+      "split": "independent",
+      "category": "negation",
+      "lang": "en",
+      "query": "A cook flips pancakes without touching a metal spatula.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_polarity": "negative"
+    },
+    {
+      "id": "OV214",
+      "split": "independent",
+      "category": "negation",
+      "lang": "vi",
+      "query": "Người thợ hàn kim loại nhưng không đeo găng tay bảo hộ.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_polarity": "negative"
+    },
+    {
+      "id": "OV215",
+      "split": "independent",
+      "category": "negation",
+      "lang": "en",
+      "query": "The goalkeeper catches the ball and doesn't drop it.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_polarity": "negative"
+    },
+    {
+      "id": "OV216",
+      "split": "independent",
+      "category": "negation",
+      "lang": "vi",
+      "query": "Cậu bé chưa bật đèn mà bước thẳng vào phòng khách.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_polarity": "negative"
+    },
+    {
+      "id": "OV217",
+      "split": "independent",
+      "category": "negation",
+      "lang": "en",
+      "query": "Two cyclists pedal downhill without wearing sunglasses.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_polarity": "negative"
+    },
+    {
+      "id": "OV218",
+      "split": "independent",
+      "category": "negation",
+      "lang": "vi",
+      "query": "Đầu bếp xào mì nhưng không cho hành lá vào chảo.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_polarity": "negative"
+    },
+    {
+      "id": "OV219",
+      "split": "independent",
+      "category": "negation",
+      "lang": "en",
+      "query": "A violinist performs the entire solo without looking at notes.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_polarity": "negative"
+    },
+    {
+      "id": "OV220",
+      "split": "independent",
+      "category": "negation",
+      "lang": "vi",
+      "query": "Người chạy bộ vượt vạch đích và chẳng hề giảm tốc độ.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_polarity": "negative"
+    },
+    {
+      "id": "OV221",
+      "split": "independent",
+      "category": "negation",
+      "lang": "en",
+      "query": "She carries a mug that says \"NO ENTRY\" then opens the door.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_polarity": "positive",
+      "expected_literal": "NO ENTRY"
+    },
+    {
+      "id": "OV222",
+      "split": "independent",
+      "category": "negation",
+      "lang": "vi",
+      "query": "Anh ấy giơ biển \"KHÔNG ĐỖ XE\" rồi quay bước đi.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_polarity": "positive",
+      "expected_literal": "KHÔNG ĐỖ XE"
+    },
+    {
+      "id": "OV223",
+      "split": "independent",
+      "category": "negation",
+      "lang": "en",
+      "query": "The batter swings hard but never touches the pitched ball.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_polarity": "negative"
+    },
+    {
+      "id": "OV224",
+      "split": "independent",
+      "category": "negation",
+      "lang": "vi",
+      "query": "Thủ môn nhảy sang trái nhưng không bắt kịp cú sút.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_polarity": "negative"
+    },
+    {
+      "id": "OV225",
+      "split": "independent",
+      "category": "ocr_literal",
+      "lang": "en",
+      "query": "A banner reads \"CHECKPOINT ALPHA\" while runners pass beneath.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_literal": "CHECKPOINT ALPHA"
+    },
+    {
+      "id": "OV226",
+      "split": "independent",
+      "category": "ocr_literal",
+      "lang": "vi",
+      "query": "Màn hình hiện chữ \"BẮT ĐẦU VÒNG 2\" rồi đếm ngược thời gian.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_literal": "BẮT ĐẦU VÒNG 2"
+    },
+    {
+      "id": "OV227",
+      "split": "independent",
+      "category": "ocr_literal",
+      "lang": "en",
+      "query": "A jersey displays \"NUMBER 23\" before the player dunks the ball.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_literal": "NUMBER 23"
+    },
+    {
+      "id": "OV228",
+      "split": "independent",
+      "category": "ocr_literal",
+      "lang": "vi",
+      "query": "Tấm bảng gỗ ghi \"CỬA HÀNG ĐÓNG CỬA\" bên cạnh lối vào.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "expected_literal": "CỬA HÀNG ĐÓNG CỬA"
+    },
+    {
+      "id": "OV229",
+      "split": "independent",
+      "category": "ocr_literal",
+      "lang": "en",
+      "query": "The screen shows “LOADING 99%” then reveals the final map.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_literal": "LOADING 99%"
+    },
+    {
+      "id": "OV230",
+      "split": "independent",
+      "category": "ocr_literal",
+      "lang": "en",
+      "query": "A poster prints «MUSIC FESTIVAL 2026» across a brick wall.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "expected_literal": "MUSIC FESTIVAL 2026"
+    },
+    {
+      "id": "OV231",
+      "split": "independent",
+      "category": "ocr_literal",
+      "lang": "vi",
+      "query": "Biển hiệu sáng chữ \"CẤM RẼ TRÁI\" ngay ngã tư đường phố.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "expected_literal": "CẤM RẼ TRÁI"
+    },
+    {
+      "id": "OV232",
+      "split": "independent",
+      "category": "ocr_literal",
+      "lang": "en",
+      "query": "A digital clock reads \"00:45\" while a baker checks the oven.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_literal": "00:45"
+    },
+    {
+      "id": "OV233",
+      "split": "independent",
+      "category": "ocr_literal",
+      "lang": "en",
+      "query": "A box carries \"FRAGILE GLASS\" stamped in bold red ink.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "expected_literal": "FRAGILE GLASS"
+    },
+    {
+      "id": "OV234",
+      "split": "independent",
+      "category": "ocr_literal",
+      "lang": "vi",
+      "query": "Áo đấu in chữ \"VIETNAM TEAM\" rồi cầu thủ vẫy tay chào khán giả.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "expected_literal": "VIETNAM TEAM"
+    },
+    {
+      "id": "OV235",
+      "split": "independent",
+      "category": "ocr_literal",
+      "lang": "en",
+      "query": "A road sign states \"EXIT 42B\" above a busy highway.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "expected_literal": "EXIT 42B"
+    },
+    {
+      "id": "OV236",
+      "split": "independent",
+      "category": "ocr_literal",
+      "lang": "vi",
+      "query": "Bảng điện tử nhấp nháy \"GIẢM GIÁ 70%\" trước cửa siêu thị.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "expected_literal": "GIẢM GIÁ 70%"
+    },
+    {
+      "id": "OV237",
+      "split": "independent",
+      "category": "asr_literal",
+      "lang": "en",
+      "query": "The announcer says final lap then rings a brass bell.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV238",
+      "split": "independent",
+      "category": "asr_literal",
+      "lang": "vi",
+      "query": "Bình luận viên nói vào rồi trước khi khán giả đứng dậy hò reo.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV239",
+      "split": "independent",
+      "category": "asr_literal",
+      "lang": "en",
+      "query": "A teacher says write this down before underlining the title.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV240",
+      "split": "independent",
+      "category": "asr_literal",
+      "lang": "vi",
+      "query": "Hướng dẫn viên nói rẽ phải nhé rồi chỉ tay về phía cầu gỗ.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV241",
+      "split": "independent",
+      "category": "asr_literal",
+      "lang": "en",
+      "query": "The captain shouts anchors aweigh while crew members haul the rope.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV242",
+      "split": "independent",
+      "category": "asr_literal",
+      "lang": "vi",
+      "query": "Người dẫn chương trình hỏi bạn sẵn sàng chưa rồi bấm đồng hồ.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV243",
+      "split": "independent",
+      "category": "asr_literal",
+      "lang": "en",
+      "query": "A scientist says observe the color shift then pours clear reagent.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV244",
+      "split": "independent",
+      "category": "asr_literal",
+      "lang": "en",
+      "query": "A coach yells hustle back after the opponent steals the ball.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV245",
+      "split": "independent",
+      "category": "asr_literal",
+      "lang": "vi",
+      "query": "Đầu bếp nhắc nhỏ lửa thôi rồi đậy vung nồi lại.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV246",
+      "split": "independent",
+      "category": "asr_literal",
+      "lang": "en",
+      "query": "The host says thank you for watching and waves goodbye.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV247",
+      "split": "independent",
+      "category": "asr_literal",
+      "lang": "en",
+      "query": "A commentator says what a save right after the goalie dives.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV248",
+      "split": "independent",
+      "category": "asr_literal",
+      "lang": "vi",
+      "query": "Giáo viên nói hãy mở sách trang năm rồi đọc to đoạn văn.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV249",
+      "split": "independent",
+      "category": "spatial",
+      "lang": "en",
+      "query": "A yellow kayak rests beside a wooden dock on a calm lake.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV250",
+      "split": "independent",
+      "category": "spatial",
+      "lang": "vi",
+      "query": "Chiếc ba lô đỏ nằm bên dưới bàn gỗ cạnh cửa sổ.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV251",
+      "split": "independent",
+      "category": "spatial",
+      "lang": "en",
+      "query": "Two potted plants stand between a sofa and a tall bookshelf.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV252",
+      "split": "independent",
+      "category": "spatial",
+      "lang": "vi",
+      "query": "Quả bóng rổ lăn phía trước chân vận động viên đang chạy.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV253",
+      "split": "independent",
+      "category": "spatial",
+      "lang": "en",
+      "query": "A cat climbs behind a television monitor then peeks over the top.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV254",
+      "split": "independent",
+      "category": "spatial",
+      "lang": "vi",
+      "query": "Chiếc đồng hồ treo phía trên lò sưởi trong phòng khách sáng đèn.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV255",
+      "split": "independent",
+      "category": "spatial",
+      "lang": "en",
+      "query": "A skateboard leans against a concrete wall near an empty bench.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV256",
+      "split": "independent",
+      "category": "spatial",
+      "lang": "vi",
+      "query": "Con chim nhỏ đậu trên vai người đàn ông rồi bay vút lên cao.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV257",
+      "split": "independent",
+      "category": "spatial",
+      "lang": "en",
+      "query": "A kettle boils on top of a gas stove inside a restaurant kitchen.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV258",
+      "split": "independent",
+      "category": "spatial",
+      "lang": "vi",
+      "query": "Hai chiếc xe máy đỗ bên trái tiệm bánh mì nhỏ.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV259",
+      "split": "independent",
+      "category": "spatial",
+      "lang": "en",
+      "query": "A drone hovers directly above a soccer pitch during warmup.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV260",
+      "split": "independent",
+      "category": "spatial",
+      "lang": "vi",
+      "query": "Chiếc thuyền gỗ trôi qua gầm cầu đá rồi tiến ra sông lớn.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV261",
+      "split": "independent",
+      "category": "object_counts",
+      "lang": "en",
+      "query": "Three chefs plate identical desserts side by side.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV262",
+      "split": "independent",
+      "category": "object_counts",
+      "lang": "vi",
+      "query": "Bốn người đạp xe nối đuôi nhau qua con đường rợp bóng cây.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV263",
+      "split": "independent",
+      "category": "object_counts",
+      "lang": "en",
+      "query": "Five candles flicker atop a birthday cake before a child blows them out.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV264",
+      "split": "independent",
+      "category": "object_counts",
+      "lang": "vi",
+      "query": "Hai chú mèo con đuổi theo một sợi dây len trên thảm.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV265",
+      "split": "independent",
+      "category": "object_counts",
+      "lang": "en",
+      "query": "Six sprinters crouch at starting blocks then burst forward.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV266",
+      "split": "independent",
+      "category": "object_counts",
+      "lang": "vi",
+      "query": "Ba chiếc ô tô trắng rẽ vào bãi đỗ xe cùng lúc.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV267",
+      "split": "independent",
+      "category": "object_counts",
+      "lang": "en",
+      "query": "Four musicians hold brass trumpets across a bright stage.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV268",
+      "split": "independent",
+      "category": "object_counts",
+      "lang": "vi",
+      "query": "Hai cậu bé ném bốn vòng tròn nhựa vào cọc gỗ.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV269",
+      "split": "independent",
+      "category": "object_counts",
+      "lang": "en",
+      "query": "Two kayaks race past red buoys toward the shore.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV270",
+      "split": "independent",
+      "category": "object_counts",
+      "lang": "vi",
+      "query": "Năm quả bóng bay màu vàng bay lên bầu trời xanh.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV271",
+      "split": "independent",
+      "category": "object_counts",
+      "lang": "en",
+      "query": "Three dogs sit patiently before receiving treats from their owner.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV272",
+      "split": "independent",
+      "category": "object_counts",
+      "lang": "vi",
+      "query": "Hai cầu thủ bóng bàn đánh bóng qua lại rất nhanh.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV273",
+      "split": "independent",
+      "category": "repeated_actions",
+      "lang": "en",
+      "query": "A weightlifter cleans the bar then drops it then chalks hands and cleans it again.",
+      "expected_k_min": 2,
+      "expected_k_max": 4,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV274",
+      "split": "independent",
+      "category": "repeated_actions",
+      "lang": "vi",
+      "query": "Cầu thủ tâng bóng bằng đầu gối rồi quay người rồi tiếp tục tâng bóng lần nữa.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV275",
+      "split": "independent",
+      "category": "repeated_actions",
+      "lang": "en",
+      "query": "The archer draws a bow. She checks the wind. She draws the bow a second time.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV276",
+      "split": "independent",
+      "category": "repeated_actions",
+      "lang": "vi",
+      "query": "Người thợ rèn nung thanh sắt rồi đập búa rồi lại nung thanh sắt trong lò.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV277",
+      "split": "independent",
+      "category": "repeated_actions",
+      "lang": "en",
+      "query": "A boxer throws a jab then ducks low then throws the same jab twice more.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV278",
+      "split": "independent",
+      "category": "repeated_actions",
+      "lang": "vi",
+      "query": "Cô gái nhảy dây nhanh rồi nghỉ vài giây rồi nhảy dây tiếp.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV279",
+      "split": "independent",
+      "category": "repeated_actions",
+      "lang": "en",
+      "query": "The pianist plays an arpeggio, pauses to turn the page, then replays the arpeggio.",
+      "expected_k_min": 2,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV280",
+      "split": "independent",
+      "category": "repeated_actions",
+      "lang": "vi",
+      "query": "Đầu bếp đảo chảo rau rồi nêm gia vị rồi đảo chảo thêm lần nữa.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV281",
+      "split": "independent",
+      "category": "repeated_actions",
+      "lang": "en",
+      "query": "She knocks on the door. She waits outside. She knocks on the door again.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV282",
+      "split": "independent",
+      "category": "repeated_actions",
+      "lang": "vi",
+      "query": "Vận động viên nhào lộn trên thảm rồi đứng thẳng rồi nhào lộn tiếp.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV283",
+      "split": "independent",
+      "category": "repeated_actions",
+      "lang": "en",
+      "query": "A tennis player bounces the ball twice then hits a serve then bounces the next ball.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV284",
+      "split": "independent",
+      "category": "repeated_actions",
+      "lang": "vi",
+      "query": "Thợ mộc đóng chiếc đinh thứ nhất rồi đo thước rồi đóng thêm chiếc đinh khác.",
+      "expected_k_min": 3,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV285",
+      "split": "independent",
+      "category": "long_chain",
+      "lang": "en",
+      "query": "A barista rinses a cup. She grinds coffee beans. She locks the portafilter. She brews espresso. She steams milk. She pours latte art.",
+      "expected_k_min": 6,
+      "expected_k_max": 6,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV286",
+      "split": "independent",
+      "category": "long_chain",
+      "lang": "vi",
+      "query": "Cô gái bước vào bếp. Cô ấy rửa táo. Cô ấy gọt vỏ. Cô ấy cắt táo thành lát mỏng. Cô ấy xếp táo lên đĩa.",
+      "expected_k_min": 5,
+      "expected_k_max": 5,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV287",
+      "split": "independent",
+      "category": "long_chain",
+      "lang": "en",
+      "query": "A mechanic opens the toolbox. He selects a wrench. He loosens the lug nuts. He jacks up the car. He removes the flat tire. He mounts a spare wheel.",
+      "expected_k_min": 6,
+      "expected_k_max": 6,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV288",
+      "split": "independent",
+      "category": "long_chain",
+      "lang": "vi",
+      "query": "Người đàn ông mở cửa gara. Anh ấy dắt xe máy ra. Anh ấy đội mũ bảo hiểm. Anh ấy đề máy xe. Anh ấy chạy ra khỏi sân.",
+      "expected_k_min": 5,
+      "expected_k_max": 5,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV289",
+      "split": "independent",
+      "category": "long_chain",
+      "lang": "en",
+      "query": "First the potter wets the clay. Next she centers it on the wheel. Then she pulls up the walls. After that she shapes the rim. Finally she wires it off the bat.",
+      "expected_k_min": 4,
+      "expected_k_max": 5,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV290",
+      "split": "independent",
+      "category": "long_chain",
+      "lang": "vi",
+      "query": "Đầu bếp bật bếp gas. Ông ấy đặt chảo lên bếp. Ông ấy đổ dầu ăn vào. Ông ấy đập trứng vào bát. Ông ấy đổ trứng vào chảo. Ông ấy rắc hành lá lên trên.",
+      "expected_k_min": 6,
+      "expected_k_max": 6,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV291",
+      "split": "independent",
+      "category": "long_chain",
+      "lang": "en",
+      "query": "A climber puts on a harness. She ties a figure-eight knot. She checks her partner's belay. She chalks her fingers. She ascends the rock wall. She clips the top anchor. She rappels down.",
+      "expected_k_min": 7,
+      "expected_k_max": 7,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV292",
+      "split": "independent",
+      "category": "long_chain",
+      "lang": "vi",
+      "query": "Cậu bé trải giấy lên bàn. Cậu ấy cầm bút chì. Cậu ấy phác thảo ngôi nhà. Cậu ấy tô màu mái ngói đỏ. Cậu ấy ký tên ở góc giấy.",
+      "expected_k_min": 5,
+      "expected_k_max": 5,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV293",
+      "split": "independent",
+      "category": "long_chain",
+      "lang": "en",
+      "query": "The archer takes an arrow. He nocks it on the string. He raises the bow. He draws back steadily. He aims at the target. He releases cleanly.",
+      "expected_k_min": 6,
+      "expected_k_max": 6,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV294",
+      "split": "independent",
+      "category": "long_chain",
+      "lang": "vi",
+      "query": "Người phụ nữ mở máy giặt. Chị ấy bỏ quần áo vào lồng. Chị ấy đổ nước giặt vào khay. Chị ấy đóng cửa máy. Chị ấy bấm nút khởi động.",
+      "expected_k_min": 5,
+      "expected_k_max": 5,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV295",
+      "split": "independent",
+      "category": "long_chain",
+      "lang": "en",
+      "query": "A violinist lifts the case. She unlatches the locks. She takes out the violin. She tightens the bow. She applies rosin. She plays a warm-up scale.",
+      "expected_k_min": 6,
+      "expected_k_max": 6,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV296",
+      "split": "independent",
+      "category": "long_chain",
+      "lang": "vi",
+      "query": "Họa sĩ dựng giá vẽ ngoài trời. Ông ấy kẹp tờ giấy trắng. Ông ấy bóp màu nước ra khay. Ông ấy nhúng cọ vào cốc nước. Ông ấy vẽ đường chân trời. Ông ấy ký tên lên tranh.",
+      "expected_k_min": 6,
+      "expected_k_max": 6,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV297",
+      "split": "independent",
+      "category": "ambiguous",
+      "lang": "vi",
+      "query": "Một người mặc áo xanh đang đẩy chiếc xe nhỏ.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV298",
+      "split": "independent",
+      "category": "ambiguous",
+      "lang": "en",
+      "query": "Someone places an object onto a counter inside a dim room.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV299",
+      "split": "independent",
+      "category": "ambiguous",
+      "lang": "en",
+      "query": "A figure crosses the hallway quickly, stops by a locker, turns around slowly.",
+      "expected_k_min": 2,
+      "expected_k_max": 3,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV300",
+      "split": "independent",
+      "category": "ambiguous",
+      "lang": "vi",
+      "query": "Ai đó cầm vật gì đó đi ngang qua hành lang.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV301",
+      "split": "independent",
+      "category": "ambiguous",
+      "lang": "en",
+      "query": "Two people exchange an item before walking away separately.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV302",
+      "split": "independent",
+      "category": "ambiguous",
+      "lang": "vi",
+      "query": "Chiếc xe chạy qua ngã tư rồi rẽ sang con đường nhỏ.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV303",
+      "split": "independent",
+      "category": "ambiguous",
+      "lang": "en",
+      "query": "They finish adjusting the gear ahead of the race.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV304",
+      "split": "independent",
+      "category": "ambiguous",
+      "lang": "vi",
+      "query": "Hai bạn trẻ nói gì đó trước khi cùng nhìn lên màn hình.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV305",
+      "split": "independent",
+      "category": "ambiguous",
+      "lang": "en",
+      "query": "An animal dashes between bushes behind the wooden fence.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV306",
+      "split": "independent",
+      "category": "ambiguous",
+      "lang": "vi",
+      "query": "Một ánh đèn chớp lên gần góc cửa sổ tối.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV307",
+      "split": "independent",
+      "category": "ambiguous",
+      "lang": "en",
+      "query": "A person picks up a box from a shelf and sets it down.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV308",
+      "split": "independent",
+      "category": "ambiguous",
+      "lang": "vi",
+      "query": "Người thợ kiểm tra thiết bị rồi quay đi chỗ khác.",
+      "expected_k_min": 2,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null
+    },
+    {
+      "id": "OV309",
+      "split": "independent",
+      "category": "no_answer",
+      "lang": "en",
+      "query": "A neon octopus juggles glowing planets inside a gothic library.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "is_no_answer": true
+    },
+    {
+      "id": "OV310",
+      "split": "independent",
+      "category": "no_answer",
+      "lang": "en",
+      "query": "The exact text \"VIDENTRAVOID40499\" is engraved on a crystal meteor.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "is_no_answer": true,
+      "expected_literal": "VIDENTRAVOID40499"
+    },
+    {
+      "id": "OV311",
+      "split": "independent",
+      "category": "no_answer",
+      "lang": "vi",
+      "query": "Một con kỳ lân bằng pha lê đang lái tàu ngầm trên sao Mộc.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "is_no_answer": true
+    },
+    {
+      "id": "OV312",
+      "split": "independent",
+      "category": "no_answer",
+      "lang": "en",
+      "query": "A brass submarine hovers above snow-capped pyramids on Pluto.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "is_no_answer": true
+    },
+    {
+      "id": "OV313",
+      "split": "independent",
+      "category": "no_answer",
+      "lang": "en",
+      "query": "The exact text \"NONEXISTENTBANNER771\" flashes across an underwater volcano.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "is_no_answer": true,
+      "expected_literal": "NONEXISTENTBANNER771"
+    },
+    {
+      "id": "OV314",
+      "split": "independent",
+      "category": "no_answer",
+      "lang": "vi",
+      "query": "Người máy bằng vàng chơi đàn hạc trên miệng núi lửa sao Kim.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "is_no_answer": true
+    },
+    {
+      "id": "OV315",
+      "split": "independent",
+      "category": "no_answer",
+      "lang": "en",
+      "query": "A tiny dinosaur wears VR goggles while surfing on liquid mercury.",
+      "expected_k_min": 1,
+      "expected_k_max": 2,
+      "metamorphic_group_id": null,
+      "is_no_answer": true
+    },
+    {
+      "id": "OV316",
+      "split": "independent",
+      "category": "no_answer",
+      "lang": "en",
+      "query": "The exact text \"PHANTOMTEXT88213\" glows inside a medieval hourglass.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "is_no_answer": true,
+      "expected_literal": "PHANTOMTEXT88213"
+    },
+    {
+      "id": "OV317",
+      "split": "independent",
+      "category": "no_answer",
+      "lang": "vi",
+      "query": "Một chú cá voi bay lượn quanh tháp Eiffel làm bằng kẹo bông.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "is_no_answer": true
+    },
+    {
+      "id": "OV318",
+      "split": "independent",
+      "category": "no_answer",
+      "lang": "en",
+      "query": "Three origami dragons play jazz saxophone on a floating iceberg in space.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "is_no_answer": true
+    },
+    {
+      "id": "OV319",
+      "split": "independent",
+      "category": "no_answer",
+      "lang": "en",
+      "query": "The exact text \"ABSENTTOKEN55019\" appears across a holographic dragon wing.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "is_no_answer": true,
+      "expected_literal": "ABSENTTOKEN55019"
+    },
+    {
+      "id": "OV320",
+      "split": "independent",
+      "category": "no_answer",
+      "lang": "vi",
+      "query": "Con voi màu tím nhảy ba lê trên vành đai sao Thổ.",
+      "expected_k_min": 1,
+      "expected_k_max": 1,
+      "metamorphic_group_id": null,
+      "is_no_answer": true
+    }
+  ]
+}

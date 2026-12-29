@@ -521,7 +521,7 @@ _FALLBACK_EVENT_SPLIT_RE = re.compile(
 )
 
 
-def split_fallback_event_clauses(query: str, max_clauses: int = 16) -> list[str]:
+def split_fallback_event_clauses(query: str, max_clauses: int = 32) -> list[str]:
     """Deterministic multi-event splitter for EN/VI run-on queries when LLM parser falls back."""
     chain, _ = split_event_clauses_with_relations(query, max_clauses=max_clauses)
     return [ec.text for ec in chain]
@@ -2148,7 +2148,7 @@ class AdaptiveQueryDecomposer:
             has_asr = bool(asr_phrases)
 
             if routing_mode == "fallback":
-                fb_chain, fb_edges = split_event_clauses_with_relations(original_query, max_clauses=16)
+                fb_chain, fb_edges = split_event_clauses_with_relations(original_query, max_clauses=32)
                 if len(fb_chain) >= 2:
                     visual_clauses = tuple(ec.text for ec in fb_chain)
                     oq = graph.original_query or original_query

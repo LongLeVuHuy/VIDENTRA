@@ -1,0 +1,320 @@
+{
+  "reviewed_commit": "48317ec",
+  "scope": "local Tune, no external scores",
+  "seed": 20261213,
+  "n_queries": 200,
+  "n_groups": 200,
+  "n_events": 869,
+  "n_gallery": 220,
+  "source": "scripts.eval_vpg_v5_e2e._run_e2e_grounder, sequential runs, configs from Phase 6 fingerprints",
+  "flags": "use_ot_candidates not forwarded by the pipeline except for V5_forward_ot_in_memory where a runtime wrapper set True",
+  "runtime_ot_counts_including_warmups": {
+    "calls": 1025,
+    "passed_flag": 0,
+    "events": 2218,
+    "provided_ot": 2218
+  },
+  "input_files_sha256_at_review": {
+    "work/activitynet_videocomp_20261124/splits/tune_manifest.json": "092cd3176e653652a0463116735bdc7e7be563392d4a17f8d8e601a3a4f462eb",
+    "work/experiments/vpg_chain_upgrade_20261203/h1_tune200_pre_vlm_preds.json": "ed76aa9e97c41cebadc9fcda1537704bf4031ae9769f8416bb37512b43a6673b",
+    "work/experiments/phase2_models_20261214/uncertainty_lgbm.txt": "7e247c5812e0f347e0be96380473e3a282efaec08d436d9cdcc4042b7ec6e639",
+    "work/experiments/phase2_models_20261214/training_summary.json": "de71a0fcdbc06aacfa005a71e5a1155cf7577e55d17a0d2c416cde93b68e85a1",
+    "work/experiments/phase6_adaptive_grounding_20261214/models/candidate_ranker_lgbm.txt": "62a42d0971a8ea5bd28b489e3d5cfcc402d901a2e0ac0071cadda5fd9d49a264",
+    "work/experiments/phase6_adaptive_grounding_20261214/tune200_vpg4_capture.pt": "ef91d372935e8d5f59275b951a93568bcf9ee32bee7196334e64da3caefa442d",
+    "tests/fixtures/open_vocab_robustness_320.json": "811b5ec5e48fb7df173952e103515dc6597383d4d12b53308e073bfd6c3c9bd2",
+    "work/experiments/phase6_vpg_v5_20261214/vpg_v5_strict_focal/vpg_transformer_s102.pt": "aa11785a7620cd2dc49db4bc62ec352ca76ba1b0d9f6f14bf05f24021ce44a44",
+    "work/experiments/phase6_vpg_v5_20261214/vpg_v5_strict_focal/vpg_transformer_s202.pt": "d568f5fe2f2e53510afbaa254ca5f022881c489f57a8d7f4e8f491f438a206ca",
+    "work/experiments/phase6_vpg_v5_20261214/vpg_v5_strict_focal/vpg_transformer_s42.pt": "cfa26c8656925a2e9e192a1ea0b493445cbc5fc3ef8d985b28295b97303a2f2e",
+    "work/activitynet_videocomp_20261124/vpg_sota_v4/rl/vpg_transformer_s102.pt": "5caea78fed29b5cd3a9bc2211583961f0c0b27d85df11b2d3078e7a6b4984c7e",
+    "work/activitynet_videocomp_20261124/vpg_sota_v4/rl/vpg_transformer_s202.pt": "2b075982ea174c3de98cf8ea2fa2e5bb0cd5e46802527c5c528496dfc9590fe6",
+    "work/activitynet_videocomp_20261124/vpg_sota_v4/rl/vpg_transformer_s42.pt": "753a77c09c0d77687425f328a9d1255cb3cd2710a1114f7611ef419e1d1832f3"
+  },
+  "runs": {
+    "R0_e2e": {
+      "local_path": "work/experiments/codex_review_48317ec/R0_e2e",
+      "raw_preds_file_sha256": "69f83573b3137ed7a231593ae77b05246b38d23f78e53eeef42f9d830e5e12c8",
+      "fingerprint": {
+        "fingerprint_sha256": "df518d31eabaa05b97537110f8e008cdd45732f9f7ff42cf4c0bbb7a7313f10b",
+        "components": {
+          "git": {
+            "git_commit": "48317ecdca7e6d5c2ea8b8815a3937751177b38f",
+            "git_dirty": true,
+            "git_patch_sha256": "993b4ddfe80cf5341ef0a1d6db984cbe0c5f8e51c122f91e4bed0a13946bd0bd"
+          },
+          "files": {
+            "tune_manifest": "092cd3176e653652a0463116735bdc7e7be563392d4a17f8d8e601a3a4f462eb",
+            "vpg_s42": "753a77c09c0d77687425f328a9d1255cb3cd2710a1114f7611ef419e1d1832f3"
+          },
+          "config": {
+            "cfg_id": "R0_e2e",
+            "grounder_dir": "work\\activitynet_videocomp_20261124\\vpg_sota_v4\\rl",
+            "online_only": false,
+            "reloc_cfg": null,
+            "seed": 20261213
+          }
+        }
+      },
+      "prediction_sha256": "01166fe7edc71efc0e1f557f3fb57e08580c33beaa967184be34bcc9574b8be5",
+      "metrics": {
+        "video_hit_at_1": 0.91,
+        "video_hit_at_5": 0.99,
+        "video_recall_at_20": 1.0,
+        "full_chain_hit_at_1": 0.29,
+        "full_chain_hit_at_1_strict_order": 0.08,
+        "full_chain_hit_at_5": 0.32,
+        "given_video_full_chain_hit_at_1": 0.325,
+        "per_event_tiou_05_rate": 0.556962,
+        "e2e_mean_tiou": 0.517735
+      },
+      "latency_ms": {
+        "p50": 343.04,
+        "p95": 386.06,
+        "p99": 432.82
+      },
+      "peak_vram_mib": {
+        "allocated": 501.54,
+        "reserved": 536.0
+      },
+      "hardware": {
+        "os": "Windows-11-10.0.26300-SP0",
+        "python": "3.12.10",
+        "torch": "2.14.1+cu126",
+        "cpu": "AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD",
+        "ram_total_gib": 31.42,
+        "gpu": "NVIDIA GeForce RTX 3060 Laptop GPU",
+        "vram_total_mib": 6143.5
+      }
+    },
+    "V5_forward_ot_in_memory": {
+      "local_path": "work/experiments/codex_review_48317ec/V5_forward_ot_in_memory",
+      "raw_preds_file_sha256": "eca8e0d9f6ea530eb838af909b1ce14dd11ae4fa188bd691d013d4bb981e457e",
+      "fingerprint": {
+        "fingerprint_sha256": "13a7702a9e189eefbdbe18233fec4cbc93c37eb2cfbd5eaf24778b298175d051",
+        "components": {
+          "git": {
+            "git_commit": "48317ecdca7e6d5c2ea8b8815a3937751177b38f",
+            "git_dirty": true,
+            "git_patch_sha256": "16cd164c5bb97210bd7b5f2bf5dbdc942b7e2509d36289b1aaf70226feb6b306"
+          },
+          "files": {
+            "tune_manifest": "092cd3176e653652a0463116735bdc7e7be563392d4a17f8d8e601a3a4f462eb",
+            "vpg_s42": "cfa26c8656925a2e9e192a1ea0b493445cbc5fc3ef8d985b28295b97303a2f2e"
+          },
+          "config": {
+            "cfg_id": "V5_forward_ot_in_memory",
+            "grounder_dir": "work\\experiments\\phase6_vpg_v5_20261214\\vpg_v5_strict_focal",
+            "online_only": false,
+            "reloc_cfg": {
+              "anchor_weight": 0.05,
+              "budget_strategy": "uncertainty_mass",
+              "candidate_feature_schema": "debiased",
+              "candidate_model_path": "work\\experiments\\phase6_adaptive_grounding_20261214\\models\\candidate_ranker_lgbm.txt",
+              "delta_accept": 0.02,
+              "enabled": true,
+              "max_events_to_refine": 6,
+              "mode": "vpg_multihyp",
+              "scorer_mode": "learned_lgbm",
+              "top_n_videos": 5,
+              "uncertainty_calibrator": {
+                "platt_a": 0.9829451974470543,
+                "platt_b": -0.006660268837440012,
+                "score_space": "raw_margin"
+              },
+              "uncertainty_mass_target": 2.0,
+              "uncertainty_mode": "learned_lgbm_calibrated",
+              "uncertainty_model_path": "work\\experiments\\phase2_models_20261214\\uncertainty_lgbm.txt",
+              "uncertainty_thresh": 0.2,
+              "use_chain_dp": true,
+              "use_ot_candidates": true
+            },
+            "seed": 20261213
+          }
+        }
+      },
+      "prediction_sha256": "b4afb13ee95c4579b727fa383ef0566b4509774326e2dd8b380a15af1b0263e8",
+      "metrics": {
+        "video_hit_at_1": 0.905,
+        "video_hit_at_5": 0.99,
+        "video_recall_at_20": 1.0,
+        "full_chain_hit_at_1": 0.295,
+        "full_chain_hit_at_1_strict_order": 0.125,
+        "full_chain_hit_at_5": 0.33,
+        "given_video_full_chain_hit_at_1": 0.335,
+        "per_event_tiou_05_rate": 0.577675,
+        "e2e_mean_tiou": 0.524018
+      },
+      "latency_ms": {
+        "p50": 485.32,
+        "p95": 593.93,
+        "p99": 947.82
+      },
+      "peak_vram_mib": {
+        "allocated": 518.46,
+        "reserved": 720.0
+      },
+      "hardware": {
+        "os": "Windows-11-10.0.26300-SP0",
+        "python": "3.12.10",
+        "torch": "2.14.1+cu126",
+        "cpu": "AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD",
+        "ram_total_gib": 31.42,
+        "gpu": "NVIDIA GeForce RTX 3060 Laptop GPU",
+        "vram_total_mib": 6143.5
+      }
+    },
+    "V5_plus_G_e2e": {
+      "local_path": "work/experiments/codex_review_48317ec/V5_plus_G_e2e",
+      "raw_preds_file_sha256": "a05e3f5e3116a770df3031c9c7bb5f5ae0472c9a93cadae354903e06443b491f",
+      "fingerprint": {
+        "fingerprint_sha256": "7b846d090c4abc12c0d07843b7d35d8514e9f1e6cd958fd0adabd55b4f5a5444",
+        "components": {
+          "git": {
+            "git_commit": "48317ecdca7e6d5c2ea8b8815a3937751177b38f",
+            "git_dirty": true,
+            "git_patch_sha256": "993b4ddfe80cf5341ef0a1d6db984cbe0c5f8e51c122f91e4bed0a13946bd0bd"
+          },
+          "files": {
+            "tune_manifest": "092cd3176e653652a0463116735bdc7e7be563392d4a17f8d8e601a3a4f462eb",
+            "vpg_s42": "cfa26c8656925a2e9e192a1ea0b493445cbc5fc3ef8d985b28295b97303a2f2e"
+          },
+          "config": {
+            "cfg_id": "V5_plus_G_e2e",
+            "grounder_dir": "work\\experiments\\phase6_vpg_v5_20261214\\vpg_v5_strict_focal",
+            "online_only": false,
+            "reloc_cfg": {
+              "anchor_weight": 0.05,
+              "budget_strategy": "uncertainty_mass",
+              "candidate_feature_schema": "debiased",
+              "candidate_model_path": "work\\experiments\\phase6_adaptive_grounding_20261214\\models\\candidate_ranker_lgbm.txt",
+              "delta_accept": 0.02,
+              "enabled": true,
+              "max_events_to_refine": 6,
+              "mode": "vpg_multihyp",
+              "scorer_mode": "learned_lgbm",
+              "top_n_videos": 5,
+              "uncertainty_calibrator": {
+                "platt_a": 0.9829451974470543,
+                "platt_b": -0.006660268837440012,
+                "score_space": "raw_margin"
+              },
+              "uncertainty_mass_target": 2.0,
+              "uncertainty_mode": "learned_lgbm_calibrated",
+              "uncertainty_model_path": "work\\experiments\\phase2_models_20261214\\uncertainty_lgbm.txt",
+              "uncertainty_thresh": 0.2,
+              "use_chain_dp": true,
+              "use_ot_candidates": true
+            },
+            "seed": 20261213
+          }
+        }
+      },
+      "prediction_sha256": "baab3688d8c1f9140f978284c782497787408a88a95bddeeba541f0138abbdb4",
+      "metrics": {
+        "video_hit_at_1": 0.91,
+        "video_hit_at_5": 0.99,
+        "video_recall_at_20": 1.0,
+        "full_chain_hit_at_1": 0.295,
+        "full_chain_hit_at_1_strict_order": 0.125,
+        "full_chain_hit_at_5": 0.33,
+        "given_video_full_chain_hit_at_1": 0.335,
+        "per_event_tiou_05_rate": 0.577675,
+        "e2e_mean_tiou": 0.524732
+      },
+      "latency_ms": {
+        "p50": 475.53,
+        "p95": 595.96,
+        "p99": 1022.98
+      },
+      "peak_vram_mib": {
+        "allocated": 501.22,
+        "reserved": 718.0
+      },
+      "hardware": {
+        "os": "Windows-11-10.0.26300-SP0",
+        "python": "3.12.10",
+        "torch": "2.14.1+cu126",
+        "cpu": "AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD",
+        "ram_total_gib": 31.42,
+        "gpu": "NVIDIA GeForce RTX 3060 Laptop GPU",
+        "vram_total_mib": 6143.5
+      }
+    },
+    "V5_plus_G_e2e_online": {
+      "local_path": "work/experiments/codex_review_48317ec/V5_plus_G_e2e_online",
+      "raw_preds_file_sha256": "4f0f15f63979ad244e58aad4ebdee4a16bbd66bd065f3f75f68805c681152b6e",
+      "fingerprint": {
+        "fingerprint_sha256": "0d5fc9e0791766579987bed381d9b241f12621d40473e1e6ff7f45a8ae3ec97f",
+        "components": {
+          "git": {
+            "git_commit": "48317ecdca7e6d5c2ea8b8815a3937751177b38f",
+            "git_dirty": true,
+            "git_patch_sha256": "993b4ddfe80cf5341ef0a1d6db984cbe0c5f8e51c122f91e4bed0a13946bd0bd"
+          },
+          "files": {
+            "tune_manifest": "092cd3176e653652a0463116735bdc7e7be563392d4a17f8d8e601a3a4f462eb",
+            "vpg_s42": "cfa26c8656925a2e9e192a1ea0b493445cbc5fc3ef8d985b28295b97303a2f2e"
+          },
+          "config": {
+            "cfg_id": "V5_plus_G_e2e_online",
+            "grounder_dir": "work\\experiments\\phase6_vpg_v5_20261214\\vpg_v5_strict_focal",
+            "online_only": true,
+            "reloc_cfg": {
+              "anchor_weight": 0.05,
+              "budget_strategy": "uncertainty_mass",
+              "candidate_feature_schema": "debiased",
+              "candidate_model_path": "work\\experiments\\phase6_adaptive_grounding_20261214\\models\\candidate_ranker_lgbm.txt",
+              "delta_accept": 0.02,
+              "enabled": true,
+              "max_events_to_refine": 6,
+              "mode": "vpg_multihyp",
+              "scorer_mode": "learned_lgbm",
+              "top_n_videos": 5,
+              "uncertainty_calibrator": {
+                "platt_a": 0.9829451974470543,
+                "platt_b": -0.006660268837440012,
+                "score_space": "raw_margin"
+              },
+              "uncertainty_mass_target": 2.0,
+              "uncertainty_mode": "learned_lgbm_calibrated",
+              "uncertainty_model_path": "work\\experiments\\phase2_models_20261214\\uncertainty_lgbm.txt",
+              "uncertainty_thresh": 0.2,
+              "use_chain_dp": true,
+              "use_ot_candidates": true
+            },
+            "seed": 20261213
+          }
+        }
+      },
+      "prediction_sha256": "ac4812e45b2b8a0329adb25a8616e05a7938e1ae2140dcaf522d9773b819411c",
+      "metrics": {
+        "video_hit_at_1": 0.895,
+        "video_hit_at_5": 0.985,
+        "video_recall_at_20": 0.985,
+        "full_chain_hit_at_1": 0.245,
+        "full_chain_hit_at_1_strict_order": 0.095,
+        "full_chain_hit_at_5": 0.26,
+        "given_video_full_chain_hit_at_1": 0.26,
+        "per_event_tiou_05_rate": 0.500575,
+        "e2e_mean_tiou": 0.476034
+      },
+      "latency_ms": {
+        "p50": 1368.28,
+        "p95": 2437.29,
+        "p99": 3426.62
+      },
+      "peak_vram_mib": {
+        "allocated": 488.06,
+        "reserved": 546.0
+      },
+      "hardware": {
+        "os": "Windows-11-10.0.26300-SP0",
+        "python": "3.12.10",
+        "torch": "2.14.1+cu126",
+        "cpu": "AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD",
+        "ram_total_gib": 31.42,
+        "gpu": "NVIDIA GeForce RTX 3060 Laptop GPU",
+        "vram_total_mib": 6143.5
+      }
+    }
+  }
+}

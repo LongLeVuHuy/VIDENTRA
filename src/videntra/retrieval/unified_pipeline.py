@@ -113,443 +113,66 @@ from videntra.ranking.features import (
 )
 from videntra.ranking.learned_ranker import DEFAULT_LTR_MODEL_PATH, LearnedRankerLTR
 from videntra.ranking.vlm_reranker import Qwen25VLReranker
+from videntra.retrieval.diagnostics_support import (
+    build_degraded_diagnostics,
+    check_ablation_flag,
+    extract_tensor_features,
+    infer_video_dataset_family,
+    table_columns as _table_columns,
+)
+from videntra.retrieval.lexical_evidence import (
+    collect_moment_evidence as _collect_moment_evidence_impl,
+    query_lexical_candidates_for_lean as _query_lexical_candidates_for_lean_impl,
+)
+from videntra.retrieval.query_understanding import (
+    DOMAIN_LEXICAL_SYNONYMS,
+    _COCO_VOCAB_WORDS,
+    _COMMON_INITIAL_OPENERS,
+    _HUMAN_SUBJECT_LOW_WORDS,
+    _MID_SENTENCE_COMMON_WORDS,
+    _SPEECH_ONLY_CUE_WORDS,
+    _VALID_COCO_CLASSES,
+    _VISUAL_ONLY_CUE_WORDS,
+    analyze_query_lexical_tokens,
+    apply_domain_synonyms as _apply_domain_synonyms,
+    build_routed_fts5_queries as _build_routed_fts5_queries,
+    classify_modality_intent,
+    extract_event_chain_from_plan,
+    filter_fts5_cue_tokens as _filter_fts5_cue_tokens,
+    generate_morphological_stems as _generate_morphological_stems,
+    is_common_sentence_initial_word as _is_common_sentence_initial_word,
+    normalize_temporal_operator,
+    prepare_fts5_query_and_tokens_text,
+)
+from videntra.fusion.candidate_fusion import (
+    cluster_multimodal_candidates,
+    fuse_lexical_visual_clusters,
+)
+from videntra.pipelines.lean_cascade import run_lean_vpg_cascade
+from videntra.pipelines.lexical_stage import run_lexical_stage
+from videntra.pipelines.localization_finalize_stage import refine_and_finalize_moments
+from videntra.pipelines.query_stage import (
+    analyze_query_stage,
+    apply_relation_rerank,
+    execute_fast_search,
+)
+from videntra.pipelines.rerank_stage import (
+    build_stage6_candidates,
+    rerank_stage6_candidates,
+)
+from videntra.pipelines.visual_stage import run_visual_and_videoprism_stage
+from videntra.retrieval.result_assembly import (
+    build_ranked_videos,
+    compute_order_invariant_rrf,
+    fast_object_boost_from_summary as _fast_object_boost_from_summary,
+    resolve_moment_frame_indices as _resolve_moment_frame_indices,
+    select_best_scoring_keyframe as _select_best_scoring_keyframe,
+    unified_result_dict,
+)
 
 logger = logging.getLogger(__name__)
 _WORD_TOK_RE = re.compile(r"\b[a-z0-9à-ỹ]+\b")
 _LEX_TOK_RE = re.compile(r"[a-z0-9à-ỹ]{2,}")
-
-
-def infer_video_dataset_family(video_id: str, file_path: str | None = None) -> str:
-    """Infer dataset family ('msrvtt', 'avc', 'qvhighlights', 'activitynet', 'youcook2', or 'other')."""
-    vid = str(video_id or "").strip()
-    fpath = str(file_path or "").lower()
-    low_vid = vid.lower()
-    if re.match(r"^video\d+$", low_vid) or "msrvtt" in fpath:
-        return "msrvtt"
-    if re.match(r"^l\d+_v\d+", low_vid) or "/avc/" in fpath or "\\avc\\" in fpath:
-        return "avc"
-    if re.search(r"_\d+(?:\.\d+)?_\d+(?:\.\d+)?$", vid) or "qvhighlights" in fpath:
-        return "qvhighlights"
-    if "activitynet" in fpath:
-        return "activitynet"
-    if "youcook2" in fpath:
-        return "youcook2"
-    return "other"
-
-
-def _table_columns(cursor: sqlite3.Cursor, table_name: str) -> set[str]:
-    """Inspect SQLite table schema safely; return empty set if table is absent."""
-    try:
-        rows = cursor.execute(f"PRAGMA table_info({table_name});").fetchall()
-        return {str(row[1]) for row in rows}
-    except sqlite3.Error:
-        return set()
-
-
-def extract_tensor_features(out: Any) -> torch.Tensor:
-    """Extract pooled representation from Hugging Face model output."""
-    if hasattr(out, "pooler_output") and out.pooler_output is not None:
-        return out.pooler_output
-    if hasattr(out, "last_hidden_state"):
-        return out.last_hidden_state[:, 0, :]
-    if isinstance(out, (list, tuple)):
-        return out[0]
-    return out
-
-
-def unified_result_dict(
-    moment: RankedMoment,
-    snapshot_id: str,
-    *,
-    video_duration_seconds: float | None = None,
-) -> dict[str, Any]:
-    """Serialize without inventing ledger, model or snapshot provenance."""
-    result = moment.to_result_dict()
-    result["source_video_id"] = None
-    if video_duration_seconds is not None and video_duration_seconds > 0.0:
-        result["video_duration_seconds"] = round(float(video_duration_seconds), 3)
-    result["timing_metadata"].update({"time_base": None, "timeline_revision": None,
-                                      "boundary_uncertainty_seconds": None})
-    for evidence in result["evidence"]:
-        if evidence["original_decoded_frame_index"] != moment.representative_original_frame_index:
-            evidence["timestamp_us"] = None
-    result["provenance"] = {"synthetic": None, "index_snapshot": snapshot_id,
-                            "snapshot_verified": False, "model_manifest": None,
-                            "query_graph_version": None, "media_sha256": None, "run_id": None}
-    return result
-
-
-# Optional caller-supplied domain synonym table (empty by default; no dataset-specific shortcuts).
-DOMAIN_LEXICAL_SYNONYMS: dict[str, dict[str, Any]] = {}
-
-
-def _apply_domain_synonyms(
-    token: str,
-    cand_tokens: list[str],
-    high_spec_tokens: set[str],
-    low_spec_tokens: set[str],
-    proper_nouns_lower: set[str],
-    synonyms_map: Mapping[str, Mapping[str, Any]] | None = None,
-) -> None:
-    """Expand token using explicit config-driven synonyms_map when contextual preconditions hold."""
-    active_map = synonyms_map if synonyms_map is not None else DOMAIN_LEXICAL_SYNONYMS
-    spec = active_map.get(token)
-    if spec is None:
-        return
-    req_high = spec.get("required_high", ())
-    req_low = spec.get("required_low", ())
-    if req_high and not all(t in high_spec_tokens for t in req_high):
-        return
-    if req_low and not all(t in low_spec_tokens for t in req_low):
-        return
-    cand_tokens.extend(spec.get("fts_tokens", ()))
-    high_spec_tokens.update(spec.get("high_spec", ()))
-    proper_nouns_lower.update(spec.get("proper_nouns", ()))
-
-
-_SPEECH_ONLY_CUE_WORDS: frozenset[str] = frozenset({
-    "said", "says", "saying", "told", "tells", "speaking", "speaks",
-    "asked", "asks", "talking", "talks", "nói", "kể", "hỏi",
-})
-
-_VISUAL_ONLY_CUE_WORDS: frozenset[str] = frozenset({
-    "wearing", "wears", "holding", "holds", "standing", "sitting",
-    "looking", "showing", "shown", "written", "displayed",
-    "mặc", "cầm", "đứng", "ngồi", "hiển",
-})
-
-
-def _filter_fts5_cue_tokens(fts_query: str, cue_words: frozenset[str]) -> str:
-    """Remove modality-exclusive cue tokens from an FTS5 OR query."""
-    if not fts_query:
-        return ""
-    parts = [p.strip() for p in fts_query.split(" OR ") if p.strip()]
-    kept = []
-    for part in parts:
-        cleaned = part.strip('"').rstrip("*").lower()
-        if cleaned and cleaned not in cue_words:
-            kept.append(part)
-    return " OR ".join(kept)
-
-
-def _build_routed_fts5_queries(
-    base_fts: str,
-    routing_plan: ModalityRoutingPlan | None,
-) -> tuple[str, str]:
-    """Build channel-specific OCR and ASR FTS5 queries from ModalityRoutingPlan."""
-    if routing_plan is None or routing_plan.routing_mode != "llm_compact":
-        return base_fts, base_fts
-
-    orig_norm = routing_plan.original_query.strip().lower()
-    ocr_parts: list[str] = []
-    for phrase in routing_plan.ocr_phrases:
-        if phrase.strip().lower() == orig_norm:
-            continue
-        pq = build_fts5_query(phrase, enable_prefix=True)
-        if pq:
-            ocr_parts.append(pq)
-    filtered_ocr_base = _filter_fts5_cue_tokens(base_fts, _SPEECH_ONLY_CUE_WORDS)
-    if filtered_ocr_base:
-        ocr_parts.append(filtered_ocr_base)
-    fts_ocr = " OR ".join(dict.fromkeys(ocr_parts)) if ocr_parts else base_fts
-
-    asr_parts: list[str] = []
-    for phrase in routing_plan.asr_phrases:
-        if phrase.strip().lower() == orig_norm:
-            continue
-        pq = build_fts5_query(phrase, enable_prefix=True)
-        if pq:
-            asr_parts.append(pq)
-    filtered_asr_base = _filter_fts5_cue_tokens(base_fts, _VISUAL_ONLY_CUE_WORDS)
-    if filtered_asr_base:
-        asr_parts.append(filtered_asr_base)
-    fts_asr = " OR ".join(dict.fromkeys(asr_parts)) if asr_parts else base_fts
-
-    return fts_ocr, fts_asr
-
-
-def _resolve_moment_frame_indices(
-    kf_list: list[dict[str, Any]],
-    start_sec: float,
-    end_sec: float,
-    best_kf_pos: int,
-) -> tuple[int, int, int, tuple[int, ...]]:
-    """Resolve decoded source_frame_index values for start, end, representative, and evidence frames."""
-    if not kf_list:
-        return 0, 0, 0, ()
-    pos = max(0, min(int(best_kf_pos), len(kf_list) - 1))
-    raw_rep = kf_list[pos].get("source_frame_index")
-    rep_orig_idx = int(raw_rep) if raw_rep is not None else 0
-    in_win = [
-        k for k in kf_list
-        if start_sec <= float(k.get("pts_time", 0.0)) <= end_sec
-    ]
-    if not in_win:
-        in_win = [kf_list[pos]]
-    raw_start = in_win[0].get("source_frame_index")
-    raw_end = in_win[-1].get("source_frame_index")
-    start_orig_idx = int(raw_start) if raw_start is not None else rep_orig_idx
-    end_orig_idx = int(raw_end) if raw_end is not None else rep_orig_idx
-    evidence_indices = tuple(
-        int(k["source_frame_index"]) if k.get("source_frame_index") is not None else 0
-        for k in in_win[:5]
-    )
-    return start_orig_idx, end_orig_idx, rep_orig_idx, evidence_indices
-
-
-def _select_best_scoring_keyframe(
-    kf_list: Sequence[Mapping[str, Any]],
-    start_sec: float,
-    end_sec: float,
-    *,
-    mb_pts: np.ndarray | None = None,
-    mb_frame_scores: np.ndarray | None = None,
-    kf_matrix: np.ndarray | None = None,
-    query_vec_768: np.ndarray | None = None,
-) -> tuple[int, float, float]:
-    """Select the highest-scoring representative keyframe within [start_sec, end_sec]."""
-    if not kf_list:
-        return 0, 0.5 * (float(start_sec) + float(end_sec)), 0.0
-
-    win_indices = [
-        i for i, k in enumerate(kf_list)
-        if float(start_sec) - 1e-6 <= float(k.get("pts_time", 0.0)) <= float(end_sec) + 1e-6
-    ]
-    if not win_indices:
-        mid_t = 0.5 * (float(start_sec) + float(end_sec))
-        best_i = min(range(len(kf_list)), key=lambda i: abs(float(kf_list[i].get("pts_time", 0.0)) - mid_t))
-        win_indices = [best_i]
-
-    has_mb = (
-        mb_pts is not None
-        and mb_frame_scores is not None
-        and len(mb_pts) > 0
-        and len(mb_frame_scores) == len(mb_pts)
-    )
-    has_768 = (
-        kf_matrix is not None
-        and query_vec_768 is not None
-        and len(kf_matrix) == len(kf_list)
-        and query_vec_768.shape[-1] == kf_matrix.shape[-1]
-    )
-    sims_768 = (kf_matrix @ query_vec_768) if has_768 else None  # type: ignore[operator]
-
-    if not has_mb and sims_768 is None:
-        mid_t = 0.5 * (float(start_sec) + float(end_sec))
-        best_i = min(win_indices, key=lambda i: abs(float(kf_list[i].get("pts_time", 0.0)) - mid_t))
-        return best_i, float(kf_list[best_i].get("pts_time", mid_t)), 0.0
-
-    best_i = win_indices[0]
-    best_sc = -1e18
-    for idx in win_indices:
-        pts_k = float(kf_list[idx].get("pts_time", 0.0))
-        sc = 0.0
-        if has_mb:
-            nearest_mb = int(np.argmin(np.abs(mb_pts - pts_k)))  # type: ignore[operator]
-            sc += float(mb_frame_scores[nearest_mb])  # type: ignore[index]
-        if sims_768 is not None:
-            sc += 0.35 * float(sims_768[idx]) if has_mb else float(sims_768[idx])
-        if sc > best_sc:
-            best_sc = sc
-            best_i = idx
-    return best_i, float(kf_list[best_i].get("pts_time", 0.0)), float(best_sc)
-
-_MID_SENTENCE_COMMON_WORDS: frozenset[str] = frozenset({
-    "a", "an", "the", "two", "three", "four", "five", "one", "several", "multiple", "some",
-    "woman", "women", "man", "men", "girl", "girls", "boy", "boys", "person", "people",
-    "kid", "kids", "child", "children", "close", "view", "clip", "video", "young", "old",
-    "group", "someone", "somebody", "something", "asian", "indian", "american", "black", "white",
-    "smiling", "standing", "sitting", "walking", "talking", "eating", "cooking", "playing",
-    "daily", "show", "night", "news", "late", "live", "today", "world", "morning", "evening",
-    "chef", "doctor", "teacher", "student", "officer", "player", "driver", "singer", "speaker",
-})
-
-_COMMON_INITIAL_OPENERS: frozenset[str] = _MID_SENTENCE_COMMON_WORDS | frozenset({
-    "six", "seven", "eight", "nine", "ten", "many", "various", "different", "other", "another",
-    "baby", "toddler", "infant", "teen", "teenager", "couple", "family", "crowd", "audience",
-    "team", "players", "athletes", "students", "clips", "videos", "footage", "scene", "scenes",
-    "movie", "film", "trailer", "commercial", "advertisement", "cartoon", "animation", "animated",
-    "documentary", "tutorial", "review", "interview", "highlight", "highlights", "gameplay",
-    "older", "elderly", "little", "small", "large", "big", "tiny", "huge", "female", "male",
-    "red", "blue", "green", "yellow", "running", "singing", "dancing", "driving", "riding",
-    "baking", "drawing", "music", "song", "sports", "basketball", "soccer", "football",
-    "baseball", "tennis", "golf", "hockey", "boxing", "wrestling", "recipe", "kitchen",
-    "police", "soldiers", "animals", "birds", "fish", "horse", "horses", "dogs", "cats",
-    "cars", "planes", "trains", "bikes",
-})
-
-_HUMAN_SUBJECT_LOW_WORDS: frozenset[str] = frozenset({
-    "man", "men", "woman", "women", "girl", "girls", "boy", "boys",
-    "person", "people", "kid", "kids", "child", "children", "guy", "guys",
-    "baby", "someone", "somebody", "crowd", "audience", "group", "family",
-})
-
-_COCO_VOCAB_WORDS: frozenset[str] = frozenset(
-    set(COCO_SYNONYM_MAP.keys()) | set(COCO_SYNONYM_MAP.values())
-)
-_VALID_COCO_CLASSES: frozenset[str] = frozenset(COCO_SYNONYM_MAP.values())
-
-
-def _is_common_sentence_initial_word(w_lower: str) -> bool:
-    """Return True when a sentence-initial capitalized word is likely a common English opener."""
-    if w_lower in _COMMON_INITIAL_OPENERS or w_lower in GENERIC_VISUAL_WORDS or w_lower in _COCO_VOCAB_WORDS:
-        return True
-    if len(w_lower) >= 5 and w_lower.endswith(("ing", "ed", "ly")):
-        return True
-    if len(w_lower) >= 4 and w_lower.endswith("s"):
-        singular = w_lower[:-1]
-        if singular in _COMMON_INITIAL_OPENERS or singular in GENERIC_VISUAL_WORDS or singular in _COCO_VOCAB_WORDS:
-            return True
-    return False
-
-
-def _generate_morphological_stems(token: str) -> list[str]:
-    """Generate conservative English root stems for long content tokens (len >= 8) to avoid over-stemming."""
-    t = token.lower().strip()
-    if len(t) < 8 or not t.isalpha() or t in GENERIC_VISUAL_WORDS:
-        return []
-
-    stems: list[str] = []
-    if t.endswith("ologists") and len(t) >= 10:
-        root = t[:-4]
-        stems.append(root)  # e.g. phrenologists -> phrenolog
-        if root.startswith("ph") and len(root) >= 6:
-            stems.append(f"f{root[2:]}")  # OCR/ASR phonetic ph->f variant (e.g. frenolog)
-    elif t.endswith("ologist") and len(t) >= 9:
-        root = t[:-3]
-        stems.append(root)
-        if root.startswith("ph") and len(root) >= 6:
-            stems.append(f"f{root[2:]}")
-    elif t.endswith("ing"):
-        base = t[:-3]
-        stems.append(base)  # e.g. checking -> check, building -> build, teaching -> teach
-        if len(base) >= 4 and base[-1] == base[-2]:
-            stems.append(base[:-1])
-
-    seen: set[str] = set()
-    clean_stems: list[str] = []
-    for s in stems:
-        if len(s) >= 4 and s != t and s not in ALL_STOPWORDS and s not in GENERIC_VISUAL_WORDS and s not in seen:
-            seen.add(s)
-            clean_stems.append(s)
-    return clean_stems
-
-
-def analyze_query_lexical_tokens(raw_query: str) -> tuple[list[str], set[str], set[str], set[str]]:
-    """Extracts quoted phrases, proper nouns, and partitions query tokens into high-spec and low-spec."""
-    quoted_phrases = re.findall(r'["\']([^"\']+)["\']', raw_query)
-
-    clean_text = split_compound_tokens(raw_query)
-    tokens = re.findall(r'\b[a-z0-9à-ỹ]+\b', clean_text.lower())
-
-    raw_words = re.findall(r'\b[A-Za-z0-9à-ỹÀ-Ỹ]+\b', raw_query)
-    words_in_q = clean_text.strip().split()
-    first_word_clean = words_in_q[0].lower() if words_in_q else ""
-
-    proper_nouns: set[str] = set()
-    for idx, w in enumerate(raw_words):
-        w_lower = w.lower()
-        if w_lower in ALL_STOPWORDS or len(w_lower) <= 1:
-            continue
-        if not w[0].isupper():
-            continue
-        next_is_cap = (
-            idx + 1 < len(raw_words)
-            and raw_words[idx + 1][0].isupper()
-            and raw_words[idx + 1].lower() not in ALL_STOPWORDS
-            and not _is_common_sentence_initial_word(raw_words[idx + 1].lower())
-        )
-        if idx == 0 or w_lower == first_word_clean:
-            if (w.isupper() and len(w) >= 2) or next_is_cap or not _is_common_sentence_initial_word(w_lower):
-                proper_nouns.add(w)
-        else:
-            if w_lower not in GENERIC_VISUAL_WORDS and w_lower not in _MID_SENTENCE_COMMON_WORDS:
-                proper_nouns.add(w)
-
-    high_spec_tokens: set[str] = set()
-    low_spec_tokens: set[str] = set()
-
-    for t in tokens:
-        if t in ALL_STOPWORDS or len(t) <= 1:
-            continue
-        if t in GENERIC_VISUAL_WORDS:
-            low_spec_tokens.add(t)
-        else:
-            high_spec_tokens.add(t)
-
-    for pn in proper_nouns:
-        pn_lower = pn.lower()
-        if pn_lower not in ALL_STOPWORDS and len(pn_lower) > 1:
-            low_spec_tokens.discard(pn_lower)
-            high_spec_tokens.add(pn_lower)
-
-    for qp in quoted_phrases:
-        qp_tokens = re.findall(r'\b[a-z0-9à-ỹ]+\b', split_compound_tokens(qp).lower())
-        for qt in qp_tokens:
-            if qt not in ALL_STOPWORDS and len(qt) > 1:
-                low_spec_tokens.discard(qt)
-                high_spec_tokens.add(qt)
-
-    proper_nouns_lower = {pn.lower() for pn in proper_nouns if len(pn) > 1 and pn.lower() not in ALL_STOPWORDS}
-    return quoted_phrases, high_spec_tokens, low_spec_tokens, proper_nouns_lower
-
-
-def compute_order_invariant_rrf(rrf_list: list[float]) -> float:
-    """Computes order-invariant RRF fusion score: r_1 + 0.35 * sum(r_j for j in 2..min(M,3)) (B3)."""
-    if not rrf_list:
-        return 0.0
-    sorted_r = sorted(rrf_list, reverse=True)
-    r1 = sorted_r[0]
-    tail_sum = sum(sorted_r[1:min(len(sorted_r), 3)])
-    return float(r1 + 0.35 * tail_sum)
-
-
-def _fast_object_boost_from_summary(
-    object_requirements: Sequence[dict[str, Any]],
-    summary_dict: dict[str, tuple[float, int]],
-    base_match_boost: float = 0.15,
-    cardinality_boost: float = 0.10,
-    no_object_penalty: float = 0.10,
-    *,
-    detector_ran: bool = True,
-) -> float:
-    """O(1) per-requirement calculation identical to compute_object_verification_boost using pre-grouped summary."""
-    if not object_requirements:
-        return 0.0
-    if not summary_dict:
-        if not detector_ran:
-            return 0.0
-        only_person = all(
-            (r.get("canonical_class") or COCO_SYNONYM_MAP.get(str(r.get("class_name", "")).lower(), str(r.get("class_name", "")).lower())) == "person"
-            for r in object_requirements
-        )
-        return -0.02 if only_person else -float(no_object_penalty)
-
-    total_boost = 0.0
-    has_any_target_match = False
-    for req in object_requirements:
-        canonical_class = req.get("canonical_class") or COCO_SYNONYM_MAP.get(str(req.get("class_name", "")).lower(), str(req.get("class_name", "")).lower())
-        entry = summary_dict.get(canonical_class)
-        if entry is not None:
-            has_any_target_match = True
-            best_conf, max_frame_count = entry
-            req_count = int(req.get("cardinality", req.get("count", 1)))
-            is_satisfied = max_frame_count >= req_count
-            if canonical_class == "person":
-                match_boost = 0.04 * best_conf
-                card_boost = (0.14 if req_count >= 2 else 0.02) if is_satisfied else (-0.04 if req_count >= 2 else 0.0)
-            else:
-                match_boost = base_match_boost * best_conf
-                card_boost = cardinality_boost if is_satisfied else 0.0
-            total_boost += (match_boost + card_boost)
-
-    if not has_any_target_match:
-        only_person = all(
-            (r.get("canonical_class") or COCO_SYNONYM_MAP.get(str(r.get("class_name", "")).lower(), str(r.get("class_name", "")).lower())) == "person"
-            for r in object_requirements
-        )
-        return -0.02 if only_person else -float(no_object_penalty)
-    return float(round(total_boost, 4))
 
 
 class TextEmbeddingDiskCache:
@@ -601,6 +224,125 @@ class TextEmbeddingDiskCache:
 
     def __len__(self) -> int:
         return len(self._memory_cache)
+
+
+def canonicalize_captured_frame_ledger(
+    entry: Mapping[str, Any],
+    *,
+    frame_ordinals: Sequence[int] | np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Map padded grid signals onto unique decoded presentation-order frames without FPS interpolation.
+
+    For short videos where `unique_frames < grid_len` (e.g. 15->48 or 78->128), consecutive slots
+    repeat the same decoded frame ordinal and `pts_sec = PTS * time_base`. This builds an explicit
+    `valid_frame_mask` selecting the first occurrence of each strictly advancing decoded frame and
+    pools boundary probability mass (`p_start_global`, `p_end_global`) onto those unique frames.
+    """
+    out = dict(entry)
+    ts_raw = np.asarray(entry.get("timestamps_sec", ()), dtype=np.float64)
+    m_raw = int(ts_raw.shape[0]) if ts_raw.ndim == 1 else 0
+    if m_raw == 0:
+        out["valid_frame_mask"] = np.zeros((0,), dtype=bool)
+        out["raw_grid_len"] = 0
+        out["unique_frame_count"] = 0
+        out["duplicate_pts_pairs_masked"] = 0
+        return out
+
+    ords_src = frame_ordinals if frame_ordinals is not None else entry.get("frame_ordinals")
+    ords_raw: np.ndarray | None = None
+    if ords_src is not None:
+        ords_cand = np.asarray(ords_src, dtype=np.int64)
+        if ords_cand.ndim == 1 and ords_cand.shape[0] == m_raw:
+            ords_raw = ords_cand
+
+    valid_mask = np.zeros((m_raw,), dtype=bool)
+    slot_to_u = np.zeros((m_raw,), dtype=np.int64)
+    last_valid_idx = -1
+    u_idx = -1
+    for i in range(m_raw):
+        t_i = float(ts_raw[i])
+        if not math.isfinite(t_i):
+            slot_to_u[i] = max(0, u_idx)
+            continue
+        ord_ok = True
+        if ords_raw is not None:
+            o_i = int(ords_raw[i])
+            ord_ok = (o_i >= 0) and (last_valid_idx < 0 or o_i > int(ords_raw[last_valid_idx]))
+        pts_ok = (last_valid_idx < 0) or (t_i > float(ts_raw[last_valid_idx]))
+        if ord_ok and pts_ok:
+            valid_mask[i] = True
+            u_idx += 1
+            last_valid_idx = i
+        slot_to_u[i] = max(0, u_idx)
+
+    u_count = int(np.sum(valid_mask))
+    out["valid_frame_mask"] = valid_mask
+    out["raw_grid_len"] = m_raw
+    out["unique_frame_count"] = u_count
+    out["duplicate_pts_pairs_masked"] = max(0, m_raw - u_count)
+
+    if u_count == 0:
+        return out
+    if u_count == m_raw:
+        out["timestamps_sec"] = ts_raw
+        if ords_raw is not None:
+            out["frame_ordinals"] = ords_raw
+        return out
+
+    out["timestamps_sec"] = ts_raw[valid_mask]
+    if ords_raw is not None:
+        out["frame_ordinals"] = ords_raw[valid_mask]
+
+    def _slice_valid_2d(val: Any) -> Any:
+        if val is None:
+            return None
+        arr = np.asarray(val)
+        if arr.ndim == 2 and arr.shape[1] == m_raw:
+            return arr[:, valid_mask]
+        return val
+
+    def _pool_prob_2d(val: Any) -> Any:
+        if val is None:
+            return None
+        arr = np.asarray(val, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != m_raw:
+            return val
+        pooled = np.zeros((arr.shape[0], u_count), dtype=np.float64)
+        for k_row in range(arr.shape[0]):
+            np.add.at(pooled[k_row], slot_to_u, arr[k_row])
+        row_sums = pooled.sum(axis=1, keepdims=True)
+        valid_rows = row_sums[:, 0] > 1e-12
+        if np.any(valid_rows):
+            pooled[valid_rows] /= row_sums[valid_rows]
+        return pooled
+
+    def _mean_2d(val: Any) -> Any:
+        if val is None:
+            return None
+        arr = np.asarray(val, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != m_raw:
+            return val
+        sums = np.zeros((arr.shape[0], u_count), dtype=np.float64)
+        cnts = np.bincount(slot_to_u, minlength=u_count).astype(np.float64)
+        for k_row in range(arr.shape[0]):
+            np.add.at(sums[k_row], slot_to_u, arr[k_row])
+        return sums / np.maximum(1.0, cnts)[None, :]
+
+    if "dense_curve" in out:
+        out["dense_curve"] = _slice_valid_2d(out["dense_curve"])
+    if isinstance(out.get("bb_curves"), Mapping):
+        out["bb_curves"] = {b: _slice_valid_2d(mat) for b, mat in out["bb_curves"].items()}
+    if out.get("frame_embeddings") is not None:
+        fe_arr = np.asarray(out["frame_embeddings"])
+        if fe_arr.ndim == 2 and fe_arr.shape[0] == m_raw:
+            out["frame_embeddings"] = fe_arr[valid_mask]
+    if "inside_probs" in out:
+        out["inside_probs"] = _mean_2d(out["inside_probs"])
+    if "p_start_global" in out:
+        out["p_start_global"] = _pool_prob_2d(out["p_start_global"])
+    if "p_end_global" in out:
+        out["p_end_global"] = _pool_prob_2d(out["p_end_global"])
+    return out
 
 
 class UnifiedMultimodalSearchPipeline:
@@ -717,6 +459,14 @@ class UnifiedMultimodalSearchPipeline:
         fast_reranker_mode: str = "lgbm_lambdarank",
         fast_reranker_dir: Path | str | None = None,
         query_bank_path: Path | str | None = None,
+        enable_train_only_hubcal: bool = False,
+        hubcal_stats_path: Path | str | None = None,
+        hubcal_alpha: float = 0.5,
+        selective_reloc_config: Mapping[str, Any] | None = None,
+        defer_768_encode_mode: str = "deferred",
+        capture_vpg_signals: bool = False,
+        vprg_ground_top_k: bool = False,
+        evidence_calibrator: Mapping[str, Any] | None = None,
     ):
         self.db_path = resolve_env_db_path(db_path)
         self.faiss_path = resolve_env_faiss_path(faiss_path)
@@ -846,6 +596,10 @@ class UnifiedMultimodalSearchPipeline:
         self._initial_detector_covered_videos: set[str] | None = (
             {str(v) for v in detector_covered_videos} if detector_covered_videos is not None else None
         )
+        d768_mode = str(defer_768_encode_mode or "deferred").strip().lower()
+        if d768_mode not in ("deferred", "always", "conditional_fallback"):
+            raise ValueError(f"Unsupported defer_768_encode_mode={defer_768_encode_mode!r}; expected 'deferred', 'always', or 'conditional_fallback'")
+        self.defer_768_encode_mode = d768_mode
         self.detector_covered_videos: set[str] = (
             set(self._initial_detector_covered_videos)
             if self._initial_detector_covered_videos is not None
@@ -1015,6 +769,23 @@ class UnifiedMultimodalSearchPipeline:
             if query_bank_path is not None
             else Path("work/activitynet_videocomp_20261124/query_bank_train_clean.npz")
         )
+        if not (0.0 <= float(hubcal_alpha) <= 1.0):
+            raise ValueError(f"hubcal_alpha must be in [0.0, 1.0], got {hubcal_alpha!r}")
+        self.enable_train_only_hubcal: bool = bool(enable_train_only_hubcal)
+        self.hubcal_stats_path: Path | None = Path(hubcal_stats_path) if hubcal_stats_path is not None else None
+        self.hubcal_alpha: float = float(hubcal_alpha)
+        self._hubcal_cache: dict[tuple[Any, ...], dict[str, tuple[np.ndarray, np.ndarray]] | None] = {}
+        self.selective_reloc_config: dict[str, Any] | None = (
+            dict(selective_reloc_config) if selective_reloc_config else None
+        )
+        self.capture_vpg_signals: bool = bool(capture_vpg_signals)
+        self._capture_reloc_inputs: bool = bool(capture_vpg_signals)
+        self.vprg_ground_top_k: bool = bool(vprg_ground_top_k)
+        self.evidence_calibrator: dict[str, Any] | None = (
+            dict(evidence_calibrator) if evidence_calibrator is not None else None
+        )
+        self._selective_u_est: Any | None = None
+        self._selective_c_scorer: Any | None = None
         self._fast_reranker: Any | None = None
         self._fast_reranker_attempted: bool = False
         self._last_rf_state: dict[str, Any] | None = None
@@ -1444,93 +1215,8 @@ class UnifiedMultimodalSearchPipeline:
 
     def prepare_fts5_query_and_tokens(self, query: str) -> tuple[str, list[str], set[str], set[str], set[str]]:
         """B7: Generates specificity-sorted FTS5 query capped at 14 tokens."""
-        quoted_phrases, high_spec_tokens, low_spec_tokens, proper_nouns_lower = analyze_query_lexical_tokens(query)
-        base_fts = build_fts5_query(query, enable_prefix=True)
-
-        cand_tokens: list[str] = []
-        stem_tokens: list[str] = []
-
-        # 1. Quoted phrase tokens
-        for qp in quoted_phrases:
-            for w in re.findall(r'\b[a-zA-Z0-9à-ỹÀ-Ỹ]+\b', qp):
-                w_l = w.lower()
-                if w_l not in ALL_STOPWORDS and len(w_l) >= 3:
-                    cand_tokens.append(f'"{w}"')
-                    if len(w_l) >= 5:
-                        cand_tokens.append(f'{w_l}*')
-
-        # 2. Proper nouns and explicit config-driven synonyms
         syn_map = getattr(self, "domain_synonyms", DOMAIN_LEXICAL_SYNONYMS)
-        for pn in list(proper_nouns_lower):
-            if pn not in ALL_STOPWORDS and len(pn) >= 3:
-                cand_tokens.append(f'"{pn}"')
-                if len(pn) >= 5:
-                    cand_tokens.append(f'{pn}*')
-                _apply_domain_synonyms(
-                    pn,
-                    cand_tokens,
-                    high_spec_tokens,
-                    low_spec_tokens,
-                    proper_nouns_lower,
-                    synonyms_map=syn_map,
-                )
-
-        # 3. High-specificity tokens (sorted descending by length)
-        sorted_high = sorted(high_spec_tokens, key=lambda t: len(t), reverse=True)
-        for ht in list(sorted_high):
-            if ht not in proper_nouns_lower and len(ht) >= 3:
-                cand_tokens.append(f'"{ht}"')
-                if len(ht) >= 5:
-                    cand_tokens.append(f'{ht}*')
-                _apply_domain_synonyms(
-                    ht,
-                    cand_tokens,
-                    high_spec_tokens,
-                    low_spec_tokens,
-                    proper_nouns_lower,
-                    synonyms_map=syn_map,
-                )
-            if ht.isalpha() and len(ht) >= 8 and ht not in ALL_STOPWORDS:
-                for st in _generate_morphological_stems(ht):
-                    if len(stem_tokens) >= 2:
-                        break
-                    if len(st) >= 5:
-                        stem_tokens.append(f"{st}*")
-
-        # 4. General adjacent-bigram OCR compound joins (resilient to missing-space captions like "lateshow")
-        ordered_words = re.findall(r'\b[a-z0-9à-ỹ]+\b', split_compound_tokens(query).lower())
-        compound_tokens: list[str] = []
-        for w1, w2 in zip(ordered_words, ordered_words[1:]):
-            if (
-                len(w1) >= 3
-                and len(w2) >= 3
-                and w1 not in ALL_STOPWORDS
-                and w2 not in ALL_STOPWORDS
-                and (w1 in high_spec_tokens or w2 in high_spec_tokens)
-            ):
-                joined = f"{w1}{w2}"
-                if len(joined) >= 6:
-                    compound_tokens.append(f'"{joined}"')
-                    if len(compound_tokens) >= 2:
-                        break
-
-        # 5. Low-specificity tokens
-        low_tokens: list[str] = [
-            f'{lt}*'
-            for lt in low_spec_tokens
-            if lt not in ALL_STOPWORDS and len(lt) >= 4
-        ]
-
-        # Preserve all primary tokens without premature slicing; bounded stems, low-spec, compounds follow
-        dedup_tokens = list(dict.fromkeys(cand_tokens + stem_tokens[:2] + low_tokens + compound_tokens[:2]))
-        selected_tokens = dedup_tokens[:14]
-
-        if selected_tokens:
-            fts_query = " OR ".join(selected_tokens)
-        else:
-            fts_query = base_fts
-
-        return fts_query, quoted_phrases, high_spec_tokens, low_spec_tokens, proper_nouns_lower
+        return prepare_fts5_query_and_tokens_text(query, synonyms_map=syn_map)
 
     def _compute_video_visual_curve(
         self,
@@ -1683,41 +1369,12 @@ class UnifiedMultimodalSearchPipeline:
             lock_wait_ms = round((t_lock_acq - t_wait0) * 1000.0, 2)
             self.last_timings = {}
             self.last_diagnostics = {}
+            self._last_evidence_pool = {}
             moments = self.search(**kwargs)
             verify_start = time.perf_counter()
             relation_assessments = self._verify_relations(kwargs["query"], moments) if verify_relations else []
             if verify_relations and rerank_with_relations and len(moments) == len(relation_assessments) and moments:
-                scored_pairs: list[tuple[float, RankedMoment, dict[str, Any]]] = []
-                for m, assess in zip(moments, relation_assessments):
-                    base_score = float(m.ranking_score)
-                    status = assess["status"]
-                    struct_score = float(assess.get("structural_score", 0.0))
-                    if status == "contradicted":
-                        adj = max(0.0001, base_score * 0.15)
-                    elif status == "unknown":
-                        adj = base_score
-                    else:
-                        adj = base_score + 0.08 * struct_score
-                    updated_m = RankedMoment(
-                        moment_id=m.moment_id,
-                        video_id=m.video_id,
-                        moment_start_seconds=m.moment_start_seconds,
-                        moment_end_seconds=m.moment_end_seconds,
-                        start_original_frame_index=m.start_original_frame_index,
-                        end_original_frame_index=m.end_original_frame_index,
-                        representative_original_frame_index=m.representative_original_frame_index,
-                        representative_timestamp_seconds=m.representative_timestamp_seconds,
-                        ranking_score=round(adj, 5),
-                        score_type="relation_aware_ranking" if status != "unknown" else m.score_type,
-                        match_status=status if status != "unknown" else m.match_status,
-                        evidence_frame_indices=m.evidence_frame_indices,
-                        unresolved_predicates=tuple(assess.get("unresolved_predicates", ())),
-                        structural_score=round(struct_score, 4),
-                    )
-                    scored_pairs.append((adj, updated_m, assess))
-                scored_pairs.sort(key=lambda pair: pair[0], reverse=True)
-                moments = [pair[1] for pair in scored_pairs]
-                relation_assessments = [pair[2] for pair in scored_pairs]
+                moments, relation_assessments = apply_relation_rerank(moments, relation_assessments)
             timings = dict(self.last_timings)
             if verify_relations:
                 timings["t_relation_ms"] = (time.perf_counter() - verify_start) * 1000.0
@@ -1744,6 +1401,7 @@ class UnifiedMultimodalSearchPipeline:
                 "ranked_videos": ranked_videos,
                 "timings": timings,
                 "diagnostics": diagnostics,
+                "evidence_pool": dict(getattr(self, "_last_evidence_pool", {}) or {}),
                 "query_graph": qg_obj.to_dict() if qg_obj is not None else None,
                 "parser_status": parser_status,
                 "relation_assessments": relation_assessments,
@@ -1837,45 +1495,18 @@ class UnifiedMultimodalSearchPipeline:
         }
 
     @staticmethod
+    @staticmethod
     def _build_ranked_videos(
         moments: Sequence[RankedMoment],
         candidate_moments: Sequence[RankedMoment] = (),
         top_k: int | None = None,
     ) -> list[RankedMoment]:
         """Deduplicate scored moments by video_id keeping each video's best score with stable tie-break."""
-        best_by_vid: dict[str, RankedMoment] = {}
-        for m in moments:
-            prev = best_by_vid.get(m.video_id)
-            if prev is None or float(m.ranking_score) > float(prev.ranking_score):
-                best_by_vid[m.video_id] = m
-        if candidate_moments and candidate_moments is not moments:
-            seen_in_primary = set(best_by_vid)
-            for m in candidate_moments:
-                if m.video_id in seen_in_primary:
-                    continue
-                prev = best_by_vid.get(m.video_id)
-                if prev is None or float(m.ranking_score) > float(prev.ranking_score):
-                    best_by_vid[m.video_id] = m
-        vals = best_by_vid.values()
-        if top_k is not None and 0 < top_k * 2 < len(best_by_vid):
-            return heapq.nsmallest(
-                top_k,
-                vals,
-                key=lambda m: (-float(m.ranking_score), str(m.video_id), float(m.moment_start_seconds)),
-            )
-        ranked = sorted(
-            vals,
-            key=lambda m: (-float(m.ranking_score), str(m.video_id), float(m.moment_start_seconds)),
-        )
-        return ranked[:top_k] if top_k is not None else ranked
+        return build_ranked_videos(moments, candidate_moments=candidate_moments, top_k=top_k)
 
     @staticmethod
     def _check_ablation_flag(enabled: bool, ablation_config: str, blocked: tuple[str, ...]) -> tuple[bool, str]:
-        if not enabled:
-            return False, "disabled_by_flag"
-        if ablation_config in blocked:
-            return False, f"ablation_{ablation_config}"
-        return True, "enabled"
+        return check_ablation_flag(enabled, ablation_config, blocked)
 
     def _is_spatial_patches_enabled(self, ablation_config: str) -> tuple[bool, str]:
         return self._check_ablation_flag(self.enable_spatial_patches, ablation_config, ("A0", "A1", "A2", "A3"))
@@ -1891,75 +1522,7 @@ class UnifiedMultimodalSearchPipeline:
 
     def _build_degraded_diagnostics(self, ablation_config: str) -> dict[str, dict[str, str]]:
         """Build structured channel -> {status, reason} diagnostics."""
-        degraded: dict[str, dict[str, str]] = {}
-        if ablation_config in ("A0", "A1", "A2"):
-            degraded["e5_text_index"] = {"status": "disabled_by_config", "reason": f"ablation_{ablation_config}"}
-            degraded["lexical_db"] = {"status": "disabled_by_config", "reason": f"ablation_{ablation_config}"}
-        else:
-            if "e5_text_index" in self._degraded_channels:
-                degraded["e5_text_index"] = {"status": "failed", "reason": self._degraded_channels["e5_text_index"]}
-            elif self.e5_text_index is not None:
-                degraded["e5_text_index"] = {"status": "ready", "reason": "loaded"}
-            else:
-                degraded["e5_text_index"] = {"status": "missing_artifact", "reason": "e5_text_index_not_loaded"}
-
-            if self.db_conn is not None:
-                degraded["lexical_db"] = {"status": "ready", "reason": "connected"}
-            else:
-                degraded["lexical_db"] = {"status": "missing_artifact", "reason": "db_conn_none"}
-
-        cap_dense_enabled, cap_dense_reason = self._is_vlm_caption_dense_enabled(ablation_config)
-        if not cap_dense_enabled:
-            degraded["e5_caption_index"] = {"status": "disabled_by_config", "reason": cap_dense_reason}
-        elif "e5_caption_index" in self._channel_mismatches:
-            degraded["e5_caption_index"] = {"status": "mismatch", "reason": self._channel_mismatches["e5_caption_index"]}
-        elif "e5_caption_index" in self._degraded_channels:
-            degraded["e5_caption_index"] = {"status": "failed", "reason": self._degraded_channels["e5_caption_index"]}
-        elif self.e5_caption_index is not None:
-            degraded["e5_caption_index"] = {"status": "ready", "reason": "loaded"}
-        else:
-            degraded["e5_caption_index"] = {"status": "missing_artifact", "reason": "e5_caption_index_not_loaded"}
-
-        cap_lex_enabled, cap_lex_reason = self._is_vlm_caption_lexical_enabled(ablation_config)
-        if not cap_lex_enabled:
-            degraded["vlm_caption_lexical"] = {"status": "disabled_by_config", "reason": cap_lex_reason}
-        elif self.has_vlm_caption_fts and self.db_conn is not None:
-            degraded["vlm_caption_lexical"] = {"status": "ready", "reason": "connected"}
-        else:
-            degraded["vlm_caption_lexical"] = {"status": "missing_artifact", "reason": "fts_vlm_caption_not_available"}
-
-        sp_enabled, sp_reason = self._is_spatial_patches_enabled(ablation_config)
-        if not sp_enabled:
-            degraded["spatial_patches"] = {"status": "disabled_by_config", "reason": sp_reason}
-        elif "spatial_patches" in self._channel_mismatches:
-            degraded["spatial_patches"] = {"status": "mismatch", "reason": self._channel_mismatches["spatial_patches"]}
-        elif "spatial_patches" in self._degraded_channels:
-            degraded["spatial_patches"] = {"status": "failed", "reason": self._degraded_channels["spatial_patches"]}
-        elif self.spatial_patches is not None:
-            degraded["spatial_patches"] = {"status": "ready", "reason": "loaded"}
-        else:
-            degraded["spatial_patches"] = {"status": "missing_artifact", "reason": "spatial_patches_not_loaded"}
-
-        tr_enabled, tr_reason = self._is_temporal_rerank_enabled(ablation_config)
-        if not tr_enabled:
-            degraded["temporal_rerank"] = {"status": "disabled_by_config", "reason": tr_reason}
-        elif (self.all_embeddings is not None and len(self.all_embeddings) > 0) or (
-            self.augmented_embeddings is not None and len(self.augmented_embeddings) > 0
-        ):
-            degraded["temporal_rerank"] = {
-                "status": "ready",
-                "reason": f"mode={self.temporal_rerank_mode},lambda={self.temporal_rerank_lambda}",
-            }
-        else:
-            degraded["temporal_rerank"] = {"status": "missing_artifact", "reason": "embeddings_not_loaded"}
-
-        for ch, reason in self._channel_mismatches.items():
-            if ch not in degraded:
-                degraded[ch] = {"status": "mismatch", "reason": str(reason)}
-        for ch, reason in self._degraded_channels.items():
-            if ch not in degraded:
-                degraded[ch] = {"status": "failed", "reason": str(reason)}
-        return degraded
+        return build_degraded_diagnostics(self, ablation_config)
 
     def _build_clause_multimodal_curves(
         self,
@@ -2426,6 +1989,7 @@ class UnifiedMultimodalSearchPipeline:
         active_backbones: Sequence[str] | None = None,
         seed_consensus_out: dict[str, np.ndarray] | None = None,
         extra_signals_out: dict[str, dict[str, float]] | None = None,
+        event_signals_out: dict[str, dict[str, np.ndarray]] | None = None,
     ) -> dict[str, EventChainLocalizationResult]:
         """Batch-localize multiple candidate videos in one GPU pass via `JointVPGTransformerGrounder`."""
         if not cvids or len(sub_clauses) < 1 or self.multibackbone_features_dir is None:
@@ -2491,6 +2055,7 @@ class UnifiedMultimodalSearchPipeline:
             return {}
 
         batch_cons_list = list(getattr(grounder, "last_batch_seed_consensus", []) or [])
+        batch_ev_sig_list = list(getattr(grounder, "last_batch_event_signals", []) or [])
         out_map: dict[str, EventChainLocalizationResult] = {}
         for idx_v, (cvid, m_len, d_tag, (res_mb, v_match, sp_align)) in enumerate(zip(valid_vids, m_counts, density_tags, batch_out)):
             out_map[cvid] = res_mb
@@ -2498,6 +2063,8 @@ class UnifiedMultimodalSearchPipeline:
                 vpg_signals_out[cvid] = (float(v_match), float(sp_align))
             if seed_consensus_out is not None and idx_v < len(batch_cons_list):
                 seed_consensus_out[cvid] = batch_cons_list[idx_v]
+            if event_signals_out is not None and idx_v < len(batch_ev_sig_list):
+                event_signals_out[cvid] = batch_ev_sig_list[idx_v]
             if extra_signals_out is not None and idx_v < len(extra_batch):
                 extra_signals_out[cvid] = dict(extra_batch[idx_v])
             tel_entry = {
@@ -2530,6 +2097,323 @@ class UnifiedMultimodalSearchPipeline:
                     "vpg_span_align": float(sp_align),
                 }
         return out_map
+
+    @staticmethod
+    def _select_matching_frame_data(
+        cvid: str,
+        event_sigs_map: Mapping[str, Mapping[str, np.ndarray]],
+        mb48: Mapping[str, Any],
+        mb128: Mapping[str, Any] | None,
+    ) -> Mapping[str, Any] | None:
+        """Select the 48f or 128f frame_data entry whose grid length matches `event_sigs_map[cvid]`."""
+        fd_128 = (
+            (mb128["frame_data"].get(f"full::{cvid}") or mb128["frame_data"].get(cvid))
+            if mb128 is not None
+            else None
+        )
+        fd_48 = mb48["frame_data"].get(f"full::{cvid}") or mb48["frame_data"].get(cvid)
+        ev_sig = event_sigs_map.get(cvid) or {}
+        ps = ev_sig.get("p_start_global")
+        if ps is not None and getattr(ps, "ndim", 0) >= 2:
+            sig_m = int(ps.shape[1])
+            if fd_128 is not None and len(fd_128.get("pts_sec", ())) == sig_m:
+                return fd_128
+            if fd_48 is not None and len(fd_48.get("pts_sec", ())) == sig_m:
+                return fd_48
+        return fd_128 if fd_128 is not None else fd_48
+
+    @staticmethod
+    def _build_reloc_payload_from_frame_data(
+        *,
+        fd: Mapping[str, Any],
+        chain: EventChainLocalizationResult,
+        ev_sig: Mapping[str, Any],
+        cl_embs_mb: Mapping[str, np.ndarray],
+        active_bbs: Sequence[str],
+        sub_clause_rels: Sequence[str],
+        duration_sec: float,
+    ) -> dict[str, Any] | None:
+        """Assemble and canonicalize a relocalization/capture payload onto unique decoded PTS ledger."""
+        ts = np.asarray(fd["pts_sec"], dtype=np.float64)
+        bb_curves: dict[str, np.ndarray] = {}
+        sim_sum = None
+        f_embs_used: dict[str, np.ndarray] = {}
+        for b in active_bbs:
+            if b in fd and b in cl_embs_mb:
+                fe = np.asarray(fd[b], dtype=np.float32)
+                f_embs_used[b] = fe
+                fe_n = fe / np.maximum(1e-6, np.linalg.norm(fe, axis=-1, keepdims=True))
+                ce_n = np.asarray(cl_embs_mb[b], dtype=np.float32)
+                ce_n = ce_n / np.maximum(1e-6, np.linalg.norm(ce_n, axis=-1, keepdims=True))
+                sb = (ce_n @ fe_n.T).astype(np.float64)
+                bb_curves[b] = sb
+                sim_sum = sb if sim_sum is None else (sim_sum + sb)
+        if sim_sum is None or not bb_curves:
+            return None
+        f_rep = f_embs_used["sig400"] if "sig400" in f_embs_used else next(iter(f_embs_used.values()))
+        raw_entry: dict[str, Any] = {
+            "base_spans": np.array([[sp.start_sec, sp.end_sec] for sp in chain.spans], dtype=np.float64),
+            "dense_curve": sim_sum / float(len(bb_curves)),
+            "bb_curves": bb_curves,
+            "frame_embeddings": f_rep,
+            "timestamps_sec": ts,
+            "duration_sec": float(duration_sec),
+            "relations_to_prev": list(sub_clause_rels),
+            "seed_spans": ev_sig.get("seed_spans"),
+            "p_start_global": ev_sig.get("p_start_global"),
+            "p_end_global": ev_sig.get("p_end_global"),
+            "inside_probs": ev_sig.get("inside_probs"),
+        }
+        return canonicalize_captured_frame_ledger(raw_entry, frame_ordinals=fd.get("ordinals"))
+
+    def _apply_selective_relocalization_to_chains(
+        self,
+        *,
+        vpg_chains: dict[str, EventChainLocalizationResult],
+        event_sigs_map: Mapping[str, Mapping[str, np.ndarray]],
+        vpg_signals: dict[str, tuple[float, float]],
+        cand_vids: Sequence[str],
+        sub_clauses: Sequence[str],
+        sub_clause_rels: Sequence[str],
+        cl_embs_mb: Mapping[str, np.ndarray],
+        active_bbs: Sequence[str],
+        mb48: Mapping[str, Any],
+        mb128: Mapping[str, Any] | None,
+    ) -> None:
+        """Apply opt-in Phase 4 Uncertainty-Guided Selective Re-localization to top-N chains."""
+        from videntra.localization.selective_relocalization import (
+            CandidateSpanQualityScorer,
+            EventUncertaintyEstimator,
+            selective_relocalize_chain,
+        )
+        from videntra.localization.vpg_transformer import JointVPGTransformerGrounder
+
+        cfg = self.selective_reloc_config or {}
+        top_n = max(1, int(cfg.get("top_n_videos", 5)))
+        mode = str(cfg.get("mode", "full_selective"))
+        u_mode = str(cfg.get("uncertainty_mode", "standardized_z"))
+        u_path = str(cfg.get("uncertainty_model_path") or "")
+        u_cal = dict(cfg.get("uncertainty_calibrator") or {})
+        u_sig = (u_mode, u_path, tuple(sorted((str(k), float(v)) if isinstance(v, (int, float)) else (str(k), str(v)) for k, v in u_cal.items())))
+        c_mode = str(cfg.get("scorer_mode", "training_free"))
+        c_path = str(cfg.get("candidate_model_path") or "")
+        c_schema = str(cfg.get("candidate_feature_schema", "legacy"))
+        c_sig = (c_mode, c_path, c_schema)
+        if self._selective_u_est is None or getattr(self, "_selective_u_sig", None) != u_sig:
+            self._selective_u_est = EventUncertaintyEstimator(
+                mode=u_mode,
+                booster_path=cfg.get("uncertainty_model_path"),
+                calibrator=cfg.get("uncertainty_calibrator"),
+            )
+            self._selective_u_sig = u_sig
+        if self._selective_c_scorer is None or getattr(self, "_selective_c_sig", None) != c_sig:
+            self._selective_c_scorer = CandidateSpanQualityScorer(
+                mode=c_mode,
+                booster_path=cfg.get("candidate_model_path"),
+                feature_schema=c_schema,
+            )
+            self._selective_c_sig = c_sig
+
+        use_ot_cands = bool(cfg.get("use_ot_candidates", False))
+        use_ot_feats = cfg.get("use_ot_features")
+        reloc_stats: dict[str, Any] = {
+            "videos_processed": 0,
+            "videos_relocated": 0,
+            "events_relocated": 0,
+            "videos_prediction_changed": 0,
+            "use_ot_candidates": use_ot_cands,
+            "use_ot_features": use_ot_feats,
+            "ot_flag_true_calls": 0,
+            "ot_generator_calls": 0,
+            "ot_unique_proposals_added": 0,
+            "ot_proposals_selected": 0,
+            "ot_videos_changed": 0,
+        }
+        for cvid in list(cand_vids)[:top_n]:
+            chain = vpg_chains.get(cvid)
+            if chain is None or not chain.spans:
+                continue
+            fd = self._select_matching_frame_data(cvid, event_sigs_map, mb48, mb128)
+            if fd is None or "pts_sec" not in fd:
+                continue
+            ts_raw = np.asarray(fd["pts_sec"], dtype=np.float64)
+            dur = float(self.video_durations.get(cvid, fd.get("duration", ts_raw[-1] if ts_raw.size else 60.0)))
+            ev_sig = event_sigs_map.get(cvid) or {}
+            payload = self._build_reloc_payload_from_frame_data(
+                fd=fd,
+                chain=chain,
+                ev_sig=ev_sig,
+                cl_embs_mb=cl_embs_mb,
+                active_bbs=active_bbs,
+                sub_clause_rels=sub_clause_rels,
+                duration_sec=dur,
+            )
+            if payload is None:
+                continue
+
+            if use_ot_cands:
+                reloc_stats["ot_flag_true_calls"] += 1
+            new_spans, meta = selective_relocalize_chain(
+                base_spans=payload["base_spans"],
+                dense_curve=payload["dense_curve"],
+                frame_embeddings=payload["frame_embeddings"],
+                timestamps_sec=payload["timestamps_sec"],
+                duration_sec=payload["duration_sec"],
+                relations_to_prev=payload["relations_to_prev"],
+                seed_spans=payload.get("seed_spans"),
+                p_start_global=payload.get("p_start_global"),
+                p_end_global=payload.get("p_end_global"),
+                inside_probs=payload.get("inside_probs"),
+                backbone_curves=payload.get("bb_curves"),
+                uncertainty_estimator=self._selective_u_est,
+                candidate_scorer=self._selective_c_scorer,
+                mode=mode,
+                max_events_to_refine=int(cfg.get("max_events_to_refine", 2)),
+                uncertainty_thresh=float(cfg.get("uncertainty_thresh", 0.35)),
+                delta_accept=float(cfg.get("delta_accept", 0.06)),
+                anchor_weight=float(cfg.get("anchor_weight", 0.20)),
+                use_chain_dp=bool(cfg.get("use_chain_dp", True)),
+                budget_strategy=str(cfg.get("budget_strategy", "fixed")),
+                budget_alpha=float(cfg.get("budget_alpha", 0.5)),
+                uncertainty_mass_target=float(cfg.get("uncertainty_mass_target", 1.5)),
+                strict_overlap_penalty=float(cfg.get("strict_overlap_penalty", 0.0)),
+                use_ot_candidates=use_ot_cands,
+                use_ot_features=use_ot_feats,
+            )
+            reloc_stats["videos_processed"] += 1
+            ot_tel = meta.get("ot_telemetry") or {}
+            reloc_stats["ot_generator_calls"] += int(ot_tel.get("ot_generator_calls", 0))
+            reloc_stats["ot_unique_proposals_added"] += int(ot_tel.get("ot_unique_proposals_added", 0))
+            reloc_stats["ot_proposals_selected"] += int(ot_tel.get("ot_proposals_selected", 0))
+            if ot_tel.get("ot_prediction_changed"):
+                reloc_stats["ot_videos_changed"] += 1
+            if meta.get("applied"):
+                reloc_stats["videos_relocated"] += 1
+                reloc_stats["videos_prediction_changed"] += 1
+                reloc_stats["events_relocated"] += int(meta.get("n_relocated", 0))
+                ts = np.asarray(payload["timestamps_sec"], dtype=np.float64)
+                f_ords = payload.get("frame_ordinals")
+                if f_ords is None:
+                    f_ords = fd.get("ordinals")
+                updated_objs = []
+                for idx_sp, sp_old in enumerate(chain.spans):
+                    ns = float(new_spans[idx_sp, 0])
+                    ne = float(new_spans[idx_sp, 1])
+                    mid = 0.5 * (ns + ne)
+                    a_idx = int(np.argmin(np.abs(ts - ns))) if ts.size else sp_old.anchor_index
+                    b_idx = int(np.argmin(np.abs(ts - ne))) if ts.size else sp_old.anchor_index
+                    anc_idx = int(np.argmin(np.abs(ts - mid))) if ts.size else sp_old.anchor_index
+                    b_idx = max(a_idx, b_idx)
+                    s_ord = int(f_ords[a_idx]) if (f_ords is not None and a_idx < len(f_ords)) else sp_old.start_frame_index
+                    e_ord = int(f_ords[b_idx]) if (f_ords is not None and b_idx < len(f_ords)) else sp_old.end_frame_index
+                    updated_objs.append(
+                        dataclass_replace(
+                            sp_old,
+                            start_sec=round(ns, 4),
+                            end_sec=round(ne, 4),
+                            anchor_index=anc_idx,
+                            anchor_sec=round(float(ts[anc_idx]) if ts.size else mid, 4),
+                            start_frame_index=s_ord,
+                            end_frame_index=e_ord,
+                        )
+                    )
+                vpg_chains[cvid] = dataclass_replace(
+                    chain,
+                    spans=tuple(updated_objs),
+                    overall_start_sec=min(s.start_sec for s in updated_objs),
+                    overall_end_sec=max(s.end_sec for s in updated_objs),
+                )
+                if cvid in vpg_signals:
+                    vmask = payload.get("valid_frame_mask")
+                    f_embs_valid = {
+                        b: (
+                            np.asarray(fd[b], dtype=np.float32)[vmask]
+                            if (vmask is not None and len(vmask) == len(fd[b]))
+                            else np.asarray(fd[b], dtype=np.float32)
+                        )
+                        for b in active_bbs
+                        if b in fd
+                    }
+                    sa_new = JointVPGTransformerGrounder._compute_span_align_score(
+                        ts,
+                        tuple(updated_objs),
+                        f_embs_valid,
+                        cl_embs_mb,
+                        tuple(active_bbs),
+                    )
+                    vpg_signals[cvid] = (vpg_signals[cvid][0], float(sa_new))
+        self._last_selective_reloc_stats = reloc_stats
+
+    def _ensure_hubcal_arrays_for_cache(
+        self,
+        cache: Mapping[str, Any],
+        eff_bbs: Sequence[str],
+    ) -> dict[str, tuple[np.ndarray, np.ndarray]] | None:
+        """Load & cache flat train-only frame hubness `(mu, sigma)` arrays aligned to `cache` rows."""
+        if not self.enable_train_only_hubcal:
+            return None
+        if self.hubcal_stats_path is None or not self.hubcal_stats_path.is_file():
+            self._degraded_channels["train_only_hubcal"] = f"missing_stats:{self.hubcal_stats_path}"
+            logger.warning("Train-only hubcal enabled but stats file is missing: %s (falling back to raw)", self.hubcal_stats_path)
+            return None
+
+        n_rows = int(cache[eff_bbs[0]].shape[0])
+        vids_sig = tuple(cache["vids"]) if len(cache["vids"]) <= 64 else (len(cache["vids"]), cache["vids"][0], cache["vids"][-1])
+        ckey = (str(self.hubcal_stats_path), n_rows, vids_sig, tuple(eff_bbs))
+        if ckey in self._hubcal_cache:
+            return self._hubcal_cache[ckey]
+
+        from videntra.retrieval.hubcal_alignment import load_per_backbone_hubness_stats
+
+        try:
+            stats_by_bb = load_per_backbone_hubness_stats(self.hubcal_stats_path)
+            with np.load(str(self.hubcal_stats_path), allow_pickle=False) as z:
+                saved_vids = [str(x) for x in z["video_ids"].tolist()] if "video_ids" in z.files else None
+            vid_to_row = {v: i for i, v in enumerate(saved_vids)} if saved_vids is not None else None
+            starts = cache["reduce_starts"]
+            ends = cache["vid_ends"]
+            aligned: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+            for b in eff_bbs:
+                st_b = stats_by_bb.get(b)
+                if st_b is None:
+                    raise KeyError(f"missing backbone {b} in {self.hubcal_stats_path}")
+                if st_b.mu.ndim == 1 and st_b.mu.shape[0] == n_rows:
+                    mu_flat = np.ascontiguousarray(st_b.mu, dtype=np.float32)
+                    sd_flat = np.ascontiguousarray(np.maximum(st_b.eps, st_b.sigma), dtype=np.float32)
+                elif st_b.mu.ndim == 2 and vid_to_row is not None:
+                    mu_flat = np.empty((n_rows,), dtype=np.float32)
+                    sd_flat = np.empty((n_rows,), dtype=np.float32)
+                    for cvid, s0, e0 in zip(cache["vids"], starts.tolist(), ends.tolist()):
+                        if cvid not in vid_to_row:
+                            raise KeyError(f"video_id {cvid} missing from hubcal stats")
+                        ri = vid_to_row[cvid]
+                        ln = int(e0 - s0)
+                        if ln > st_b.mu.shape[1]:
+                            raise ValueError(f"video {cvid} len {ln} > stats width {st_b.mu.shape[1]}")
+                        mu_flat[s0:e0] = st_b.mu[ri, :ln]
+                        sd_flat[s0:e0] = np.maximum(st_b.eps, st_b.sigma[ri, :ln])
+                elif st_b.mu.ndim == 2 and st_b.mu.size == n_rows:
+                    mu_flat = np.ascontiguousarray(st_b.mu.reshape(-1), dtype=np.float32)
+                    sd_flat = np.ascontiguousarray(np.maximum(st_b.eps, st_b.sigma.reshape(-1)), dtype=np.float32)
+                else:
+                    raise ValueError(f"hubcal shape mismatch for {b}: {st_b.mu.shape} vs n_rows={n_rows}")
+                if not (np.all(np.isfinite(mu_flat)) and np.all(np.isfinite(sd_flat))):
+                    raise ValueError(f"non-finite hubcal stats for {b}")
+                aligned[b] = (mu_flat, sd_flat)
+            self._hubcal_cache[ckey] = aligned
+            return aligned
+        except ValueError as exc:
+            if "Zero-leakage" in str(exc):
+                raise
+            self._degraded_channels["train_only_hubcal"] = str(exc)
+            logger.warning("Train-only hubcal alignment failed (%s); falling back to raw scores", exc)
+            self._hubcal_cache[ckey] = None
+            return None
+        except Exception as exc:
+            self._degraded_channels["train_only_hubcal"] = str(exc)
+            logger.warning("Train-only hubcal load failed (%s); falling back to raw scores", exc)
+            self._hubcal_cache[ckey] = None
+            return None
 
     def _shortlist_3bb_candidates(
         self,
@@ -2624,6 +2508,7 @@ class UnifiedMultimodalSearchPipeline:
             q_norm_by_b[b] = q_b
 
         inv_b = np.float32(1.0 / float(len(eff_bbs)))
+        hubcal_arrays = self._ensure_hubcal_arrays_for_cache(cache, eff_bbs) if self.enable_train_only_hubcal else None
         enforce_kf_gallery = bool(self.video_keyframes)
         n_vids = len(cache["vids"])
         eff_pre_k = max(int(top_k), int(prefilter_top_k))
@@ -2645,21 +2530,52 @@ class UnifiedMultimodalSearchPipeline:
             local_starts[0] = 0
             if len(lengths) > 1:
                 local_starts[1:] = np.cumsum(lengths[:-1], dtype=np.int64)
-            s_sum = np.zeros((int(row_idx.size), n_q), dtype=np.float32)
-            for b in eff_bbs:
-                s_sum += cache[b][row_idx] @ q_norm_by_b[b].T
-            vid_clause_max = np.maximum.reduceat(s_sum * inv_b, local_starts, axis=0)
-            vid_scores = 0.70 * vid_clause_max.mean(axis=1) + 0.30 * vid_clause_max.min(axis=1)
+            if hubcal_arrays is not None:
+                from videntra.retrieval.hubcal_alignment import blend_raw_and_hubcal_scores
+
+                vid_scores_acc = np.zeros((len(lengths),), dtype=np.float64)
+                for b in eff_bbs:
+                    raw_b = cache[b][row_idx] @ q_norm_by_b[b].T
+                    mu_b, sd_b = hubcal_arrays[b]
+                    cal_b = (raw_b - mu_b[row_idx, None]) / sd_b[row_idx, None]
+                    r_max = np.maximum.reduceat(raw_b, local_starts, axis=0)
+                    c_max = np.maximum.reduceat(cal_b, local_starts, axis=0)
+                    r_v = 0.70 * r_max.mean(axis=1) + 0.30 * r_max.min(axis=1)
+                    c_v = 0.70 * c_max.mean(axis=1) + 0.30 * c_max.min(axis=1)
+                    vid_scores_acc += float(inv_b) * blend_raw_and_hubcal_scores(r_v, c_v, alpha=self.hubcal_alpha)
+                vid_scores = vid_scores_acc
+            else:
+                s_sum = np.zeros((int(row_idx.size), n_q), dtype=np.float32)
+                for b in eff_bbs:
+                    s_sum += cache[b][row_idx] @ q_norm_by_b[b].T
+                vid_clause_max = np.maximum.reduceat(s_sum * inv_b, local_starts, axis=0)
+                vid_scores = 0.70 * vid_clause_max.mean(axis=1) + 0.30 * vid_clause_max.min(axis=1)
             cand_vids_iter = [cache["vids"][int(i)] for i in sel_idx]
             cache["_last_used_centroid_prefilter"] = True
         else:
-            n_rows = int(cache[eff_bbs[0]].shape[0])
-            s_sum = np.zeros((n_rows, n_q), dtype=np.float32)
-            for b in eff_bbs:
-                s_sum += cache[b] @ q_norm_by_b[b].T
-            s_mean = s_sum * inv_b
-            vid_clause_max = np.maximum.reduceat(s_mean, cache["reduce_starts"], axis=0)
-            vid_scores = 0.70 * vid_clause_max.mean(axis=1) + 0.30 * vid_clause_max.min(axis=1)
+            if hubcal_arrays is not None:
+                from videntra.retrieval.hubcal_alignment import blend_raw_and_hubcal_scores
+
+                vid_scores_acc = np.zeros((n_vids,), dtype=np.float64)
+                r_starts = cache["reduce_starts"]
+                for b in eff_bbs:
+                    raw_b = cache[b] @ q_norm_by_b[b].T
+                    mu_b, sd_b = hubcal_arrays[b]
+                    cal_b = (raw_b - mu_b[:, None]) / sd_b[:, None]
+                    r_max = np.maximum.reduceat(raw_b, r_starts, axis=0)
+                    c_max = np.maximum.reduceat(cal_b, r_starts, axis=0)
+                    r_v = 0.70 * r_max.mean(axis=1) + 0.30 * r_max.min(axis=1)
+                    c_v = 0.70 * c_max.mean(axis=1) + 0.30 * c_max.min(axis=1)
+                    vid_scores_acc += float(inv_b) * blend_raw_and_hubcal_scores(r_v, c_v, alpha=self.hubcal_alpha)
+                vid_scores = vid_scores_acc
+            else:
+                n_rows = int(cache[eff_bbs[0]].shape[0])
+                s_sum = np.zeros((n_rows, n_q), dtype=np.float32)
+                for b in eff_bbs:
+                    s_sum += cache[b] @ q_norm_by_b[b].T
+                s_mean = s_sum * inv_b
+                vid_clause_max = np.maximum.reduceat(s_mean, cache["reduce_starts"], axis=0)
+                vid_scores = 0.70 * vid_clause_max.mean(axis=1) + 0.30 * vid_clause_max.min(axis=1)
             cand_vids_iter = cache["vids"]
             cache["_last_used_centroid_prefilter"] = False
 
@@ -2680,150 +2596,7 @@ class UnifiedMultimodalSearchPipeline:
         filters: dict[str, Any] | None,
     ) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
         """Query OCR/ASR FTS5 (and E5 when explicit intent exists) for Lean VPG Cascade."""
-        if self.db_conn is None and self.e5_text_index is None:
-            return {}, {"ocr_hits": 0, "asr_hits": 0, "e5_hits": 0}
-
-        fts_query, quoted_phrases, high_spec_tokens, low_spec_tokens, proper_nouns_lower = (
-            self.prepare_fts5_query_and_tokens(query)
-        )
-        if routing_plan is not None and routing_plan.routing_mode == "llm_compact":
-            fts_ocr_query, fts_asr_query = _build_routed_fts5_queries(fts_query, routing_plan)
-        else:
-            fts_ocr_query, fts_asr_query = fts_query, fts_query
-
-        lex_query_tokens = (high_spec_tokens | low_spec_tokens) - ALL_STOPWORDS
-        high_clean = {
-            t for t in (high_spec_tokens | proper_nouns_lower)
-            if t not in ALL_STOPWORDS and t not in GENERIC_VISUAL_WORDS and len(t) >= 3
-        }
-        quoted_low = [qp.strip().lower() for qp in quoted_phrases if len(qp.strip()) >= 3]
-
-        agg: dict[str, dict[str, Any]] = {}
-        ocr_hits = 0
-        asr_hits = 0
-        e5_hits = 0
-
-        def _ensure_entry(vid_s: str) -> dict[str, Any]:
-            ent = agg.get(vid_s)
-            if ent is None:
-                ent = {
-                    "ocr_q": 0.0,
-                    "asr_q": 0.0,
-                    "e5_q": 0.0,
-                    "matched_high": set(),
-                    "matched_all": set(),
-                    "has_quoted": False,
-                }
-                agg[vid_s] = ent
-            return ent
-
-        if fts_query and self.db_conn is not None:
-            try:
-                cur = self.db_conn.cursor()
-                if fts_ocr_query:
-                    try:
-                        cur.execute(
-                            "SELECT video_id, timestamp_ms, rank, normalized_text FROM fts_ocr WHERE fts_ocr MATCH ? ORDER BY rank LIMIT 30;",
-                            (fts_ocr_query,),
-                        )
-                        for vid, ts_ms, _rank, norm_text in cur.fetchall():
-                            vid_s = str(vid)
-                            if filters and not self._video_passes_filters(vid_s, filters):
-                                continue
-                            txt = str(norm_text or "")
-                            lex_q, _ = self._compute_lexical_quality(
-                                "ocr", vid_s, int(ts_ms or 0), txt, lex_query_tokens
-                            )
-                            toks = set(_LEX_TOK_RE.findall(txt.lower()))
-                            ent = _ensure_entry(vid_s)
-                            ent["ocr_q"] = max(ent["ocr_q"], float(lex_q))
-                            ent["matched_high"].update(toks & high_clean)
-                            ent["matched_all"].update(toks & lex_query_tokens)
-                            if quoted_low and any(contains_text_phrase(txt, qp) for qp in quoted_low):
-                                ent["has_quoted"] = True
-                            ocr_hits += 1
-                    except sqlite3.Error:
-                        pass
-
-                if fts_asr_query:
-                    try:
-                        cur.execute(
-                            "SELECT video_id, start_ms, end_ms, rank, normalized_text FROM fts_asr WHERE fts_asr MATCH ? ORDER BY rank LIMIT 30;",
-                            (fts_asr_query,),
-                        )
-                        for vid, st_ms, et_ms, _rank, norm_text in cur.fetchall():
-                            vid_s = str(vid)
-                            if filters and not self._video_passes_filters(vid_s, filters):
-                                continue
-                            txt = str(norm_text or "")
-                            lex_q, _ = self._compute_lexical_quality(
-                                "asr", vid_s, (int(st_ms or 0), int(et_ms or 0)), txt, lex_query_tokens
-                            )
-                            toks = set(_LEX_TOK_RE.findall(txt.lower()))
-                            ent = _ensure_entry(vid_s)
-                            ent["asr_q"] = max(ent["asr_q"], float(lex_q))
-                            ent["matched_high"].update(toks & high_clean)
-                            ent["matched_all"].update(toks & lex_query_tokens)
-                            if quoted_low and any(contains_text_phrase(txt, qp) for qp in quoted_low):
-                                ent["has_quoted"] = True
-                            asr_hits += 1
-                    except sqlite3.Error:
-                        pass
-            except sqlite3.Error:
-                pass
-
-        has_lex_intent = (
-            bool(quoted_phrases)
-            or (
-                routing_plan is not None
-                and (
-                    routing_plan.has_explicit_ocr_intent
-                    or routing_plan.has_explicit_asr_intent
-                    or bool(routing_plan.ocr_phrases)
-                    or bool(routing_plan.asr_phrases)
-                )
-            )
-        )
-        if self.e5_text_index is not None and has_lex_intent and (ocr_hits + asr_hits) < 3:
-            q_e5 = self.encode_e5_query(query)
-            if q_e5 is not None:
-                for hit in self._search_e5_text_index(q_e5, top_k=15):
-                    sc = float(hit.get("score", 0.0))
-                    if sc < 0.855:
-                        continue
-                    vid_s = str(hit.get("video_id", ""))
-                    if not vid_s or (filters and not self._video_passes_filters(vid_s, filters)):
-                        continue
-                    ent = _ensure_entry(vid_s)
-                    ent["e5_q"] = max(ent["e5_q"], float((sc - 0.80) * 6.0))
-                    e5_hits += 1
-
-        out: dict[str, dict[str, Any]] = {}
-        for vid_s, ent in agg.items():
-            m_high = ent["matched_high"]
-            idfs = [self._token_lexical_idf(t) for t in m_high]
-            max_idf = max(idfs, default=0.0)
-            has_proper = any(t in proper_nouns_lower for t in m_high)
-            both_modal = (ent["ocr_q"] > 0.0) and (ent["asr_q"] > 0.0)
-            specificity_ok = bool(
-                ent["has_quoted"]
-                or ent["e5_q"] > 0.0
-                or len(m_high) >= 2
-                or both_modal
-                or (len(m_high) == 1 and (has_proper or max_idf >= 1.50))
-            )
-            tok_bonus = min(0.6, 0.25 * max(0, len(m_high) - 1))
-            single_tok_scale = 1.0 if (len(m_high) >= 2 or both_modal or ent["has_quoted"] or has_proper) else 0.20
-            ocr_sc = float(ent["ocr_q"] * (1.0 + tok_bonus) * single_tok_scale) if ent["ocr_q"] > 0.0 else 0.0
-            asr_sc = float(max(ent["asr_q"], ent["e5_q"]) * (1.0 + tok_bonus) * single_tok_scale) if max(ent["asr_q"], ent["e5_q"]) > 0.0 else 0.0
-            out[vid_s] = {
-                "ocr_score": ocr_sc,
-                "asr_score": asr_sc,
-                "lex_combined": ocr_sc + asr_sc,
-                "matched_token_count": len(m_high),
-                "specificity_ok": specificity_ok,
-            }
-        return out, {"ocr_hits": ocr_hits, "asr_hits": asr_hits, "e5_hits": e5_hits}
+        return _query_lexical_candidates_for_lean_impl(self, query, routing_plan, filters)
 
     def _apply_vlm_reranker(
         self,
@@ -2983,16 +2756,7 @@ class UnifiedMultimodalSearchPipeline:
     @staticmethod
     def _normalize_temporal_operator(op: str | None) -> str:
         """Normalize temporal predicate operator into canonical grounder vocabulary."""
-        raw = str(op or "").strip().lower()
-        if raw in ("before", "then", "followed_by", "next", "precedes"):
-            return "before"
-        if raw in ("after",):
-            return "after"
-        if raw in ("simultaneous", "while", "meanwhile", "during", "concurrent", "at_the_same_time"):
-            return "simultaneous"
-        if raw in ("start", "unknown"):
-            return raw
-        return "unknown"
+        return normalize_temporal_operator(op)
 
     @classmethod
     def _extract_event_chain_from_plan(
@@ -3003,120 +2767,7 @@ class UnifiedMultimodalSearchPipeline:
         ablation_config: str = "A5",
     ) -> tuple[list[EventClause], list[dict[str, Any]], str]:
         """Extract one authoritative `(event_chain, temporal_edges, source)` from routing_plan or rules."""
-        if ablation_config in ("A0", "A1"):
-            return [], [], "disabled"
-
-        plan_modes = ("llm_compact", "fast_sentence_split", "canonical_clauses", "fallback")
-        if (
-            routing_plan is not None
-            and routing_plan.routing_mode in plan_modes
-            and bool(routing_plan.visual_clauses)
-        ):
-            raw_clauses = [str(c).strip() for c in routing_plan.visual_clauses if str(c).strip()][:24]
-            source = f"routing_plan:{routing_plan.routing_mode}"
-            if len(raw_clauses) == 1 and (
-                is_redundant_visual_clause(raw_clauses[0], query)
-                or (len(raw_clauses[0].split()) <= 2 and len(query.split()) >= 5)
-            ):
-                return [], [], source
-
-            qg = getattr(routing_plan, "query_graph", None)
-            preds = list(getattr(qg, "predicates", []) or []) if qg is not None else []
-            action_preds = [p for p in preds if getattr(p, "kind", None) == "action"]
-            clause_ids: list[str] = [f"e{i}" for i in range(len(raw_clauses))]
-            pid_to_idx: dict[str, int] = {}
-            norm_to_idx: dict[str, int] = {}
-            for i, c in enumerate(raw_clauses):
-                norm_to_idx.setdefault(c.lower(), i)
-            unmatched_preds: list[tuple[int, Any]] = []
-            matched_indices: set[int] = set()
-            for p_idx, p in enumerate(action_preds):
-                pid = str(getattr(p, "id", "") or "")
-                val = str(getattr(p, "value", "") or getattr(p, "source_span", "") or "").strip().lower()
-                if pid and val in norm_to_idx and norm_to_idx[val] not in matched_indices:
-                    idx_m = norm_to_idx[val]
-                    pid_to_idx[pid] = idx_m
-                    matched_indices.add(idx_m)
-                else:
-                    unmatched_preds.append((p_idx, p))
-            free_indices = [i for i in range(len(raw_clauses)) if i not in matched_indices]
-            for (_, p), idx_m in zip(unmatched_preds, free_indices):
-                pid = str(getattr(p, "id", f"e{idx_m}") or f"e{idx_m}")
-                pid_to_idx[pid] = idx_m
-
-            temporal_preds = [p for p in preds if getattr(p, "kind", None) == "temporal"]
-            temporal_edges: list[dict[str, Any]] = []
-            edge_map: dict[tuple[int, int], str] = {}
-            for p in temporal_preds:
-                roles = getattr(p, "roles", {}) or {}
-                sid = str(roles.get("event_a", "") or "")
-                did = str(roles.get("event_b", "") or "")
-                s_idx = pid_to_idx.get(sid)
-                d_idx = pid_to_idx.get(did)
-                if s_idx is None or d_idx is None or s_idx == d_idx:
-                    continue
-                op = cls._normalize_temporal_operator(getattr(p, "operator", None))
-                edge_map[(s_idx, d_idx)] = op
-                temporal_edges.append({
-                    "src_idx": int(s_idx),
-                    "dst_idx": int(d_idx),
-                    "src_id": clause_ids[s_idx],
-                    "dst_id": clause_ids[d_idx],
-                    "src_pred_id": sid,
-                    "dst_pred_id": did,
-                    "operator": op,
-                    "polarity": str(getattr(p, "polarity", "positive") or "positive"),
-                    "source_span": str(getattr(p, "source_span", "") or ""),
-                })
-
-            has_any_temporal = bool(temporal_edges)
-            chain: list[EventClause] = []
-            for i, txt in enumerate(raw_clauses):
-                if i == 0:
-                    rel = "start"
-                elif (i - 1, i) in edge_map:
-                    rel = edge_map[(i - 1, i)]
-                elif (i, i - 1) in edge_map:
-                    rev_op = edge_map[(i, i - 1)]
-                    if rev_op == "before":
-                        rel = "after"
-                    elif rev_op == "after":
-                        rel = "before"
-                    else:
-                        rel = rev_op
-                elif not has_any_temporal and routing_plan.routing_mode in ("canonical_clauses", "fast_sentence_split"):
-                    rel = "before"
-                else:
-                    rel = "unknown"
-                chain.append(EventClause(clause_id=clause_ids[i], text=txt, relation_to_prev=rel))
-            return chain, temporal_edges, source
-
-        # Rule-based event decomposition only when no multi-event routing plan exists
-        event_chain_raw = decompose_query_event_chain(query)
-        filtered_ec = [
-            ec for ec in event_chain_raw if not is_redundant_visual_clause(ec.text, query)
-        ][:24]
-        chain = [
-            EventClause(
-                clause_id=ec.clause_id,
-                text=ec.text,
-                relation_to_prev="start" if i == 0 else cls._normalize_temporal_operator(ec.relation_to_prev),
-            )
-            for i, ec in enumerate(filtered_ec)
-        ]
-        rule_edges = [
-            {
-                "src_idx": i - 1,
-                "dst_idx": i,
-                "src_id": chain[i - 1].clause_id,
-                "dst_id": chain[i].clause_id,
-                "operator": chain[i].relation_to_prev,
-                "polarity": "positive",
-                "source_span": "",
-            }
-            for i in range(1, len(chain))
-        ]
-        return chain, rule_edges, "rule_event_chain"
+        return extract_event_chain_from_plan(query, routing_plan, ablation_config=ablation_config)
 
     def _run_lean_vpg_cascade(
         self,
@@ -3140,692 +2791,34 @@ class UnifiedMultimodalSearchPipeline:
         t_encode_end: float,
         stage_callback: Callable[[str, dict[str, Any]], None] | None = None,
         diversity_lambda: float | None = None,
+        lazy_864_fn: Callable[[], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None = None,
+        ground_full_top_k: bool | None = None,
     ) -> list[RankedMoment] | None:
-        """Lean 3-stage cascade: 3-BB shortlist -> Adaptive 48f/128f VPG -> Weakest-Event VLM."""
-        def _abort(reason: str) -> None:
-            if fallback_reason_out is not None:
-                fallback_reason_out.append(reason)
-            return None
-
-        if len(sub_clauses) < 1 or not self.enable_grounder_v2 or self.multibackbone_features_dir is None:
-            return _abort("lean_cascade_preconditions_unmet")
-        mb48 = self._ensure_multibackbone_store()
-        if mb48 is None:
-            return _abort("missing_mb_store")
-        cl_embs_mb, active_bbs, online_used = self._resolve_or_encode_mb_clauses(mb48, sub_clauses)
-        if cl_embs_mb is None or not active_bbs:
-            return _abort("clause_encoding_unavailable")
-
-        t_s1_start = time.perf_counter()
-        shortlist_k = max(24, int(top_k))
-        shortlist_3bb = self._shortlist_3bb_candidates(
-            mb48,
-            (),
-            filters,
-            cl_embs_override=cl_embs_mb,
-            active_backbones=active_bbs,
-            top_k=shortlist_k,
+        """Delegate lean 3-stage VPG cascade to ``videntra.pipelines.lean_cascade``."""
+        return run_lean_vpg_cascade(
+            self,
+            query=query,
+            top_k=top_k,
+            ranking_mode=ranking_mode,
+            filters=filters,
+            ablation_config=ablation_config,
+            routing_plan=routing_plan,
+            modality_intent=modality_intent,
+            sub_clauses=sub_clauses,
+            sub_clause_ids=sub_clause_ids,
+            sub_clause_rels=sub_clause_rels,
+            temporal_edges=temporal_edges,
+            event_chain_source=event_chain_source,
+            fallback_reason_out=fallback_reason_out,
+            primary_q_864_mat=primary_q_864_mat,
+            t_start=t_start,
+            t_parse_end=t_parse_end,
+            t_encode_end=t_encode_end,
+            stage_callback=stage_callback,
+            diversity_lambda=diversity_lambda,
+            lazy_864_fn=lazy_864_fn,
+            ground_full_top_k=ground_full_top_k,
         )
-        base_3bb_map = {cvid: sc for cvid, sc in shortlist_3bb}
-        cand_vids = [cvid for cvid, _ in shortlist_3bb[:20]]
-        cand_set = set(cand_vids)
-
-        if self.aug_index is not None and primary_q_864_mat is not None and len(cand_vids) < 24:
-            k_aug = min(160, int(self.aug_index.ntotal))
-            if k_aug > 0:
-                aug_scores, aug_fids = self.aug_index.search(primary_q_864_mat, k_aug)
-                min_3bb = min(base_3bb_map.values(), default=0.0) - 0.01
-                for fid_raw in aug_fids[0]:
-                    fid = int(fid_raw)
-                    info = self.keyframe_map.get(fid)
-                    if info is None:
-                        continue
-                    cvid = str(info["video_id"])
-                    if cvid in cand_set or not self._video_passes_filters(cvid, filters):
-                        continue
-                    if (f"full::{cvid}" not in mb48["frame_data"]) and (cvid not in mb48["frame_data"]):
-                        continue
-                    cand_vids.append(cvid)
-                    cand_set.add(cvid)
-                    base_3bb_map.setdefault(cvid, float(min_3bb))
-                    if len(cand_vids) >= 24:
-                        break
-        for cvid, _ in shortlist_3bb[20:]:
-            if len(cand_vids) >= 24:
-                break
-            if cvid not in cand_set:
-                cand_vids.append(cvid)
-                cand_set.add(cvid)
-
-        lex_map, lex_counts = self._query_lexical_candidates_for_lean(query, routing_plan, filters)
-        if lex_map:
-            lex_sorted = sorted(
-                (
-                    (vid, info["lex_combined"])
-                    for vid, info in lex_map.items()
-                    if info["specificity_ok"]
-                    and vid not in cand_set
-                    and ((f"full::{vid}" in mb48["frame_data"]) or (vid in mb48["frame_data"]))
-                ),
-                key=lambda item: (-item[1], item[0]),
-            )
-            if lex_sorted:
-                packed_lex = mb48.get("_packed_cache")
-                for lvid, _ in lex_sorted[:6]:
-                    cand_vids.append(lvid)
-                    cand_set.add(lvid)
-                    if lvid not in base_3bb_map:
-                        base_3bb_map[lvid] = min(base_3bb_map.values(), default=0.0) - 0.01
-        if not cand_vids:
-            return _abort("empty_shortlist")
-        t_s1_end = time.perf_counter()
-
-        c2f_k = max(0, int(self.coarse_to_fine_top_k))
-        use_dense128 = (len(sub_clauses) >= 4) and (c2f_k == 0)
-        mb128 = self._ensure_multibackbone_dense128_store() if (use_dense128 or c2f_k > 0) else None
-        loc_mb = mb128 if (use_dense128 and mb128 is not None) else mb48
-        loc_fallback = mb48 if loc_mb is not mb48 else None
-
-        grounder_backend_telemetry: list[dict[str, Any]] = []
-        grounder_traces: dict[str, dict[str, Any]] = {}
-        vpg_signals: dict[str, tuple[float, float]] = {}
-        vpg_extras: dict[str, dict[str, float]] = {}
-        coarse_cons_map: dict[str, np.ndarray] = {}
-        rank_hints = {cvid: i for i, cvid in enumerate(cand_vids)}
-
-        vpg_chains = self._batch_localize_with_grounder_v2(
-            cand_vids,
-            sub_clause_ids,
-            sub_clauses,
-            sub_clause_rels,
-            vpg_signals_out=vpg_signals,
-            telemetry_list_out=grounder_backend_telemetry,
-            grounder_traces_out=grounder_traces,
-            rank_hints=rank_hints,
-            stage_tag="lean_stage2_dense128" if loc_mb is mb128 else "lean_stage2_48f",
-            mb_store_override=loc_mb,
-            fallback_mb_store=loc_fallback,
-            cl_embs_override=cl_embs_mb,
-            active_backbones=active_bbs,
-            seed_consensus_out=coarse_cons_map if self.c2f_multiscale_fusion else None,
-            extra_signals_out=vpg_extras,
-        )
-        if not vpg_chains:
-            return _abort("empty_vpg_chains")
-
-        c2f_applied = False
-        if c2f_k > 0 and mb128 is not None:
-            vals_0 = [base_3bb_map.get(v, 0.0) for v in cand_vids]
-            mu_0, sd_0 = float(np.mean(vals_0)), max(1e-5, float(np.std(vals_0)))
-            vpg_0 = [v for v in cand_vids if v in vpg_signals]
-            vm_0 = [vpg_signals[v][0] for v in vpg_0]
-            sa_0 = [vpg_signals[v][1] for v in vpg_0]
-            mu_vm0, sd_vm0 = (float(np.mean(vm_0)), max(1e-5, float(np.std(vm_0)))) if vm_0 else (0.0, 1.0)
-            mu_sa0, sd_sa0 = (float(np.mean(sa_0)), max(1e-5, float(np.std(sa_0)))) if sa_0 else (0.0, 1.0)
-            scored_coarse = []
-            for v in cand_vids:
-                z3 = (base_3bb_map.get(v, 0.0) - mu_0) / sd_0
-                if v in vpg_signals:
-                    vm, sa = vpg_signals[v]
-                    sc0 = 0.50 + 0.15 * z3 + float(self.grounder_vpg_alpha) * 0.25 * ((vm - mu_vm0) / sd_vm0) + float(self.grounder_vpg_rerank_weight) * 0.25 * ((sa - mu_sa0) / sd_sa0)
-                else:
-                    sc0 = 0.30 + 0.15 * z3
-                scored_coarse.append((sc0, v))
-            scored_coarse.sort(key=lambda item: (-item[0], item[1]))
-            top_c2f = [
-                v for _, v in scored_coarse[:c2f_k]
-                if (f"full::{v}" in mb128["frame_data"] or v in mb128["frame_data"])
-            ]
-            if top_c2f:
-                fine_cons_map: dict[str, np.ndarray] = {}
-                coarse_sig_backup = {v: vpg_signals[v] for v in top_c2f if v in vpg_signals}
-                refined = self._batch_localize_with_grounder_v2(
-                    top_c2f,
-                    sub_clause_ids,
-                    sub_clauses,
-                    sub_clause_rels,
-                    vpg_signals_out=vpg_signals,
-                    telemetry_list_out=grounder_backend_telemetry,
-                    grounder_traces_out=grounder_traces,
-                    rank_hints=rank_hints,
-                    stage_tag="lean_stage2_c2f_128f",
-                    mb_store_override=mb128,
-                    fallback_mb_store=mb48,
-                    cl_embs_override=cl_embs_mb,
-                    active_backbones=active_bbs,
-                    seed_consensus_out=fine_cons_map if self.c2f_multiscale_fusion else None,
-                    extra_signals_out=vpg_extras,
-                )
-                if refined:
-                    if self.c2f_multiscale_fusion:
-                        from videntra.localization.vpg_transformer import (
-                            JointVPGTransformerGrounder,
-                            fuse_multiscale_event_chains,
-                        )
-                        grounder_obj = self._ensure_grounder_v2()
-                        bb_names = tuple(grounder_obj.backbone_names) if grounder_obj is not None else tuple(active_bbs)
-                        for vid_f, res_fine in refined.items():
-                            res_coarse = vpg_chains.get(vid_f)
-                            if res_coarse is not None and vid_f in coarse_cons_map and vid_f in fine_cons_map:
-                                v_dur_f = float(self.video_durations.get(vid_f, max(res_coarse.overall_end_sec, res_fine.overall_end_sec, 60.0)))
-                                fused_res = fuse_multiscale_event_chains(
-                                    res_coarse,
-                                    res_fine,
-                                    coarse_consensus=coarse_cons_map[vid_f],
-                                    fine_consensus=fine_cons_map[vid_f],
-                                    duration_sec=v_dur_f,
-                                    temp=self.c2f_fusion_temp,
-                                    base_fine_weight=self.c2f_base_fine_weight,
-                                    k4_fine_bonus=self.c2f_k4_fine_bonus,
-                                )
-                                vpg_chains[vid_f] = fused_res
-                                fd_sa = mb128["frame_data"].get(f"full::{vid_f}") or mb128["frame_data"].get(vid_f) or mb48["frame_data"].get(f"full::{vid_f}")
-                                if fd_sa is not None and vid_f in vpg_signals:
-                                    sa_fused = JointVPGTransformerGrounder._compute_span_align_score(
-                                        fd_sa["pts_sec"].astype(np.float64),
-                                        fused_res.spans,
-                                        {b: fd_sa[b] for b in bb_names if b in fd_sa},
-                                        cl_embs_mb,
-                                        bb_names,
-                                    )
-                                    vm_c = coarse_sig_backup.get(vid_f, vpg_signals[vid_f])[0]
-                                    vm_f = vpg_signals[vid_f][0]
-                                    vpg_signals[vid_f] = (0.5 * (vm_c + vm_f), float(sa_fused))
-                            else:
-                                vpg_chains[vid_f] = res_fine
-                    else:
-                        vpg_chains.update(refined)
-                    c2f_applied = True
-
-        vals_3bb = [base_3bb_map.get(v, 0.0) for v in cand_vids]
-        mu_3bb = float(np.mean(vals_3bb))
-        sd_3bb = max(1e-5, float(np.std(vals_3bb)))
-
-        vpg_vids = [v for v in cand_vids if v in vpg_signals]
-        vm_arr = [vpg_signals[v][0] for v in vpg_vids]
-        sa_arr = [vpg_signals[v][1] for v in vpg_vids]
-        mu_vm = float(np.mean(vm_arr)) if vm_arr else 0.0
-        sd_vm = max(1e-5, float(np.std(vm_arr))) if vm_arr else 1.0
-        mu_sa = float(np.mean(sa_arr)) if sa_arr else 0.0
-        sd_sa = max(1e-5, float(np.std(sa_arr))) if sa_arr else 1.0
-
-        final_results: list[RankedMoment] = []
-        cand_moments: list[RankedMoment] = []
-        q_vec_768_1d = primary_q_864_mat[0, :768] if (primary_q_864_mat is not None and primary_q_864_mat.shape[-1] >= 768) else None
-
-        def _mb_frame_scores_for_video(
-            vid_key: str,
-            *,
-            prefer_dense: bool = False,
-            return_clause_matrix: bool = False,
-        ) -> tuple[np.ndarray | None, np.ndarray | None]:
-            fd_m = None
-            if prefer_dense and mb128 is not None:
-                fd_m = mb128["frame_data"].get(f"full::{vid_key}") or mb128["frame_data"].get(vid_key)
-            if fd_m is None:
-                fd_m = mb48["frame_data"].get(f"full::{vid_key}") or mb48["frame_data"].get(vid_key)
-            if fd_m is None or "pts_sec" not in fd_m:
-                return None, None
-            pts_m = np.asarray(fd_m["pts_sec"], dtype=np.float64)
-            if return_clause_matrix:
-                n_cl = len(sub_clauses)
-                c_acc = np.zeros((len(active_bbs), n_cl, len(pts_m)), dtype=np.float32)
-                used_cnt = 0
-                for b in active_bbs:
-                    if b in fd_m and b in cl_embs_mb:
-                        f_m = np.asarray(fd_m[b], dtype=np.float32)
-                        f_m = f_m / np.maximum(np.linalg.norm(f_m, axis=1, keepdims=True), 1e-8)
-                        q_m = np.asarray(cl_embs_mb[b], dtype=np.float32)
-                        q_m = q_m / np.maximum(np.linalg.norm(q_m, axis=1, keepdims=True), 1e-8)
-                        c_acc[used_cnt] = q_m @ f_m.T
-                        used_cnt += 1
-                if used_cnt == 0:
-                    return pts_m, None
-                return pts_m, np.mean(c_acc[:used_cnt], axis=0)
-            s_acc = np.zeros((len(active_bbs), len(pts_m)), dtype=np.float32)
-            used_cnt = 0
-            for b in active_bbs:
-                if b in fd_m and b in cl_embs_mb:
-                    f_m = np.asarray(fd_m[b], dtype=np.float32)
-                    f_m = f_m / np.maximum(np.linalg.norm(f_m, axis=1, keepdims=True), 1e-8)
-                    q_m = np.asarray(cl_embs_mb[b], dtype=np.float32)
-                    q_m = q_m / np.maximum(np.linalg.norm(q_m, axis=1, keepdims=True), 1e-8)
-                    s_acc[used_cnt] = np.max(q_m @ f_m.T, axis=0)
-                    used_cnt += 1
-            if used_cnt == 0:
-                return pts_m, None
-            return pts_m, np.mean(s_acc[:used_cnt], axis=0)
-
-        for cvid in cand_vids:
-            z_3bb = (base_3bb_map.get(cvid, 0.0) - mu_3bb) / sd_3bb
-            chain_obj = vpg_chains.get(cvid)
-            if chain_obj is not None and cvid in vpg_signals:
-                vm, sa = vpg_signals[cvid]
-                z_vm = (vm - mu_vm) / sd_vm
-                z_sa = (sa - mu_sa) / sd_sa
-                rank_sc = 0.50 + 0.15 * z_3bb + float(self.grounder_vpg_alpha) * 0.25 * z_vm + float(self.grounder_vpg_rerank_weight) * 0.25 * z_sa
-            else:
-                rank_sc = 0.30 + 0.15 * z_3bb
-
-            v_dur = float(self.video_durations.get(cvid, 60.0))
-            kf_list = self.video_keyframes.get(cvid, [])
-            mb_pts_v, mb_fscores_v = _mb_frame_scores_for_video(cvid, prefer_dense=(len(sub_clauses) == 1))
-            if chain_obj is not None:
-                start_sec = max(0.0, min(v_dur, float(chain_obj.overall_start_sec)))
-                end_sec = max(start_sec + 0.25, min(v_dur, float(chain_obj.overall_end_sec)))
-                ev_spans_tuple = chain_obj.to_dict_list()
-                if self.grounder_calibrate_overlength and len(sub_clauses) >= 3 and v_dur > 90.0 and ev_spans_tuple:
-                    pts_c, cl_mat = _mb_frame_scores_for_video(cvid, prefer_dense=True, return_clause_matrix=True)
-                    if pts_c is not None and cl_mat is not None:
-                        from videntra.localization.vpg_transformer import calibrate_overlength_spans_with_peak_support
-
-                        raw_sp = np.asarray([[float(d["start_sec"]), float(d["end_sec"])] for d in ev_spans_tuple], dtype=np.float64)
-                        cal_sp, cal_meta = calibrate_overlength_spans_with_peak_support(
-                            raw_sp,
-                            cl_mat,
-                            v_dur,
-                            timestamps_sec=pts_c,
-                            relations_to_prev=sub_clause_rels,
-                        )
-                        if cal_meta.get("applied"):
-                            new_dicts = []
-                            for idx_sp, d_sp in enumerate(ev_spans_tuple):
-                                nd = dict(d_sp)
-                                nd["start_sec"] = round(float(cal_sp[idx_sp, 0]), 2)
-                                nd["end_sec"] = round(float(cal_sp[idx_sp, 1]), 2)
-                                new_dicts.append(nd)
-                            ev_spans_tuple = tuple(new_dicts)
-                            start_sec = max(0.0, float(min(d["start_sec"] for d in ev_spans_tuple)))
-                            end_sec = min(v_dur, max(start_sec + 0.25, float(max(d["end_sec"] for d in ev_spans_tuple))))
-                if len(sub_clauses) == 1 and mb_pts_v is not None and mb_fscores_v is not None and len(mb_fscores_v) >= 4:
-                    from videntra.localization.refine import refine_single_event_vpg_span
-
-                    start_sec, end_sec = refine_single_event_vpg_span(
-                        start_sec, end_sec, mb_pts_v, mb_fscores_v, v_dur
-                    )
-                    if ev_spans_tuple and isinstance(ev_spans_tuple[0], dict):
-                        sp0 = dict(ev_spans_tuple[0])
-                        sp0["start_sec"] = round(start_sec, 2)
-                        sp0["end_sec"] = round(end_sec, 2)
-                        ev_spans_tuple = (sp0,)
-            else:
-                rep_fallback = float(kf_list[0]["pts_time"]) if kf_list else 0.5 * v_dur
-                start_sec = max(0.0, rep_fallback - 4.0)
-                end_sec = min(v_dur, rep_fallback + 4.0)
-                ev_spans_tuple = ()
-
-            if kf_list:
-                best_idx, rep_t, _ = _select_best_scoring_keyframe(
-                    kf_list,
-                    start_sec,
-                    end_sec,
-                    mb_pts=mb_pts_v,
-                    mb_frame_scores=mb_fscores_v,
-                    kf_matrix=self.video_kf_matrix.get(cvid),
-                    query_vec_768=q_vec_768_1d,
-                )
-                s_orig_idx, e_orig_idx, rep_orig_idx, ev_indices = _resolve_moment_frame_indices(
-                    kf_list, start_sec, end_sec, best_idx
-                )
-            else:
-                rep_t = 0.5 * (start_sec + end_sec)
-                s_orig_idx, e_orig_idx, rep_orig_idx, ev_indices = 0, 0, 0, ()
-
-            mom = RankedMoment(
-                moment_id=f"{cvid}_{round(start_sec, 1)}_{round(end_sec, 1)}",
-                video_id=cvid,
-                moment_start_seconds=round(start_sec, 2),
-                moment_end_seconds=round(end_sec, 2),
-                start_original_frame_index=s_orig_idx,
-                end_original_frame_index=e_orig_idx,
-                representative_original_frame_index=rep_orig_idx,
-                representative_timestamp_seconds=round(rep_t, 2),
-                ranking_score=round(float(rank_sc), 5),
-                match_status="visual+lean_vpg",
-                evidence_frame_indices=ev_indices,
-                event_spans=ev_spans_tuple,
-            )
-            final_results.append(mom)
-            cand_moments.append(mom)
-
-        final_results.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
-        cand_moments.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
-
-        t_fast_rerank_ms = 0.0
-        fast_rerank_info: dict[str, Any] = {
-            "mode": self.fast_reranker_mode,
-            "applied": False,
-            "mmr_applied": False,
-            "active_backbones": list(active_bbs),
-        }
-        rf_vid_embs: dict[str, np.ndarray] = {}
-        rf_q_vec: np.ndarray | None = None
-        if self.fast_reranker_mode != "off" and final_results:
-            from videntra.ranking.fast_reranker import (
-                compute_training_free_pool_scores,
-                extract_runtime_pool_features,
-                score_offline_narrations,
-            )
-            from videntra.ranking.relevance_feedback import apply_mmr_rerank
-
-            t_fr0 = time.perf_counter()
-            packed_hub = self._ensure_mb_packed_and_hubness(mb48)
-            if packed_hub is not None:
-                nar_scores: dict[str, float] | None = None
-                if self.db_conn is not None:
-                    try:
-                        has_fts = self.db_conn.execute(
-                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fts_narrations'"
-                        ).fetchone()
-                        if has_fts is not None:
-                            dense_nar_p = self.fast_reranker_dir.parent / "offline_narrations_tune.npz"
-                            q_sig = cl_embs_mb["sig400"].mean(axis=0) if "sig400" in cl_embs_mb else None
-                            nar_scores = score_offline_narrations(
-                                query,
-                                cand_vids,
-                                db_path=self.db_path,
-                                dense_npz_path=dense_nar_p if dense_nar_p.is_file() else None,
-                                query_vec=q_sig,
-                            )
-                    except Exception:
-                        nar_scores = None
-
-                base_cand_scores = [base_3bb_map.get(v, 0.0) for v in cand_vids]
-                pool_mat, rf_vid_embs, rf_q_vec = extract_runtime_pool_features(
-                    cand_vids=cand_vids,
-                    base_scores=base_cand_scores,
-                    clause_embs=cl_embs_mb,
-                    rels=sub_clause_rels,
-                    packed=packed_hub,
-                    vpg_signals=vpg_signals,
-                    vpg_extras=vpg_extras,
-                    narration_scores=nar_scores,
-                )
-                has_full_3bb = all(b in active_bbs for b in ("pe_bigg", "pe_l", "sig400"))
-                lgbm_mdl = None
-                eff_fr_mode = "training_free"
-                if has_full_3bb:
-                    lgbm_mdl = self._ensure_fast_reranker("3bb")
-                    if lgbm_mdl is not None:
-                        eff_fr_mode = "lgbm_lambdarank"
-                elif "sig400" in active_bbs:
-                    lgbm_mdl = self._ensure_fast_reranker("1bb")
-                    if lgbm_mdl is not None:
-                        eff_fr_mode = "lgbm_lambdarank_1bb"
-                if lgbm_mdl is not None:
-                    raw_fr = lgbm_mdl.predict_pool(pool_mat)
-                else:
-                    raw_fr = compute_training_free_pool_scores(pool_mat)
-                    eff_fr_mode = "training_free"
-
-                mu_fr = float(np.mean(raw_fr)) if raw_fr.size else 0.0
-                sd_fr = max(1e-5, float(np.std(raw_fr))) if raw_fr.size else 1.0
-                fr_map = {
-                    vid: round(0.50 + 0.15 * float((sc - mu_fr) / sd_fr), 5)
-                    for vid, sc in zip(cand_vids, raw_fr.tolist())
-                }
-                mom_by_vid = {m.video_id: m for m in final_results}
-                ordered_fr = sorted(cand_vids, key=lambda v: (-fr_map.get(v, 0.0), v))
-                mmr_applied = False
-                if diversity_lambda is not None and 0.0 <= float(diversity_lambda) < 1.0 and rf_vid_embs:
-                    ordered_fr = apply_mmr_rerank(
-                        ordered_fr,
-                        fr_map,
-                        rf_vid_embs,
-                        diversity_lambda=float(diversity_lambda),
-                        top_k=len(ordered_fr),
-                    )
-                    mmr_applied = True
-                    # Preserve MMR selection rank deterministically via tiny tie-preserving offset
-                    fr_map = {
-                        vid: round(0.95 - 0.015 * float(pos), 5)
-                        for pos, vid in enumerate(ordered_fr)
-                    }
-
-                new_moms = [
-                    dataclass_replace(
-                        mom_by_vid[vid],
-                        ranking_score=fr_map[vid],
-                        match_status=f"visual+lean_vpg+{eff_fr_mode}",
-                    )
-                    for vid in ordered_fr
-                    if vid in mom_by_vid
-                ]
-                if new_moms:
-                    final_results = new_moms
-                    cand_moments = list(new_moms)
-                    fast_rerank_info = {
-                        "mode": eff_fr_mode,
-                        "applied": True,
-                        "mmr_applied": mmr_applied,
-                        "diversity_lambda": float(diversity_lambda) if diversity_lambda is not None else None,
-                        "active_backbones": list(active_bbs),
-                    }
-            t_fast_rerank_ms = round((time.perf_counter() - t_fr0) * 1000.0, 2)
-
-        self._last_rf_state = {
-            "snapshot_id": "corpus_current",
-            "moments_by_vid": {m.video_id: m for m in cand_moments},
-            "base_scores": {m.video_id: float(m.ranking_score) for m in cand_moments},
-            "video_embs": rf_vid_embs,
-            "query_vec": rf_q_vec,
-        }
-        lex_boosted_vids: list[str] = []
-        if lex_map and final_results:
-            med_vis_3bb = float(np.median([base_3bb_map.get(v, 0.0) for v in cand_vids])) if cand_vids else 0.0
-            boosted_results: list[RankedMoment] = []
-            for mom in final_results:
-                li = lex_map.get(mom.video_id)
-                v_3bb = float(base_3bb_map.get(mom.video_id, 0.0))
-                if li is not None and li["specificity_ok"] and v_3bb >= (med_vis_3bb - 0.08):
-                    lex_bonus = min(
-                        0.24,
-                        0.125 * min(1.5, float(li["ocr_score"])) + 0.105 * min(1.5, float(li["asr_score"])),
-                    )
-                    if lex_bonus > 0.0:
-                        tags: list[str] = []
-                        if li["ocr_score"] > 0.0 and "ocr" not in mom.match_status:
-                            tags.append("ocr")
-                        if li["asr_score"] > 0.0 and "asr" not in mom.match_status:
-                            tags.append("asr")
-                        new_status = f"{mom.match_status}+{'+'.join(tags)}" if tags else mom.match_status
-                        new_sc = round(float(mom.ranking_score) + lex_bonus, 5)
-                        mom = dataclass_replace(mom, ranking_score=new_sc, match_status=new_status)
-                        self._last_rf_state["moments_by_vid"][mom.video_id] = mom
-                        self._last_rf_state["base_scores"][mom.video_id] = float(new_sc)
-                        lex_boosted_vids.append(mom.video_id)
-                boosted_results.append(mom)
-            if lex_boosted_vids:
-                boosted_results.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
-                final_results = boosted_results
-                cand_moments = list(boosted_results)
-        # Extend beyond Top-24 using ranked shortlist videos (e.g. Top-100 AI Challenge) without disturbing Top-24 order
-        if int(top_k) > len(final_results):
-            seen_top = {m.video_id for m in final_results}
-            min_top_sc = min((float(m.ranking_score) for m in final_results), default=0.5)
-            extra_offset = 0
-            for cvid, _s1_sc in shortlist_3bb:
-                if len(final_results) >= int(top_k):
-                    break
-                if cvid in seen_top:
-                    continue
-                seen_top.add(cvid)
-                extra_offset += 1
-                v_dur = float(self.video_durations.get(cvid, 60.0))
-                kf_list = self.video_keyframes.get(cvid, [])
-                mb_pts_v, mb_fscores_v = _mb_frame_scores_for_video(cvid)
-                if kf_list:
-                    best_idx, rep_t, _ = _select_best_scoring_keyframe(
-                        kf_list,
-                        0.0,
-                        v_dur,
-                        mb_pts=mb_pts_v,
-                        mb_frame_scores=mb_fscores_v,
-                        kf_matrix=self.video_kf_matrix.get(cvid),
-                        query_vec_768=q_vec_768_1d,
-                    )
-                    start_sec = max(0.0, rep_t - 4.0)
-                    end_sec = min(v_dur, max(start_sec + 1.0, rep_t + 4.0))
-                    s_orig_idx, e_orig_idx, rep_orig_idx, ev_indices = _resolve_moment_frame_indices(
-                        kf_list, start_sec, end_sec, best_idx
-                    )
-                else:
-                    rep_t = 0.5 * v_dur
-                    start_sec, end_sec = max(0.0, rep_t - 4.0), min(v_dur, rep_t + 4.0)
-                    s_orig_idx, e_orig_idx, rep_orig_idx, ev_indices = 0, 0, 0, ()
-
-                ext_sc = round(min_top_sc - 0.01 - 0.001 * float(extra_offset), 5)
-                mom_ext = RankedMoment(
-                    moment_id=f"{cvid}_{round(start_sec, 1)}_{round(end_sec, 1)}",
-                    video_id=cvid,
-                    moment_start_seconds=round(start_sec, 2),
-                    moment_end_seconds=round(end_sec, 2),
-                    start_original_frame_index=s_orig_idx,
-                    end_original_frame_index=e_orig_idx,
-                    representative_original_frame_index=rep_orig_idx,
-                    representative_timestamp_seconds=round(rep_t, 2),
-                    ranking_score=ext_sc,
-                    match_status="visual+shortlist_top_kf",
-                    evidence_frame_indices=ev_indices,
-                    event_spans=(),
-                )
-                final_results.append(mom_ext)
-                cand_moments.append(mom_ext)
-                self._last_rf_state["moments_by_vid"][cvid] = mom_ext
-                self._last_rf_state["base_scores"][cvid] = float(ext_sc)
-                if mb_fscores_v is not None:
-                    fd_e = mb48["frame_data"].get(f"full::{cvid}") or mb48["frame_data"].get(cvid) or {}
-                    if "sig400" in fd_e:
-                        arr_e = np.asarray(fd_e["sig400"], dtype=np.float32)
-                        nrm_e = np.linalg.norm(arr_e.mean(axis=0))
-                        if nrm_e > 1e-8:
-                            self._last_rf_state["video_embs"][cvid] = (arr_e.mean(axis=0) / nrm_e).astype(np.float32)
-
-        t_s2_end = time.perf_counter()
-
-        if stage_callback is not None:
-            t_parse_p = (t_parse_end - t_start) * 1000.0
-            t_encode_p = (t_encode_end - t_parse_end) * 1000.0
-            t_s1_p = (t_s1_end - t_s1_start) * 1000.0
-            t_s2_p = (t_s2_end - t_s1_end) * 1000.0
-            interim_timings = {
-                "t_parse_ms": t_parse_p,
-                "t_encode_ms": t_encode_p,
-                "t_faiss_ms": t_s1_p,
-                "t_fts5_ms": 0.0,
-                "t_fusion_ms": 0.0,
-                "t_boundary_ms": t_s2_p,
-                "t_vpg_ms": t_s2_p,
-                "t_vlm_ms": 0.0,
-                "t_non_neural_ms": t_s1_p + t_s2_p,
-                "t_total_ms": (t_s2_end - t_start) * 1000.0,
-            }
-            interim_diag = {
-                "stage2_retrieval_path": "lean_vpg_cascade_dense128" if (use_dense128 and mb128 is not None) else "lean_vpg_cascade_48f",
-                "lean_vpg_cascade_used": True,
-                "coarse_to_fine_applied": bool(c2f_applied),
-                "adaptive_density_mode": (
-                    "dense128"
-                    if (use_dense128 and mb128 is not None)
-                    else ("c2f_48f_to_128f" if c2f_applied else "48f")
-                ),
-                "vlm_pending": bool(self.vlm_reranker is not None and self.vlm_reranker.enabled),
-            }
-            qg_p = getattr(routing_plan, "query_graph", None) if routing_plan is not None else None
-            p_status_p = str(getattr(getattr(qg_p, "parser", None), "status", None) or "validated")
-            try:
-                stage_callback(
-                    "stage1_vpg",
-                    {
-                        "moments": list(final_results[:top_k]),
-                        "timings": interim_timings,
-                        "diagnostics": interim_diag,
-                        "query_graph": qg_p.to_dict() if qg_p is not None else None,
-                        "parser_status": p_status_p,
-                    },
-                )
-            except Exception:
-                pass
-
-        final_results, cand_moments, vlm_rerank_stats = self._apply_vlm_reranker(
-            query,
-            final_results,
-            cand_moments,
-            vpg_chains,
-            ablation_config,
-        )
-        t_end = time.perf_counter()
-
-        t_parse_ms = (t_parse_end - t_start) * 1000.0
-        t_encode_ms = (t_encode_end - t_parse_end) * 1000.0
-        t_s1_ms = (t_s1_end - t_s1_start) * 1000.0
-        t_s2_vpg_ms = (t_s2_end - t_s1_end) * 1000.0
-        t_vlm_ms = (t_end - t_s2_end) * 1000.0
-        t_total_ms = (t_end - t_start) * 1000.0
-
-        self.last_timings = {
-            "t_parse_ms": t_parse_ms,
-            "t_encode_ms": t_encode_ms,
-            "t_faiss_ms": t_s1_ms,
-            "t_fts5_ms": 0.0,
-            "t_fusion_ms": 0.0,
-            "t_boundary_ms": t_s2_vpg_ms + t_vlm_ms,
-            "t_vpg_ms": t_s2_vpg_ms,
-            "t_fast_rerank_ms": t_fast_rerank_ms,
-            "t_vlm_ms": t_vlm_ms,
-            "t_non_neural_ms": t_s1_ms + t_s2_vpg_ms + t_vlm_ms,
-            "t_total_ms": t_total_ms,
-        }
-        ranked_vids_out = [m.video_id for m in final_results[:top_k]]
-        qg_obj = getattr(routing_plan, "query_graph", None) if routing_plan is not None else None
-        parser_status = str(getattr(getattr(qg_obj, "parser", None), "status", None) or "unknown")
-        self.last_diagnostics = {
-            "lexical_status": "lean_ocr_asr_fused" if lex_boosted_vids else ("lean_ocr_asr_checked" if (lex_counts["ocr_hits"] or lex_counts["asr_hits"] or lex_counts["e5_hits"]) else "lean_no_lexical_hits"),
-            "lexical_lean": {**lex_counts, "boosted_vids": lex_boosted_vids[:10]},
-            "modality_intent": modality_intent,
-            "p85_coverage_mode": self.p85_coverage_mode,
-            "stage2_retrieval_path": "lean_vpg_cascade_dense128" if (use_dense128 and mb128 is not None) else "lean_vpg_cascade_48f",
-            "lean_vpg_cascade_used": True,
-            "online_text_encoded": bool(online_used),
-            "embedding_source": "online" if online_used else ("store" if active_bbs else "none"),
-            "active_mb_backbones": list(active_bbs),
-            "event_clauses": list(sub_clauses),
-            "event_clause_ids": list(sub_clause_ids),
-            "event_relations_to_prev": list(sub_clause_rels),
-            "temporal_edges": [dict(e) for e in temporal_edges],
-            "event_chain_source": event_chain_source,
-            "parser_status": parser_status,
-            "fallback_reason": None,
-            "coarse_to_fine_applied": bool(c2f_applied),
-            "adaptive_density_mode": (
-                "dense128"
-                if (use_dense128 and mb128 is not None)
-                else ("c2f_48f_to_128f" if c2f_applied else "48f")
-            ),
-            "visual_candidate_ids": cand_vids,
-            "union_candidate_ids": cand_vids,
-            "union_dedup_vids": cand_vids,
-            "pre_rerank_video_ids": cand_vids,
-            "shortlist_before_rerank_vids": cand_vids,
-            "ranked_video_ids": ranked_vids_out,
-            "all_candidate_moments": cand_moments,
-            "grounder_traces": grounder_traces,
-            "grounder_backend_telemetry": grounder_backend_telemetry,
-            "vlm_rerank_enabled": bool(self.vlm_reranker is not None and self.vlm_reranker.enabled),
-            "vlm_rerank_stats": vlm_rerank_stats,
-            "fast_reranker": fast_rerank_info,
-            "query_plan_mode": routing_plan.routing_mode if routing_plan is not None else None,
-            "query_plan_cache_hit": routing_plan.cache_hit if routing_plan is not None else None,
-            "llm_enabled": bool(getattr(getattr(self.query_decomposer, "llm_backend", None), "enabled", False)),
-            "degraded": self._build_degraded_diagnostics(ablation_config),
-            "translation": dict(self.last_translation_info) if self.last_translation_info else None,
-            "feature_flags": {
-                "lean_vpg_cascade": True,
-                "grounder_vpg_alpha": self.grounder_vpg_alpha,
-                "grounder_vpg_rerank_weight": self.grounder_vpg_rerank_weight,
-            },
-        }
-        return final_results[:top_k] if ranking_mode != "diverse_video" else final_results[:top_k]
 
     def _localize_with_grounder_v2(
         self,
@@ -4039,120 +3032,7 @@ class UnifiedMultimodalSearchPipeline:
 
     def _collect_moment_evidence(self, video_id: str, start_ms: float, end_ms: float) -> list[dict[str, Any]]:
         """Collect schema-safe interval-contained OCR, calibrated ASR, and 2D FrameObjects evidence."""
-        if self.db_conn is None:
-            return []
-        evidence: list[dict[str, Any]] = []
-        try:
-            cursor = self.db_conn.cursor()
-            ocr_cols = _table_columns(cursor, "OCRObservations")
-            if ocr_cols:
-                select_cols = ["observation_id", "raw_text", "model_id", "timestamp_ms"]
-                has_ocr_kf = "keyframe_id" in ocr_cols
-                has_ocr_conf = "confidence" in ocr_cols
-                has_ocr_bbox = {"bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"}.issubset(ocr_cols)
-                if has_ocr_kf:
-                    select_cols.append("keyframe_id")
-                if has_ocr_conf:
-                    select_cols.append("confidence")
-                if has_ocr_bbox:
-                    select_cols.extend(["bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"])
-                sql = (
-                    f"SELECT {', '.join(select_cols)} FROM OCRObservations "
-                    "WHERE video_id=? AND timestamp_ms>=? AND timestamp_ms<?"
-                )
-                for row in cursor.execute(sql, (video_id, start_ms, end_ms)):
-                    idx = 4
-                    rec: dict[str, Any] = {
-                        "kind": "ocr_observation",
-                        "evidence_id": row[0],
-                        "text": row[1],
-                        "model_id": row[2],
-                        "timestamp_seconds": float(row[3]) / 1000.0,
-                        "timestamp_ms": float(row[3]),
-                    }
-                    if has_ocr_kf:
-                        rec["keyframe_id"] = row[idx]
-                        idx += 1
-                    if has_ocr_conf:
-                        rec["confidence"] = float(row[idx]) if row[idx] is not None else 0.90
-                        idx += 1
-                    if has_ocr_bbox:
-                        bx1, by1, bx2, by2 = row[idx : idx + 4]
-                        if None not in (bx1, by1, bx2, by2):
-                            rec["bbox"] = (float(bx1), float(by1), float(bx2), float(by2))
-                    evidence.append(rec)
-
-            asr_cols = _table_columns(cursor, "ASRSegments")
-            if asr_cols:
-                has_asr_conf = "confidence" in asr_cols
-                asr_sql = (
-                    "SELECT segment_id, raw_text, model_id, start_ms, end_ms"
-                    + (", confidence" if has_asr_conf else "")
-                    + " FROM ASRSegments WHERE video_id=? AND start_ms>=? AND end_ms<=? AND end_ms>start_ms"
-                )
-                for row in cursor.execute(asr_sql, (video_id, start_ms, end_ms)):
-                    raw_conf = row[5] if has_asr_conf else None
-                    rec = {
-                        "kind": "asr_segment",
-                        "evidence_id": row[0],
-                        "text": row[1],
-                        "model_id": row[2],
-                        "start_seconds": float(row[3]) / 1000.0,
-                        "end_seconds": float(row[4]) / 1000.0,
-                        "confidence": calibrate_asr_confidence(raw_conf),
-                    }
-                    if raw_conf is not None:
-                        rec["raw_confidence"] = float(raw_conf)
-                    evidence.append(rec)
-
-            fo_cols = _table_columns(cursor, "FrameObjects")
-            if fo_cols:
-                fo_select = ["detection_id", "class_name", "timestamp_ms"]
-                has_fo_kf = "keyframe_id" in fo_cols
-                has_fo_conf = "confidence" in fo_cols
-                has_fo_model = "model_id" in fo_cols
-                has_fo_bbox = {"bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"}.issubset(fo_cols)
-                if has_fo_kf:
-                    fo_select.append("keyframe_id")
-                if has_fo_conf:
-                    fo_select.append("confidence")
-                if has_fo_model:
-                    fo_select.append("model_id")
-                if has_fo_bbox:
-                    fo_select.extend(["bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"])
-                fo_sql = (
-                    f"SELECT {', '.join(fo_select)} FROM FrameObjects "
-                    "WHERE video_id=? AND timestamp_ms>=? AND timestamp_ms<?"
-                )
-                for row in cursor.execute(fo_sql, (video_id, start_ms, end_ms)):
-                    idx = 3
-                    cls_name = str(row[1] or "")
-                    rec = {
-                        "kind": "visual_detection",
-                        "evidence_id": row[0],
-                        "class_name": cls_name,
-                        "label": cls_name,
-                        "canonical_class": COCO_SYNONYM_MAP.get(cls_name.lower(), cls_name.lower()),
-                        "timestamp_ms": float(row[2]),
-                        "timestamp_seconds": float(row[2]) / 1000.0,
-                    }
-                    if has_fo_kf:
-                        rec["keyframe_id"] = row[idx]
-                        idx += 1
-                    if has_fo_conf:
-                        rec["confidence"] = float(row[idx]) if row[idx] is not None else 0.85
-                        idx += 1
-                    if has_fo_model:
-                        rec["model_id"] = row[idx]
-                        idx += 1
-                    if has_fo_bbox:
-                        bx1, by1, bx2, by2 = row[idx : idx + 4]
-                        if None not in (bx1, by1, bx2, by2):
-                            rec["bbox"] = (float(bx1), float(by1), float(bx2), float(by2))
-                    evidence.append(rec)
-        except sqlite3.Error as exc:
-            raise RuntimeError("Relation evidence lookup failed") from exc
-        return evidence
+        return _collect_moment_evidence_impl(self.db_conn, video_id, start_ms, end_ms)
 
     class _ArtifactMismatchError(Exception):
         """Raised when an optional artifact fails snapshot/sidecar/receipt verification."""
@@ -5487,31 +4367,7 @@ class UnifiedMultimodalSearchPipeline:
         quoted_phrases: list[str],
     ) -> str:
         """Classify query modality intent into explicit_ocr, explicit_asr, mixed_multimodal, or pure_visual."""
-        q_pad = f" {query.lower().strip()} "
-        ocr_cues = (
-            " whiteboard ", " blackboard ", " on board ", " subtitle ",
-            " subtitles ", " written ", " reads ", " slide ", " slides ",
-            " title ", " logo ", " on screen ", " text ", " displayed ",
-        )
-        asr_cues = (
-            " explaining ", " caption ", " captions ", " said ", " says ",
-            " saying ", " told ", " tells ", " speaking ", " speaks ",
-            " asked ", " asks ", " talking ", " talks ",
-        )
-        has_ocr = bool(quoted_phrases) or any(cue in q_pad for cue in ocr_cues)
-        has_asr = any(cue in q_pad for cue in asr_cues)
-        if routing_plan is not None:
-            if routing_plan.has_explicit_ocr_intent or bool(routing_plan.ocr_phrases):
-                has_ocr = True
-            if routing_plan.has_explicit_asr_intent or bool(routing_plan.asr_phrases):
-                has_asr = True
-        if has_ocr and has_asr:
-            return "mixed_multimodal"
-        if has_ocr:
-            return "explicit_ocr"
-        if has_asr:
-            return "explicit_asr"
-        return "pure_visual"
+        return classify_modality_intent(query, routing_plan, quoted_phrases)
 
     def search(
         self,
@@ -5525,6 +4381,7 @@ class UnifiedMultimodalSearchPipeline:
         stage_callback: Callable[[str, dict[str, Any]], None] | None = None,
         translate_vi: bool = True,
         diversity_lambda: float | None = None,
+        ground_full_top_k: bool | None = None,
     ) -> list[RankedMoment]:
         """Execute full 7-stage multimodal search pipeline."""
         if not query.strip() or self.augmented_embeddings is None or len(self.augmented_embeddings) == 0:
@@ -5537,6 +4394,7 @@ class UnifiedMultimodalSearchPipeline:
 
         t_start = time.perf_counter()
         original_query = query
+        self._last_original_query = original_query
         self.last_translation_info = None
         if translate_vi and self.translator is not None:
             tr_res = self.translator.translate_query(original_query)
@@ -5555,142 +4413,78 @@ class UnifiedMultimodalSearchPipeline:
         # =========================================================================
         # Stage 1: Query Analysis & Vector Construction (864d with B5, B6, C1)
         # =========================================================================
-        routing_plan: ModalityRoutingPlan | None = (
-            self.query_decomposer.decompose(query, mode=mode)
-            if ablation_config not in ("A0", "A1")
-            else None
-        )
-        self.last_routing_plan = routing_plan
-        active_event_chain, temporal_edges, event_chain_source = self._extract_event_chain_from_plan(
-            query,
-            routing_plan,
+        qa = analyze_query_stage(
+            self,
+            original_query=original_query,
+            query=query,
+            mode=mode,
             ablation_config=ablation_config,
         )
-        obj_reqs = extract_object_requirements(query) if ablation_config != "A0" else []
-        if not obj_reqs and routing_plan is not None and routing_plan.object_requirements:
-            obj_reqs = normalize_object_requirements(routing_plan.object_requirements)
-        q_low = query.lower()
+        routing_plan = qa.routing_plan
+        active_event_chain = qa.active_event_chain
+        temporal_edges = qa.temporal_edges
+        event_chain_source = qa.event_chain_source
+        obj_reqs = qa.obj_reqs
+        fts_query = qa.fts_query
+        quoted_phrases = qa.quoted_phrases
+        high_spec_tokens = qa.high_spec_tokens
+        low_spec_tokens = qa.low_spec_tokens
+        proper_nouns_lower = qa.proper_nouns_lower
+        p1 = qa.p1
+        p2 = qa.p2
+        sub_clauses = qa.sub_clauses
+        sub_clause_ids = qa.sub_clause_ids
+        sub_clause_rels = qa.sub_clause_rels
+        t_parse_end = qa.t_parse_end
 
-        if obj_reqs:
-            if any(w in q_low for w in ["watch ", "watches", "watching"]):
-                obj_reqs = [o for o in obj_reqs if o["class_name"] != "clock"]
-        else:
-            obj_reqs = []
-
-        if ablation_config != "A0":
-            existing_classes = {o["class_name"] for o in obj_reqs}
-            supplemental_mappings = [
-                (["cycle", "cycling", "cyclist", "bicycles", "riding a bike"], "bicycle"),
-                (["driving", "drive", "steering", "driver"], "car"),
-                (["horseback", "riding a horse"], "horse"),
-                (["skiing", "skier"], "skis"),
-                (["surfing", "surfer"], "surfboard"),
-                (["skateboarding", "skater"], "skateboard"),
-                (["tennis"], "tennis racket"),
-                (["baseball"], "baseball bat"),
-                (["cutting", "chopping", "slicing"], "knife"),
-                (["reading"], "book"),
-                (["talking on phone", "texting"], "cell phone"),
-                (["computer", "desktop"], "laptop"),
-                (["cat", "cats", "kitten"], "cat"),
-                (["dog", "dogs", "puppy"], "dog"),
-                (["cup", "cups"], "cup"),
-                (["tie", "necktie"], "tie"),
-            ]
-            for keywords, target_cls in supplemental_mappings:
-                if target_cls not in existing_classes:
-                    if any(re.search(rf"\b{kw}\b", q_low) for kw in keywords):
-                        obj_reqs.append({
-                            "class_name": target_cls,
-                            "canonical_class": COCO_SYNONYM_MAP.get(target_cls, target_cls),
-                            "cardinality": 1,
-                            "count": 1,
-                            "mention": keywords[0],
-                        })
-                        existing_classes.add(target_cls)
-            for req in obj_reqs:
-                if "canonical_class" not in req:
-                    rc = str(req.get("class_name", "")).lower()
-                    req["canonical_class"] = COCO_SYNONYM_MAP.get(rc, rc)
-
-        fts_query, quoted_phrases, high_spec_tokens, low_spec_tokens, proper_nouns_lower = (
-            self.prepare_fts5_query_and_tokens(original_query)
+        use_lean_cascade = self.lean_vpg_cascade if lean_vpg is None else bool(lean_vpg)
+        should_try_lean = bool(
+            mode != "fast"
+            and use_lean_cascade
+            and ablation_config not in ("A0", "A1")
+            and self.enable_grounder_v2
+            and self.multibackbone_features_dir is not None
         )
 
-        p1 = query
-        p2 = f"a video frame showing {query}"
-        sub_clauses = [ec.text for ec in active_event_chain]
-        sub_clause_ids = [ec.clause_id for ec in active_event_chain]
-        sub_clause_rels = [ec.relation_to_prev for ec in active_event_chain]
+        def _compute_768_and_864() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            vecs = self.encode_texts([p1, p2] + sub_clauses)
+            ens_v = 0.75 * vecs[0] + 0.25 * vecs[1]
+            ens_v /= (np.linalg.norm(ens_v) + 1e-8)
+            pq_768 = ens_v.reshape(1, -1)
+            self._last_primary_q_768 = pq_768.copy()
+            pq_864 = build_query_864d_vector(
+                pq_768,
+                query,
+                self.coco_idf_map,
+                precomputed_obj_reqs=obj_reqs,
+            )
+            return vecs, pq_768, pq_864, pq_864.reshape(1, -1)
 
-        t_parse_end = time.perf_counter()
-
-        batch_texts = [p1, p2] + sub_clauses
-        batch_vecs = self.encode_texts(batch_texts)
-
-        ens = 0.75 * batch_vecs[0] + 0.25 * batch_vecs[1]
-        ens /= (np.linalg.norm(ens) + 1e-8)
-        primary_q_768 = ens.reshape(1, -1)
-        self._last_primary_q_768 = primary_q_768.copy()
-
-        primary_q_864 = build_query_864d_vector(
-            primary_q_768,
-            query,
-            self.coco_idf_map,
-            precomputed_obj_reqs=obj_reqs,
-        )
-        primary_q_864_mat = primary_q_864.reshape(1, -1)
+        batch_vecs: np.ndarray | None = None
+        primary_q_768: np.ndarray | None = None
+        primary_q_864: np.ndarray | None = None
+        primary_q_864_mat: np.ndarray | None = None
+        if (not should_try_lean) or (self.defer_768_encode_mode == "always"):
+            batch_vecs, primary_q_768, primary_q_864, primary_q_864_mat = _compute_768_and_864()
         t_encode_end = time.perf_counter()
         modality_intent = self._classify_modality_intent(query, routing_plan, quoted_phrases)
 
         # Fast mode exit: visual vector search only
         if mode == "fast":
-            search_depth = min(self.search_depth, self.aug_index.ntotal)
-            scores, fids = self.aug_index.search(primary_q_864_mat, search_depth)
-            fast_results: list[RankedMoment] = []
-            seen_fast_vids = set()
-            for fid, sc in zip(fids[0], scores[0]):
-                if fid not in self.keyframe_map:
-                    continue
-                info = self.keyframe_map[fid]
-                vid = info["video_id"]
-                if not self._video_passes_filters(vid, filters):
-                    continue
-                if ranking_mode == "diverse_video" and vid in seen_fast_vids:
-                    continue
-                seen_fast_vids.add(vid)
-                t_sec = info["pts_time"]
-                v_dur = self.video_durations.get(vid, t_sec + 4.0)
-                fast_results.append(RankedMoment(
-                    moment_id=f"{vid}_{round(t_sec, 1)}",
-                    video_id=vid,
-                    moment_start_seconds=max(0.0, round(t_sec - 2.0, 2)),
-                    moment_end_seconds=min(v_dur, round(t_sec + 2.0, 2)),
-                    start_original_frame_index=info.get("source_frame_index", 0),
-                    end_original_frame_index=info.get("source_frame_index", 0),
-                    representative_original_frame_index=info.get("source_frame_index", 0),
-                    representative_timestamp_seconds=round(t_sec, 2),
-                    ranking_score=round(float(sc), 5),
-                    match_status="visual",
-                ))
-                if len(fast_results) >= top_k:
-                    break
-            t_fast_end = time.perf_counter()
-            self.last_timings = {
-                "t_parse_ms": (t_parse_end - t_start) * 1000.0,
-                "t_encode_ms": (t_encode_end - t_parse_end) * 1000.0,
-                "t_faiss_ms": (t_fast_end - t_encode_end) * 1000.0,
-                "t_fts5_ms": 0.0,
-                "t_fusion_ms": 0.0,
-                "t_boundary_ms": 0.0,
-                "t_non_neural_ms": (t_fast_end - t_encode_end) * 1000.0,
-                "t_total_ms": (t_fast_end - t_start) * 1000.0,
-            }
-            return fast_results
+            return execute_fast_search(
+                self,
+                original_query=original_query,
+                primary_q_864_mat=primary_q_864_mat,
+                top_k=top_k,
+                ranking_mode=ranking_mode,
+                filters=filters,
+                t_start=t_start,
+                t_parse_end=t_parse_end,
+                t_encode_end=t_encode_end,
+            )
 
-        use_lean_cascade = self.lean_vpg_cascade if lean_vpg is None else bool(lean_vpg)
         lean_fallback_reasons: list[str] = []
-        if use_lean_cascade and ablation_config not in ("A0", "A1"):
+        if should_try_lean:
             lean_clauses = list(sub_clauses) if sub_clauses else [query]
             lean_clause_ids = list(sub_clause_ids) if sub_clause_ids else ["e0"]
             lean_clause_rels = list(sub_clause_rels) if sub_clause_rels else ["start"]
@@ -5714,2620 +4508,143 @@ class UnifiedMultimodalSearchPipeline:
                 t_encode_end=t_encode_end,
                 stage_callback=stage_callback,
                 diversity_lambda=diversity_lambda,
+                lazy_864_fn=_compute_768_and_864,
+                ground_full_top_k=ground_full_top_k,
             )
             if lean_out is not None:
                 return lean_out
+        if batch_vecs is None or primary_q_768 is None or primary_q_864 is None or primary_q_864_mat is None:
+            t_laz0 = time.perf_counter()
+            batch_vecs, primary_q_768, primary_q_864, primary_q_864_mat = _compute_768_and_864()
+            t_encode_end += time.perf_counter() - t_laz0
         stage2_fallback_reason = lean_fallback_reasons[0] if lean_fallback_reasons else None
 
-        # =========================================================================
-        # Stage 2: FAISS IP Retrieval & Multi-Clause Sequential Alignment (B4, B11)
-        # =========================================================================
-        ntotal_aug = int(self.aug_index.ntotal) if self.aug_index is not None else len(self.augmented_embeddings)
-        avg_kf_per_vid = float(ntotal_aug) / max(1.0, float(len(self.video_keyframes)))
-        density_scale = min(2.5, max(1.0, avg_kf_per_vid / 10.0))
-        search_depth = min(ntotal_aug, int(round(self.search_depth * density_scale)))
-        visual_candidates: list[dict[str, Any]] = []
-        video_anchor_windows: dict[str, tuple[float, float]] = {}
-        video_event_chains: dict[str, EventChainLocalizationResult] = {}
-        vpg_rerank_signals: dict[str, tuple[float, float]] = {}
-        video_min_clause_sim: dict[str, float] = {}
-        stage2_retrieval_path = "uninitialized"
-        prefetched_vpg: dict[str, EventChainLocalizationResult] = {}
-        active_sims_768_all: np.ndarray | None = None
-        active_sims_864_all: np.ndarray | None = None
-        active_sims_comb_all: np.ndarray | None = None
-        clause_sims_all: np.ndarray | None = None
-        sub_vecs_768_mat: np.ndarray | None = None
-        self._active_query_sims = None
-        video_proposal_stats: dict[str, Any] = {
-            "mode": self.video_proposal_mode,
-            "selected_videos_count": 0,
-            "clip_reserved_count": 0,
-            "anchors_emitted": 0,
-            "top10_videos": [],
-        }
-
-        if sub_clauses and ablation_config not in ("A0", "A1"):
-            sub_vecs_768 = batch_vecs[2:]
-            sub_vecs_768_mat = np.asarray(sub_vecs_768, dtype=np.float32)
-            sub_q_864 = [
-                build_query_864d_vector(sv, sc, self.coco_idf_map)
-                for sv, sc in zip(sub_vecs_768, sub_clauses)
-            ]
-            sub_q_864_mat = np.vstack([np.asarray(sv, dtype=np.float32).reshape(1, -1) for sv in sub_q_864])
-            all_864_vecs = np.vstack([primary_q_864_mat, sub_q_864_mat])
-            has_matched_768 = (
-                self.all_embeddings is not None
-                and len(self.all_embeddings) == len(self.augmented_embeddings)
-                and len(self.augmented_embeddings) > 0
-            )
-            # Vectorized OpenBLAS GEMM across all query clauses with C-contiguous corpus layout
-            if has_matched_768:
-                all_768_vecs = np.vstack([primary_q_768] + [sv.reshape(1, -1) for sv in sub_vecs_768])
-                all_sims_768, all_sims_864 = self._compute_768_and_864_sims(all_768_vecs, all_864_vecs)
-                active_sims_768_all = all_sims_768[0]
-                active_sims_864_all = all_sims_864[0]
-                all_sims_mat = (0.70 * all_sims_768 + 0.30 * all_sims_864).astype(np.float32)
-                active_sims_comb_all = all_sims_mat[0]
-            else:
-                all_sims_864 = (self.augmented_embeddings @ np.ascontiguousarray(all_864_vecs.T, dtype=np.float32)).T
-                active_sims_864_all = all_sims_864[0]
-                all_sims_mat = all_sims_864
-                active_sims_comb_all = active_sims_864_all
-            clause_sims_all = all_sims_mat[1:] if len(all_sims_mat) > 1 else None
-            valid_mask = self._build_stage2_valid_mask(all_sims_mat.shape[1], filters)
-            k_part = min(search_depth, int(np.count_nonzero(valid_mask)))
-            stage2_retrieval_path = "multiclause_exact_numpy"
-
-            ids_batch_list: list[np.ndarray] = []
-            scores_batch_list: list[np.ndarray] = []
-            for row_sims in all_sims_mat:
-                top_fids, top_scores = self._select_topk_valid_frames(row_sims, valid_mask, k_part)
-                ids_batch_list.append(np.asarray(top_fids, dtype=np.int64))
-                scores_batch_list.append(np.asarray(top_scores, dtype=np.float32))
-
-            full_scores = scores_batch_list[0] if scores_batch_list else np.zeros(0, dtype=np.float32)
-            full_ids = ids_batch_list[0] if ids_batch_list else np.zeros(0, dtype=np.int64)
-            full_map = dict(zip(full_ids.tolist(), full_scores.tolist()))
-
-            clause_maps = [
-                dict(zip(ids_batch_list[i + 1].tolist(), scores_batch_list[i + 1].tolist()))
-                for i in range(len(sub_clauses))
-            ]
-
-            cand_faiss_ids = set(full_ids.tolist())
-            for c_ids in ids_batch_list[1:]:
-                cand_faiss_ids.update(c_ids.tolist())
-
-            cand_vids = {
-                self.keyframe_map[fid]["video_id"]
-                for fid in cand_faiss_ids
-                if fid in self.keyframe_map
-            }
-            video_seq_scores: dict[str, float] = {}
-
-            # Preliminary scoring to prune candidates before running costly sequential alignment DP
-            vid_full_max: dict[str, float] = defaultdict(float)
-            vid_clause_max: dict[str, list[float]] = defaultdict(lambda: [0.0] * len(sub_clauses))
-
-            for fid in cand_faiss_ids:
-                if fid not in self.keyframe_map:
-                    continue
-                vid = self.keyframe_map[fid]["video_id"]
-                if fid in full_map:
-                    if full_map[fid] > vid_full_max[vid]:
-                        vid_full_max[vid] = float(full_map[fid])
-                for i, cm in enumerate(clause_maps):
-                    if fid in cm and cm[fid] > vid_clause_max[vid][i]:
-                        vid_clause_max[vid][i] = float(cm[fid])
-
-            is_long_multievent = len(sub_clauses) >= 3 or len(query.split()) > 30
-            vid_prelim_scores: dict[str, float] = {}
-            for vid in cand_vids:
-                s_full = vid_full_max.get(vid, 0.0)
-                cl_vals = vid_clause_max[vid]
-                s_cl_avg = sum(cl_vals) / max(1, len(cl_vals))
-                s_cl_min = min(cl_vals) if cl_vals else 0.0
-                s_cl_maxsim = 0.75 * s_cl_avg + 0.25 * s_cl_min
-                if is_long_multievent and len(sub_clauses) >= 2:
-                    vid_prelim_scores[vid] = 0.35 * s_full + 0.65 * s_cl_maxsim
-                else:
-                    vid_prelim_scores[vid] = 0.65 * s_full + 0.35 * s_cl_avg
-
-            # Top-35 candidate videos for sequential alignment DP
-            top_aligned_vids = sorted(cand_vids, key=lambda v: (-vid_prelim_scores.get(v, 0.0), v))[:35]
-
-            vpg_batch_active = False
-            if self.enable_grounder_v2 and len(sub_clauses) >= 2 and self.multibackbone_features_dir is not None:
-                vpg_top_vids = top_aligned_vids[: self.grounder_v2_top_k_videos]
-                prefetched_vpg = self._batch_localize_with_grounder_v2(
-                    vpg_top_vids,
-                    sub_clause_ids,
-                    sub_clauses,
-                    sub_clause_rels,
-                    vpg_signals_out=vpg_rerank_signals,
-                    telemetry_list_out=grounder_backend_telemetry,
-                    grounder_traces_out=(grounder_traces if self.enable_grounder_trace else None),
-                    rank_hints={v: r for r, v in enumerate(vpg_top_vids)},
-                    stage_tag="stage2",
-                )
-                vpg_batch_active = bool(prefetched_vpg)
-
-            for cvid_rank, cvid in enumerate(top_aligned_vids):
-                kf_list = self.video_keyframes.get(cvid, [])
-                if len(kf_list) >= 2:
-                    cand_ts = self.video_kf_pts.get(cvid) or [kf["pts_time"] for kf in kf_list]
-                    cand_mat = self.video_kf_matrix.get(cvid)
-                    if cand_mat is None:
-                        kf_fids = [int(kf["faiss_id"]) for kf in kf_list]
-                        cand_mat = self.augmented_embeddings[kf_fids]
-
-                    use_se_viterbi = (
-                        routing_plan is not None
-                        and (
-                            routing_plan.routing_mode == "llm_compact"
-                            or routing_plan.has_temporal_constraints
-                        )
-                        and len(sub_q_864) >= 2
-                        and cand_mat.shape[0] >= 2
-                        and (
-                            routing_plan.has_temporal_constraints
-                            or (len(routing_plan.ocr_phrases) + len(routing_plan.asr_phrases)) >= 1
-                        )
-                    )
-                    clause_frame_sims: np.ndarray | None = None
-                    cvid_fids = self.video_kf_fids.get(cvid) or [int(kf["faiss_id"]) for kf in kf_list]
-                    if has_matched_768:
-                        if len(cvid_fids) == len(cand_ts) and all(0 <= fid < all_sims_mat.shape[1] for fid in cvid_fids):
-                            clause_frame_sims = all_sims_mat[1:, cvid_fids]
-                    if clause_frame_sims is None:
-                        clause_frame_sims = sub_q_864_mat @ cand_mat.T
-                    per_clause_max = np.max(clause_frame_sims, axis=1)
-                    mv_set_sim = 0.65 * float(np.mean(per_clause_max)) + 0.35 * float(np.min(per_clause_max))
-                    video_min_clause_sim[cvid] = float(np.min(per_clause_max))
-
-                    if vpg_batch_active and cvid_rank >= self.grounder_v2_top_k_videos and cvid not in prefetched_vpg:
-                        video_seq_scores[cvid] = mv_set_sim
-                        continue
-
-                    seq_score = 0.0
-                    anchor_win: tuple[float, float] | None = None
-                    cand_ords = [
-                        int(kf.get("source_frame_index", i_k))
-                        for i_k, kf in enumerate(kf_list)
-                    ]
-                    frame_embs_768: np.ndarray | None = None
-                    if (
-                        has_matched_768
-                        and len(cvid_fids) == len(cand_ts)
-                        and self.all_embeddings is not None
-                        and len(self.all_embeddings) > 0
-                    ):
-                        kf_fids_np = np.asarray(cvid_fids, dtype=np.int64)
-                        if int(kf_fids_np.max()) < len(self.all_embeddings):
-                            frame_embs_768 = self.all_embeddings[kf_fids_np]
-
-                    if cvid in prefetched_vpg:
-                        gv2_res = prefetched_vpg[cvid]
-                        video_event_chains[cvid] = gv2_res
-                        anchor_win = (float(gv2_res.overall_start_sec), float(gv2_res.overall_end_sec))
-                        cand_ts_np = np.asarray(cand_ts, dtype=np.float64)
-                        span_sims: list[float] = []
-                        for k_sp, sp in enumerate(gv2_res.spans):
-                            in_sp = (cand_ts_np >= sp.start_sec) & (cand_ts_np <= sp.end_sec)
-                            if np.any(in_sp):
-                                span_sims.append(float(np.mean(clause_frame_sims[k_sp, in_sp])))
-                            else:
-                                span_sims.append(float(per_clause_max[k_sp]))
-                        dom_bonus = 0.05 * float(np.clip(gv2_res.directional_order_margin, -2.0, 2.0))
-                        seq_score = float(np.mean(span_sims)) + dom_bonus
-                    elif (
-                        self.enable_grounder_v2
-                        and len(sub_clauses) >= 2
-                        and cvid_rank < self.grounder_v2_top_k_videos
-                    ):
-                        tr_s2: dict[str, Any] | None = {} if self.enable_grounder_trace else None
-                        tel_s2: dict[str, Any] = {"stage": "stage2", "rank_hint": int(cvid_rank)}
-                        gv2_res = self._localize_with_grounder_v2(
-                            cvid,
-                            cand_ts,
-                            cand_ords,
-                            clause_frame_sims,
-                            sub_clause_ids,
-                            sub_clauses,
-                            sub_clause_rels,
-                            frame_embs_768=frame_embs_768,
-                            clause_embeddings=sub_vecs_768_mat,
-                            trace_out=tr_s2,
-                            telemetry_out=tel_s2,
-                        )
-                        grounder_backend_telemetry.append(tel_s2)
-                        if "vpg_vid_match" in tel_s2 and "vpg_span_align" in tel_s2:
-                            vpg_rerank_signals[cvid] = (
-                                float(tel_s2["vpg_vid_match"]),
-                                float(tel_s2["vpg_span_align"]),
-                            )
-                        if tr_s2:
-                            grounder_traces[cvid] = tr_s2
-                        if gv2_res is not None:
-                            video_event_chains[cvid] = gv2_res
-                            anchor_win = (float(gv2_res.overall_start_sec), float(gv2_res.overall_end_sec))
-                            cand_ts_np = np.asarray(cand_ts, dtype=np.float64)
-                            span_sims: list[float] = []
-                            for k_sp, sp in enumerate(gv2_res.spans):
-                                in_sp = (cand_ts_np >= sp.start_sec) & (cand_ts_np <= sp.end_sec)
-                                if np.any(in_sp):
-                                    span_sims.append(float(np.mean(clause_frame_sims[k_sp, in_sp])))
-                                else:
-                                    span_sims.append(float(per_clause_max[k_sp]))
-                            dom_bonus = 0.05 * float(np.clip(gv2_res.directional_order_margin, -2.0, 2.0))
-                            seq_score = float(np.mean(span_sims)) + dom_bonus
-
-                    if use_se_viterbi and cvid not in video_event_chains:
-                        w_ocr_v = 0.7 if routing_plan.has_explicit_ocr_intent else 0.4
-                        w_asr_v = 0.7 if routing_plan.has_explicit_asr_intent else 0.4
-                        ocr_curves, asr_curves, modal_avail = self._build_clause_multimodal_curves(
-                            cvid,
-                            cand_ts,
-                            sub_clauses,
-                            routing_plan.ocr_phrases,
-                            routing_plan.asr_phrases,
-                        )
-                        viterbi_availability[cvid] = modal_avail
-                        chain_res = localize_event_chain_dp(
-                            timestamps_sec=cand_ts,
-                            event_vis_curves=clause_frame_sims,
-                            clause_ids=sub_clause_ids,
-                            clause_texts=sub_clauses,
-                            relations_to_prev=sub_clause_rels,
-                            event_ocr_curves=ocr_curves,
-                            event_asr_curves=asr_curves,
-                            event_weights=[(1.0, w_ocr_v, w_asr_v)] * len(sub_q_864),
-                            frame_ordinals=cand_ords,
-                            v_dur_sec=self.video_durations.get(cvid),
-                            max_gap_sec=35.0,
-                        )
-                        if chain_res is not None:
-                            seq_score = float(chain_res.avg_score)
-                            anchor_win = (float(chain_res.overall_start_sec), float(chain_res.overall_end_sec))
-                            video_event_chains[cvid] = chain_res
-                    if anchor_win is None:
-                        seq_score, anchor_win = align_sequential_keyframe_clauses(
-                            cand_matrix=cand_mat,
-                            cand_timestamps=cand_ts,
-                            clause_vectors=sub_q_864,
-                            max_transition_sec=35.0,
-                            precomputed_clause_curves=clause_frame_sims,
-                        )
-                        if len(sub_clauses) >= 2 and clause_frame_sims.shape[0] >= 2:
-                            chain_res_vis = localize_event_chain_dp(
-                                timestamps_sec=cand_ts,
-                                event_vis_curves=clause_frame_sims,
-                                clause_ids=sub_clause_ids,
-                                clause_texts=sub_clauses,
-                                relations_to_prev=sub_clause_rels,
-                                frame_ordinals=cand_ords,
-                                v_dur_sec=self.video_durations.get(cvid),
-                                max_gap_sec=45.0,
-                            )
-                            if chain_res_vis is not None:
-                                video_event_chains[cvid] = chain_res_vis
-                    if len(sub_clauses) >= 2 and clause_frame_sims.shape[0] >= 2:
-                        t_sot_score = temporal_sinkhorn_alignment_score(
-                            clause_frame_sims,
-                            timestamps_sec=cand_ts,
-                            max_gap_sec=35.0,
-                        )
-                        multi_clause_blend = 0.70 * mv_set_sim + 0.30 * t_sot_score
-                        seq_score = (0.80 * seq_score + 0.20 * multi_clause_blend) if seq_score > 0.0 else multi_clause_blend
-                    video_seq_scores[cvid] = seq_score
-                    if anchor_win is not None:
-                        video_anchor_windows[cvid] = anchor_win
-
-            if is_long_multievent and len(sub_clauses) >= 2:
-                seq_weight = 0.55
-            elif routing_plan is not None and routing_plan.routing_mode == "llm_compact" and routing_plan.has_temporal_constraints:
-                seq_weight = 0.45
-            else:
-                seq_weight = 0.35
-            scored_visual: list[tuple[int, float]] = []
-            for fid in cand_faiss_ids:
-                if fid not in self.keyframe_map:
-                    continue
-                # B4: Exact sub-clause full score fallback
-                if fid in full_map:
-                    s_full = float(full_map[fid])
-                else:
-                    s_full_864 = float(np.dot(self.augmented_embeddings[fid], primary_q_864.flatten()))
-                    if has_matched_768:
-                        s_full_768 = float(np.dot(self.all_embeddings[fid], primary_q_768.flatten()))
-                        s_full = 0.70 * s_full_768 + 0.30 * s_full_864
-                    else:
-                        s_full = s_full_864
-
-                vid = self.keyframe_map[fid]["video_id"]
-                if vid in video_seq_scores:
-                    s_comb = (1.0 - seq_weight) * s_full + seq_weight * video_seq_scores[vid]
-                else:
-                    c_scores = [float(cm.get(fid, 0.0)) for cm in clause_maps]
-                    s_comb = ensemble_clause_scores(full_score=s_full, clause_scores=c_scores)
-                scored_visual.append((int(fid), float(s_comb)))
-
-            scored_visual.sort(key=lambda x: (-x[1], x[0]))
-            if self.video_proposal_mode != "frame_topk":
-                vis_hits, video_proposal_stats = self._build_video_level_visual_proposals(
-                    scored_visual, None, primary_q_768, filters
-                )
-            else:
-                vis_hits = scored_visual[:search_depth]
-        elif ablation_config == "A0":
-            if self.all_embeddings is not None and len(self.all_embeddings) > 0:
-                sims_768_all = (self.all_embeddings @ primary_q_768.reshape(-1)).astype(np.float32)
-                active_sims_768_all = sims_768_all
-                valid_mask = self._build_stage2_valid_mask(len(sims_768_all), filters)
-                stage2_retrieval_path = "a0_exact_numpy"
-                if self.video_proposal_mode != "frame_topk":
-                    vis_hits, video_proposal_stats = self._build_video_level_visual_proposals(
-                        sims_768_all, valid_mask, primary_q_768, filters
-                    )
-                else:
-                    top_fids, top_scores = self._select_topk_valid_frames(
-                        sims_768_all, valid_mask, search_depth
-                    )
-                    vis_hits = list(zip(top_fids, top_scores))
-            elif self.index is not None and self.index.ntotal > 0:
-                stage2_retrieval_path = "a0_faiss_fallback"
-                fetch_k = (
-                    min(int(self.index.ntotal), max(search_depth * 4, search_depth + 256))
-                    if filters
-                    else min(int(self.index.ntotal), search_depth)
-                )
-                sc_768, id_768 = self.index.search(primary_q_768, fetch_k)
-                scored_a0 = [
-                    (int(fid), float(sc))
-                    for fid, sc in zip(id_768[0], sc_768[0])
-                    if int(fid) in self.keyframe_map
-                    and self._video_passes_filters(self.keyframe_map[int(fid)]["video_id"], filters)
-                ]
-                scored_a0.sort(key=lambda x: (-x[1], x[0]))
-                if self.video_proposal_mode != "frame_topk":
-                    vis_hits, video_proposal_stats = self._build_video_level_visual_proposals(
-                        scored_a0, None, primary_q_768, filters
-                    )
-                else:
-                    vis_hits = scored_a0[:search_depth]
-            else:
-                stage2_retrieval_path = "a0_empty"
-                vis_hits = []
-        else:
-            w_768 = 0.70
-            w_864 = 0.30
-
-            has_matched_768_single = (
-                self.all_embeddings is not None
-                and self.augmented_embeddings is not None
-                and len(self.all_embeddings) == len(self.augmented_embeddings)
-                and len(self.augmented_embeddings) > 0
-            )
-            if has_matched_768_single:
-                sims_768_all, sims_864_all = self._compute_768_and_864_sims(
-                    primary_q_768.reshape(-1),
-                    primary_q_864_mat.reshape(-1),
-                )
-                active_sims_768_all = sims_768_all
-                active_sims_864_all = sims_864_all
-                valid_mask = self._build_stage2_valid_mask(len(sims_864_all), filters)
-                if self.stage2_selection_mode == "exact":
-                    stage2_retrieval_path = "exact_blended_numpy"
-                    sims_comb_all = (w_768 * sims_768_all + w_864 * sims_864_all).astype(np.float32)
-                    active_sims_comb_all = sims_comb_all
-                    if self.video_proposal_mode != "frame_topk":
-                        vis_hits, video_proposal_stats = self._build_video_level_visual_proposals(
-                            sims_comb_all, valid_mask, primary_q_768, filters
-                        )
-                    else:
-                        top_fids, top_scores = self._select_topk_valid_frames(
-                            sims_comb_all, valid_mask, search_depth
-                        )
-                        vis_hits = list(zip(top_fids, top_scores))
-                else:
-                    stage2_retrieval_path = "legacy_union_numpy"
-                    top768_fids, _ = self._select_topk_valid_frames(sims_768_all, valid_mask, search_depth)
-                    top864_fids, _ = self._select_topk_valid_frames(sims_864_all, valid_mask, search_depth)
-                    cand_fids_arr = np.unique(np.asarray(top768_fids + top864_fids, dtype=np.int64))
-                    if cand_fids_arr.size == 0:
-                        vis_hits = []
-                    else:
-                        sims_comb = (
-                            w_768 * sims_768_all[cand_fids_arr]
-                            + w_864 * sims_864_all[cand_fids_arr]
-                        ).astype(np.float32)
-                        scored_union = [
-                            (int(cand_fids_arr[i]), float(sims_comb[i]))
-                            for i in range(cand_fids_arr.size)
-                        ]
-                        scored_union.sort(key=lambda x: (-x[1], x[0]))
-                        if self.video_proposal_mode != "frame_topk":
-                            vis_hits, video_proposal_stats = self._build_video_level_visual_proposals(
-                                scored_union, None, primary_q_768, filters
-                            )
-                        else:
-                            vis_hits = scored_union[:search_depth]
-            else:
-                stage2_retrieval_path = "faiss_fallback"
-                if self.aug_index is not None and self.aug_index.ntotal > 0:
-                    fetch_k = (
-                        min(int(self.aug_index.ntotal), max(search_depth * 4, search_depth + 256))
-                        if filters
-                        else min(int(self.aug_index.ntotal), search_depth)
-                    )
-                    _, id_864 = self.aug_index.search(primary_q_864_mat, fetch_k)
-                    raw_ids_864 = [int(x) for x in id_864[0].tolist()]
-                else:
-                    sims_864_all = (self.augmented_embeddings @ primary_q_864_mat.reshape(-1)).astype(np.float32)
-                    valid_mask_864 = self._build_stage2_valid_mask(len(sims_864_all), filters)
-                    raw_ids_864, _ = self._select_topk_valid_frames(sims_864_all, valid_mask_864, search_depth)
-
-                if self.index is not None and self.index.ntotal > 0:
-                    fetch_768 = (
-                        min(int(self.index.ntotal), max(search_depth * 4, search_depth + 256))
-                        if filters
-                        else min(int(self.index.ntotal), search_depth)
-                    )
-                    _, id_768 = self.index.search(primary_q_768, fetch_768)
-                    raw_ids_768 = [int(x) for x in id_768[0].tolist()]
-                else:
-                    raw_ids_768 = []
-
-                cand_fids = [
-                    fid
-                    for fid in dict.fromkeys(raw_ids_768 + raw_ids_864)
-                    if fid in self.keyframe_map
-                    and self._video_passes_filters(self.keyframe_map[fid]["video_id"], filters)
-                ]
-                if not cand_fids:
-                    vis_hits = []
-                else:
-                    if (
-                        self.all_embeddings is not None
-                        and len(self.all_embeddings) > max(cand_fids, default=-1)
-                    ):
-                        cand_mat_768 = self.all_embeddings[cand_fids]
-                    elif (
-                        self.augmented_embeddings is not None
-                        and len(self.augmented_embeddings) > max(cand_fids, default=-1)
-                    ):
-                        cand_mat_768 = self.augmented_embeddings[cand_fids, :768]
-                    else:
-                        cand_mat_768 = np.zeros((len(cand_fids), 768), dtype=np.float32)
-
-                    cand_mat_864 = self.augmented_embeddings[cand_fids]
-                    sims_768 = (cand_mat_768 @ primary_q_768.T).flatten()
-                    sims_864 = (cand_mat_864 @ primary_q_864_mat.T).flatten()
-                    sims_comb = w_768 * sims_768 + w_864 * sims_864
-
-                    scored_visual = [
-                        (int(cand_fids[i]), float(sims_comb[i]))
-                        for i in range(len(cand_fids))
-                    ]
-                    scored_visual.sort(key=lambda x: (-x[1], x[0]))
-                    if self.video_proposal_mode != "frame_topk":
-                        vis_hits, video_proposal_stats = self._build_video_level_visual_proposals(
-                            scored_visual, None, primary_q_768, filters
-                        )
-                    else:
-                        vis_hits = scored_visual[:search_depth]
-
-        if self.video_proposal_mode == "frame_topk" and len(vis_hits) > self.search_depth:
-            vis_hits = self._deduplicate_burst_visual_hits(
-                vis_hits,
-                self.keyframe_map,
-                self.search_depth,
-                min_pts_gap=0.55,
-            )
-
-        for fid, raw_score in vis_hits:
-            info = self.keyframe_map[fid]
-            vid = info["video_id"]
-            t_sec = info["pts_time"]
-            final_score = raw_score
-            obj_boost = 0.0
-
-            if obj_reqs and ablation_config != "A0":
-                detector_ran = vid in self.detector_covered_videos
-                obj_summary = self.keyframe_obj_summary.get(fid)
-                if obj_summary is not None:
-                    obj_boost = _fast_object_boost_from_summary(
-                        obj_reqs,
-                        obj_summary,
-                        detector_ran=detector_ran,
-                    )
-                else:
-                    nearby_objs = self.keyframe_obj_window.get(fid)
-                    if nearby_objs is None:
-                        v_objs = self.video_objects.get(vid, [])
-                        if v_objs:
-                            pts_arr = self.video_obj_pts.get(vid)
-                            if pts_arr is not None:
-                                lo_idx = bisect_left(pts_arr, t_sec - 3.5)
-                                hi_idx = bisect_right(pts_arr, t_sec + 3.5)
-                                nearby_objs = v_objs[lo_idx:hi_idx]
-                            else:
-                                nearby_objs = [o for o in v_objs if (t_sec - 3.5) <= o["pts_sec"] <= (t_sec + 3.5)]
-                        else:
-                            nearby_objs = []
-                    obj_boost = compute_object_verification_boost(
-                        obj_reqs,
-                        nearby_objs,
-                        detector_ran=detector_ran,
-                    )
-                final_score += 0.08 * obj_boost
-
-            visual_candidates.append({
-                "video_id": vid,
-                "timestamp_sec": t_sec,
-                "score": float(final_score),
-                "branch": "visual",
-                "branch_provenance": {"visual"},
-                "faiss_id": fid,
-                "obj_boost": float(obj_boost),
-            })
-
-        self._active_query_sims = {
-            "q_864": primary_q_864,
-            "q_768": primary_q_768,
-            "sims_768_all": active_sims_768_all,
-            "sims_864_all": active_sims_864_all,
-            "sims_comb_all": active_sims_comb_all,
-        }
-        t_faiss_end = time.perf_counter()
-
-        # =========================================================================
-        # Stage 2b (Step D): Parallel VideoPrism-LvT-B Clip + Sub-clip Retrieval
-        # =========================================================================
-        vp_retrieval_res: VideoPrismRetrievalResult | None = None
-        vp_rank_map: dict[str, int] = {}
-        if (
-            self.enable_videoprism
-            and self.videoprism_retriever is not None
-            and self.videoprism_retriever.available
-            and ablation_config == "A5"
-        ):
-            allowed_vids_vp: set[str] | None = None
-            if filters:
-                allowed_vids_vp = {
-                    v for v in self.videoprism_retriever.video_ids if self._video_passes_filters(v, filters)
-                }
-            vp_retrieval_res = self.videoprism_retriever.retrieve_parallel(
-                query=query,
-                clauses=sub_clauses,
-                top_n=self.videoprism_top_n,
-                allowed_video_ids=allowed_vids_vp,
-            )
-            if vp_retrieval_res.status == "ok":
-                vp_rank_map = {vid: r for r, (vid, _) in enumerate(vp_retrieval_res.ranked_videos, 1)}
-
-        # =========================================================================
-        # Stage 3: Specificity-Sorted Lexical FTS5 Search (B7, C2 persistent SQLite)
-        # =========================================================================
-        ocr_candidates: list[dict[str, Any]] = []
-        asr_candidates: list[dict[str, Any]] = []
-        if routing_plan is not None and routing_plan.routing_mode == "llm_compact":
-            fts_ocr_query, fts_asr_query = _build_routed_fts5_queries(fts_query, routing_plan)
-        else:
-            fts_ocr_query, fts_asr_query = fts_query, fts_query
-
-        lex_query_tokens = high_spec_tokens | low_spec_tokens
-        if fts_query and self.db_conn is not None and ablation_config not in ("A0", "A1", "A2"):
-            try:
-                cursor = self.db_conn.cursor()
-                if fts_ocr_query:
-                    cursor.execute(
-                        "SELECT video_id, timestamp_ms, rank, normalized_text FROM fts_ocr WHERE fts_ocr MATCH ? ORDER BY rank LIMIT 40;",
-                        (fts_ocr_query,),
-                    )
-                    for vid, ts_ms, rank, norm_text in cursor.fetchall():
-                        vid_s = str(vid)
-                        if filters and not self._video_passes_filters(vid_s, filters):
-                            continue
-                        lex_q, idf_mean = self._compute_lexical_quality(
-                            "ocr", vid_s, int(ts_ms), str(norm_text or ""), lex_query_tokens
-                        )
-                        ocr_candidates.append({
-                            "video_id": vid_s,
-                            "timestamp_sec": ts_ms / 1000.0,
-                            "score": -float(rank),
-                            "branch": "ocr",
-                            "matched_text": norm_text or "",
-                            "lex_quality": lex_q,
-                            "matched_idf_mean": idf_mean,
-                        })
-
-                if fts_asr_query:
-                    cursor.execute(
-                        "SELECT video_id, start_ms, end_ms, rank, normalized_text FROM fts_asr WHERE fts_asr MATCH ? ORDER BY rank LIMIT 40;",
-                        (fts_asr_query,),
-                    )
-                    for vid, st_ms, et_ms, rank, norm_text in cursor.fetchall():
-                        vid_s = str(vid)
-                        if filters and not self._video_passes_filters(vid_s, filters):
-                            continue
-                        lex_q, idf_mean = self._compute_lexical_quality(
-                            "asr", vid_s, (int(st_ms), int(et_ms)), str(norm_text or ""), lex_query_tokens
-                        )
-                        asr_candidates.append({
-                            "video_id": vid_s,
-                            "start_sec": st_ms / 1000.0,
-                            "end_sec": et_ms / 1000.0,
-                            "timestamp_sec": (st_ms + et_ms) / 2000.0,
-                            "score": -float(rank),
-                            "branch": "asr",
-                            "matched_text": norm_text or "",
-                            "lex_quality": lex_q,
-                            "matched_idf_mean": idf_mean,
-                        })
-            except sqlite3.Error as exc:
-                raise RuntimeError("Lexical retrieval failed") from exc
-
-        # Phase 7.4 / 8: Dense E5 Text Index recall only when explicit lexical modality intent exists and FTS5 is sparse
-        t_e5_encode_ms = 0.0
-        q_e5_384: np.ndarray | None = None
-        sparse_lexical_yield = (len(ocr_candidates) + len(asr_candidates)) < 5
-        _q_lower_e5 = f" {query.lower()} "
-        _lexical_intent_cues = (
-            "explaining", "whiteboard", "blackboard", "on board",
-            "subtitle", "subtitles", "caption", "captions",
-            "written", "reads", "slide", "slides", "title", "logo",
+        # Stages 2 & 2b: Visual FAISS / multi-clause alignment + parallel VideoPrism
+        vis_out, video_seq_scores = run_visual_and_videoprism_stage(
+            self,
+            query=query,
+            ablation_config=ablation_config,
+            filters=filters,
+            routing_plan=routing_plan,
+            sub_clauses=sub_clauses,
+            sub_clause_ids=sub_clause_ids,
+            sub_clause_rels=sub_clause_rels,
+            obj_reqs=obj_reqs,
+            batch_vecs=batch_vecs,
+            primary_q_768=primary_q_768,
+            primary_q_864=primary_q_864,
+            primary_q_864_mat=primary_q_864_mat,
         )
-        has_lexical_modality_intent = (
-            bool(quoted_phrases)
-            or (
-                routing_plan is not None
-                and (
-                    routing_plan.has_explicit_ocr_intent
-                    or routing_plan.has_explicit_asr_intent
-                    or bool(routing_plan.ocr_phrases)
-                    or bool(routing_plan.asr_phrases)
-                )
-            )
-            or any(f" {cue} " in _q_lower_e5 for cue in _lexical_intent_cues)
+
+        # Stage 3: Specificity-sorted FTS5 (OCR/ASR), dense E5, and caption recall
+        lex_out = run_lexical_stage(
+            self,
+            query=query,
+            ablation_config=ablation_config,
+            filters=filters,
+            routing_plan=routing_plan,
+            fts_query=fts_query,
+            quoted_phrases=quoted_phrases,
+            high_spec_tokens=high_spec_tokens,
+            low_spec_tokens=low_spec_tokens,
+            visual_candidates=vis_out.visual_candidates,
+            primary_q_864=primary_q_864,
+            primary_q_768=primary_q_768,
+            video_curve_cache=vis_out.video_curve_cache,
         )
-        need_e5_text = (
-            self.e5_text_index is not None
-            and ablation_config not in ("A0", "A1", "A2")
-            and sparse_lexical_yield
-            and has_lexical_modality_intent
+
+        # Stage 4: Multimodal temporal clustering & order-invariant RRF
+        clustering = cluster_multimodal_candidates(
+            self,
+            visual_candidates=vis_out.visual_candidates,
+            ocr_candidates=lex_out.ocr_candidates,
+            asr_candidates=lex_out.asr_candidates,
+            caption_only_candidates=lex_out.caption_only_candidates,
+            caption_ordered_vids=lex_out.caption_ordered_vids,
+            vp_retrieval_res=vis_out.vp_retrieval_res,
+            vp_rank_map=vis_out.vp_rank_map,
+            primary_q_864=primary_q_864,
+            primary_q_768=primary_q_768,
+            video_curve_cache=vis_out.video_curve_cache,
         )
-        cap_dense_enabled, _ = self._is_vlm_caption_dense_enabled(ablation_config)
-        cap_lex_enabled, _ = self._is_vlm_caption_lexical_enabled(ablation_config)
-        need_e5_caption = cap_dense_enabled and (self.e5_caption_index is not None)
-        if need_e5_text or need_e5_caption:
-            t_e5_start = time.perf_counter()
-            q_e5_384 = self.encode_e5_query(query)
-            t_e5_encode_ms = (time.perf_counter() - t_e5_start) * 1000.0
-        if need_e5_text and q_e5_384 is not None:
-            existing_ocr = {(c["video_id"], round(float(c["timestamp_sec"]), 1)) for c in ocr_candidates}
-            existing_asr = {(c["video_id"], round(float(c["timestamp_sec"]), 1)) for c in asr_candidates}
-            for hit in self._search_e5_text_index(q_e5_384, top_k=25):
-                sc = float(hit.get("score", 0.0))
-                if sc < 0.855:
-                    continue
-                src_type = str(hit.get("source_type", "")).lower()
-                vid = str(hit.get("video_id", ""))
-                if not vid or (filters and not self._video_passes_filters(vid, filters)):
-                    continue
-                st_sec = float(hit.get("start_ms", 0.0)) / 1000.0
-                et_sec = float(hit.get("end_ms", hit.get("start_ms", 0.0))) / 1000.0
-                ts_sec = (st_sec + et_sec) / 2.0 if et_sec > st_sec else st_sec
-                raw_text = str(hit.get("raw_text", ""))
-                dense_sc = max(0.1, (sc - 0.80) * 10.0)
-                if src_type == "ocr":
-                    key = (vid, round(ts_sec, 1))
-                    if key not in existing_ocr:
-                        existing_ocr.add(key)
-                        ocr_candidates.append({
-                            "video_id": vid,
-                            "timestamp_sec": ts_sec,
-                            "score": dense_sc,
-                            "branch": "ocr",
-                            "matched_text": raw_text,
-                            "is_dense_e5": True,
-                        })
-                elif src_type == "asr":
-                    key = (vid, round(ts_sec, 1))
-                    if key not in existing_asr:
-                        existing_asr.add(key)
-                        asr_candidates.append({
-                            "video_id": vid,
-                            "start_sec": st_sec,
-                            "end_sec": et_sec,
-                            "timestamp_sec": ts_sec,
-                            "score": dense_sc,
-                            "branch": "asr",
-                            "matched_text": raw_text,
-                            "is_dense_e5": True,
-                        })
 
-        # Snapshot visual-only branch BEFORE P8-5 caption hits are separated by provenance
-        visual_frame_depth = len(visual_candidates)
-        visual_candidate_ids: list[str] = list(
-            dict.fromkeys(
-                c["video_id"]
-                for c in sorted(visual_candidates, key=lambda x: (-float(x["score"]), str(x["video_id"])))
-            )
+        # Stage 5: Gated lexical-visual fusion (Case A/B/C & pure-ASR/OCR suppression)
+        fusion = fuse_lexical_visual_clusters(
+            clustering.clusters,
+            high_spec_tokens=high_spec_tokens,
+            low_spec_tokens=low_spec_tokens,
+            proper_nouns_lower=proper_nouns_lower,
+            quoted_phrases=quoted_phrases,
+            modality_intent=modality_intent,
+            routing_plan=routing_plan,
+            disable_pure_visual_lexical_bonus=self.disable_pure_visual_lexical_bonus,
         )
-        visual_distinct_videos = len(visual_candidate_ids)
-        pre_fusion_vis_map: dict[str, float] = {}
-        for vc in visual_candidates:
-            v_vid = vc["video_id"]
-            v_sc = float(vc["score"])
-            if v_vid not in pre_fusion_vis_map or v_sc > pre_fusion_vis_map[v_vid]:
-                pre_fusion_vis_map[v_vid] = v_sc
 
-        # P8-5: VLM keyframe caption FTS5 + optional dense E5 caption index recall (provenance-separated)
-        caption_ordered_vids: list[str] = []
-        caption_only_candidates: list[dict[str, Any]] = []
-        per_video_cap_sources: dict[str, set[str]] = defaultdict(set)
-        vlm_caption_lexical_hits = 0
-        vlm_caption_dense_hits = 0
-        if cap_lex_enabled or cap_dense_enabled:
-            vlm_caption_hits: list[dict[str, Any]] = []
-            if cap_lex_enabled and self.has_vlm_caption_fts and fts_query and self.db_conn is not None:
-                try:
-                    cursor = self.db_conn.cursor()
-                    cursor.execute(
-                        "SELECT video_id, faiss_id, timestamp_ms, rank, normalized_text "
-                        "FROM fts_vlm_caption WHERE fts_vlm_caption MATCH ? ORDER BY rank LIMIT 30;",
-                        (fts_query,),
-                    )
-                    for rank_idx, (vid, fid, ts_ms, _bm25_rank, norm_text) in enumerate(cursor.fetchall(), 1):
-                        vid_s = str(vid)
-                        if not vid_s or (filters and not self._video_passes_filters(vid_s, filters)):
-                            continue
-                        vlm_caption_lexical_hits += 1
-                        vlm_caption_hits.append({
-                            "video_id": vid_s,
-                            "faiss_id": int(fid) if fid is not None else None,
-                            "timestamp_sec": float(ts_ms) / 1000.0,
-                            "rrf_vis_caption": 1.0 / (60 + rank_idx),
-                            "matched_text": norm_text or "",
-                            "cap_source": "caption_lexical",
-                        })
-                except sqlite3.Error:
-                    pass
-
-            if cap_dense_enabled and q_e5_384 is not None and self.e5_caption_index is not None:
-                for rank_idx, hit in enumerate(self._search_e5_caption_index(q_e5_384, top_k=30), 1):
-                    vid = str(hit.get("video_id", ""))
-                    if not vid or (filters and not self._video_passes_filters(vid, filters)):
-                        continue
-                    vlm_caption_dense_hits += 1
-                    vlm_caption_hits.append({
-                        "video_id": vid,
-                        "faiss_id": int(hit["faiss_id"]) if hit.get("faiss_id") is not None else None,
-                        "timestamp_sec": float(hit.get("timestamp_ms", 0.0)) / 1000.0,
-                        "rrf_vis_caption": 1.0 / (60 + rank_idx),
-                        "matched_text": str(hit.get("caption_text", "")),
-                        "cap_source": "caption_dense",
-                    })
-
-            if vlm_caption_hits:
-                caption_ordered_vids = list(dict.fromkeys(h["video_id"] for h in vlm_caption_hits))
-                vis_by_fid: dict[int, dict[str, Any]] = {}
-                vis_by_vid: dict[str, list[dict[str, Any]]] = defaultdict(list)
-                for vc in visual_candidates:
-                    if vc.get("faiss_id") is not None:
-                        vis_by_fid[int(vc["faiss_id"])] = vc
-                    vis_by_vid[vc["video_id"]].append(vc)
-
-                cap_only_by_fid: dict[int, dict[str, Any]] = {}
-                cap_only_by_vid: dict[str, list[dict[str, Any]]] = defaultdict(list)
-                cap_only_src_counts: dict[tuple[str, str], int] = defaultdict(int)
-
-                for hit in vlm_caption_hits:
-                    vid = hit["video_id"]
-                    fid = hit["faiss_id"]
-                    ts_sec = float(hit["timestamp_sec"])
-                    rrf_cap = float(hit["rrf_vis_caption"])
-                    cap_source = str(hit.get("cap_source", "caption"))
-                    per_video_cap_sources[vid].add(cap_source)
-                    matched_vc = vis_by_fid.get(fid) if fid is not None else None
-                    if matched_vc is None:
-                        for vc in vis_by_vid.get(vid, ()):
-                            if abs(float(vc["timestamp_sec"]) - ts_sec) <= 2.0:
-                                matched_vc = vc
-                                break
-                    if matched_vc is not None:
-                        matched_vc["rrf_vis_caption"] = max(
-                            float(matched_vc.get("rrf_vis_caption", 0.0)), rrf_cap
-                        )
-                        matched_vc.setdefault("branch_provenance", {"visual"}).add(cap_source)
-                    else:
-                        matched_cap = cap_only_by_fid.get(fid) if fid is not None else None
-                        if matched_cap is None:
-                            for cc in cap_only_by_vid.get(vid, ()):
-                                if abs(float(cc["timestamp_sec"]) - ts_sec) <= 2.0:
-                                    matched_cap = cc
-                                    break
-                        if matched_cap is not None:
-                            matched_cap["rrf_vis_caption"] = max(
-                                float(matched_cap.get("rrf_vis_caption", 0.0)), rrf_cap
-                            )
-                            matched_cap.setdefault("branch_provenance", {"caption"}).add(cap_source)
-                            continue
-                        # Cap unanchored caption-only seeds to <= 2 anchors per video per source
-                        if cap_only_src_counts[(vid, cap_source)] >= 2:
-                            continue
-                        cap_only_src_counts[(vid, cap_source)] += 1
-                        v_sim = self.lookup_true_visual_sim(
-                            vid,
-                            ts_sec,
-                            primary_q_864=primary_q_864,
-                            primary_q_768=primary_q_768,
-                            curve_cache=video_curve_cache,
-                        )
-                        new_cap_seed: dict[str, Any] = {
-                            "video_id": vid,
-                            "timestamp_sec": ts_sec,
-                            "score": float(v_sim),
-                            "branch": "caption",
-                            "branch_provenance": {cap_source},
-                            "faiss_id": fid,
-                            "obj_boost": 0.0,
-                            "rrf_vis_caption": rrf_cap,
-                        }
-                        caption_only_candidates.append(new_cap_seed)
-                        if fid is not None:
-                            cap_only_by_fid[fid] = new_cap_seed
-                        cap_only_by_vid[vid].append(new_cap_seed)
-
-        t_fts5_end = time.perf_counter()
-
-        # =========================================================================
-        # Stage 4: Multimodal Temporal Clustering (B2, B3)
-        # =========================================================================
-        k_rrf = 60
-        visual_candidates.sort(key=lambda x: (-float(x["score"]), str(x["video_id"])))
-        ocr_candidates.sort(key=lambda x: (-float(x["score"]), str(x["video_id"])))
-        asr_candidates.sort(key=lambda x: (-float(x["score"]), str(x["video_id"])))
-
-        # Record branch recall & trace rank diagnostics (E8, P0.4)
-        vis_ordered_vids: list[str] = []
-        seen_vis_diag: set[str] = set()
-        for c in visual_candidates:
-            v_id = c["video_id"]
-            if v_id not in seen_vis_diag:
-                seen_vis_diag.add(v_id)
-                vis_ordered_vids.append(v_id)
-
-        lex_combined = sorted(ocr_candidates + asr_candidates, key=lambda x: x["score"], reverse=True)
-        lex_ordered_vids: list[str] = []
-        seen_lex_diag: set[str] = set()
-        for c in lex_combined:
-            v_id = c["video_id"]
-            if v_id not in seen_lex_diag:
-                seen_lex_diag.add(v_id)
-                lex_ordered_vids.append(v_id)
-
-        per_video_ocr_rank: dict[str, int] = {}
-        for r_idx, c in enumerate(ocr_candidates, 1):
-            per_video_ocr_rank.setdefault(str(c["video_id"]), r_idx)
-        per_video_asr_rank: dict[str, int] = {}
-        for r_idx, c in enumerate(asr_candidates, 1):
-            per_video_asr_rank.setdefault(str(c["video_id"]), r_idx)
-        per_video_caption_rank: dict[str, int] = {
-            vid: r_idx for r_idx, vid in enumerate(caption_ordered_vids, 1)
-        }
-
-        clusters: list[dict[str, Any]] = []
-        clusters_by_video: dict[str, list[dict[str, Any]]] = defaultdict(list)
-
-        # 4a. Initialize Visual Clusters (pure visual RRF separated from caption RRF)
-        for rank, c in enumerate(visual_candidates, 1):
-            rrf_val = 1.0 / (k_rrf + rank)
-            rrf_vis_cap = float(c.get("rrf_vis_caption", 0.0))
-            vid_c = str(c["video_id"])
-            vp_r = vp_rank_map.get(vid_c)
-            rrf_vp = (1.0 / (k_rrf + vp_r)) if vp_r is not None else 0.0
-            prov = set(c.get("branch_provenance") or {c.get("branch", "visual")})
-            if vp_r is not None and vp_r <= self.videoprism_union_k:
-                prov.add("videoprism")
-            cl_obj = {
-                "video_id": vid_c,
-                "rep_timestamp": c["timestamp_sec"],
-                "visual_sim": c["score"],
-                "faiss_id": c.get("faiss_id"),
-                "obj_boost": float(c.get("obj_boost", 0.0)),
-                "rrf_vis": rrf_val,
-                "rrf_vp": rrf_vp,
-                "vp_score": float(vp_retrieval_res.combined_scores.get(vid_c, 0.0)) if vp_retrieval_res else 0.0,
-                "rrf_caption": rrf_vis_cap,
-                "rrf_vis_caption": rrf_vis_cap,
-                "ocr_rrfs": [],
-                "asr_rrfs": [],
-                "lex_qualities": [],
-                "matched_idfs": [],
-                "branches": prov,
-                "matched_texts": [],  # B2: Per-cluster matched texts
-            }
-            clusters.append(cl_obj)
-            clusters_by_video[vid_c].append(cl_obj)
-
-        # 4a-cap. Initialize Caption-Only Seed Clusters (strictly rrf_vis = 0.0, never tagged "visual")
-        caption_only_candidates.sort(
-            key=lambda x: (-float(x.get("rrf_vis_caption", 0.0)), -float(x["score"]), str(x["video_id"]))
+        # Stage 6: Candidate feature assembly & multi-signal reranking
+        s6_cands = build_stage6_candidates(
+            self,
+            query=query,
+            ablation_config=ablation_config,
+            filters=filters,
+            routing_plan=routing_plan,
+            sub_clauses=sub_clauses,
+            high_spec_tokens=high_spec_tokens,
+            proper_nouns_lower=proper_nouns_lower,
+            quoted_phrases=quoted_phrases,
+            visual_candidates=vis_out.visual_candidates,
+            clusters=clustering.clusters,
+            clusters_by_video=clustering.clusters_by_video,
+            by_video_raw=fusion.by_video_raw,
+            video_seq_scores=video_seq_scores,
+            video_min_clause_sim=vis_out.video_min_clause_sim,
+            active_sims_768_all=vis_out.active_sims_768_all,
+            clause_sims_all=vis_out.clause_sims_all,
+            primary_q_768=primary_q_768,
+            primary_q_864=primary_q_864,
         )
-        for c in caption_only_candidates:
-            rrf_vis_cap = float(c.get("rrf_vis_caption", 0.0))
-            vid_c = str(c["video_id"])
-            vp_r = vp_rank_map.get(vid_c)
-            rrf_vp = (1.0 / (k_rrf + vp_r)) if vp_r is not None else 0.0
-            prov = set(c.get("branch_provenance") or {"caption"})
-            prov.discard("visual")
-            if not prov:
-                prov = {"caption"}
-            cl_obj = {
-                "video_id": vid_c,
-                "rep_timestamp": c["timestamp_sec"],
-                "visual_sim": c["score"],
-                "faiss_id": c.get("faiss_id"),
-                "obj_boost": float(c.get("obj_boost", 0.0)),
-                "rrf_vis": 0.0,
-                "rrf_vp": rrf_vp,
-                "vp_score": float(vp_retrieval_res.combined_scores.get(vid_c, 0.0)) if vp_retrieval_res else 0.0,
-                "rrf_caption": rrf_vis_cap,
-                "rrf_vis_caption": rrf_vis_cap,
-                "ocr_rrfs": [],
-                "asr_rrfs": [],
-                "lex_qualities": [],
-                "matched_idfs": [],
-                "branches": prov,
-                "matched_texts": [],
-            }
-            clusters.append(cl_obj)
-            clusters_by_video[vid_c].append(cl_obj)
-
-        # 4a-vp (Step F). Candidate Union from parallel VideoPrism clip/sub-clip branch
-        if vp_retrieval_res is not None and vp_retrieval_res.status == "ok" and self.videoprism_union_k > 0:
-            for vp_rank, (vp_vid, vp_sc) in enumerate(vp_retrieval_res.ranked_videos[: self.videoprism_union_k], 1):
-                if vp_vid in clusters_by_video:
-                    continue
-                best_win = vp_retrieval_res.best_subclip_windows.get(vp_vid)
-                if best_win is not None:
-                    rep_t_vp = 0.5 * (float(best_win[0]) + float(best_win[1]))
-                    v_sim_vp = self.lookup_true_visual_sim(
-                        vp_vid,
-                        rep_t_vp,
-                        start_sec=float(best_win[0]),
-                        end_sec=float(best_win[1]),
-                        primary_q_864=primary_q_864,
-                        primary_q_768=primary_q_768,
-                        curve_cache=video_curve_cache,
-                    )
-                    vp_pts, vp_sims = video_curve_cache.get(vp_vid, ([], np.zeros(0, dtype=np.float32)))
-                    if len(vp_sims) > 0:
-                        pk_i = int(np.argmax(vp_sims))
-                        if float(vp_sims[pk_i]) > v_sim_vp:
-                            v_sim_vp = float(vp_sims[pk_i])
-                            rep_t_vp = float(vp_pts[pk_i])
-                else:
-                    kf_list_vp = self.video_keyframes.get(vp_vid, [])
-                    rep_t_vp = float(kf_list_vp[len(kf_list_vp) // 2]["pts_time"]) if kf_list_vp else 0.0
-                    v_sim_vp = self.lookup_true_visual_sim(
-                        vp_vid,
-                        rep_t_vp,
-                        primary_q_864=primary_q_864,
-                        primary_q_768=primary_q_768,
-                        curve_cache=video_curve_cache,
-                    )
-                cl_obj = {
-                    "video_id": vp_vid,
-                    "rep_timestamp": rep_t_vp,
-                    "visual_sim": float(v_sim_vp),
-                    "faiss_id": None,
-                    "obj_boost": 0.0,
-                    "rrf_vis": 0.0,
-                    "rrf_vp": 1.0 / (k_rrf + vp_rank),
-                    "vp_score": float(vp_sc),
-                    "rrf_caption": 0.0,
-                    "rrf_vis_caption": 0.0,
-                    "ocr_rrfs": [],
-                    "asr_rrfs": [],
-                    "lex_qualities": [],
-                    "matched_idfs": [],
-                    "branches": {"videoprism"},
-                    "matched_texts": [],
-                }
-                clusters.append(cl_obj)
-                clusters_by_video[vp_vid].append(cl_obj)
-
-        # 4b. Integrate OCR Candidates (with confidence & IDF reliability weighting)
-        for rank, c in enumerate(ocr_candidates, 1):
-            lex_q = float(c.get("lex_quality", 1.0))
-            idf_m = float(c.get("matched_idf_mean", 1.0))
-            rrf_val = (1.0 / (k_rrf + rank)) * (0.65 + 0.35 * min(1.2, lex_q))
-            vid_c = str(c["video_id"])
-            best_cl = None
-            best_diff = float("inf")
-            for cl in clusters_by_video.get(vid_c, ()):
-                diff = abs(cl["rep_timestamp"] - c["timestamp_sec"])
-                if diff <= 3.0 and diff < best_diff:
-                    best_diff = diff
-                    best_cl = cl
-
-            if best_cl is not None:
-                best_cl["ocr_rrfs"].append(rrf_val)
-                best_cl.setdefault("lex_qualities", []).append(lex_q)
-                best_cl.setdefault("matched_idfs", []).append(idf_m)
-                best_cl["branches"].add("ocr")
-                best_cl["fts_score"] = max(best_cl.get("fts_score", 0.0), c.get("score", 0.0))
-                if c.get("matched_text"):
-                    best_cl["matched_texts"].append(c["matched_text"])
-            else:
-                v_sim = self.lookup_true_visual_sim(
-                    vid_c,
-                    c["timestamp_sec"],
-                    primary_q_864=primary_q_864,
-                    primary_q_768=primary_q_768,
-                    curve_cache=video_curve_cache,
-                )
-                vp_r = vp_rank_map.get(vid_c)
-                cl_obj = {
-                    "video_id": vid_c,
-                    "rep_timestamp": c["timestamp_sec"],
-                    "visual_sim": v_sim,
-                    "rrf_vis": 0.0,
-                    "rrf_vp": (1.0 / (k_rrf + vp_r)) if vp_r is not None else 0.0,
-                    "vp_score": float(vp_retrieval_res.combined_scores.get(vid_c, 0.0)) if vp_retrieval_res else 0.0,
-                    "rrf_caption": 0.0,
-                    "rrf_vis_caption": 0.0,
-                    "ocr_rrfs": [rrf_val],
-                    "asr_rrfs": [],
-                    "lex_qualities": [lex_q],
-                    "matched_idfs": [idf_m],
-                    "branches": {"ocr"},
-                    "fts_score": c.get("score", 0.0),
-                    "matched_texts": [c["matched_text"]] if c.get("matched_text") else [],
-                }
-                clusters.append(cl_obj)
-                clusters_by_video[vid_c].append(cl_obj)
-
-        # 4c. Integrate ASR Candidates (with calibrated confidence & IDF weighting)
-        for rank, c in enumerate(asr_candidates, 1):
-            lex_q = float(c.get("lex_quality", 1.0))
-            idf_m = float(c.get("matched_idf_mean", 1.0))
-            rrf_val = (1.0 / (k_rrf + rank)) * (0.65 + 0.35 * min(1.2, lex_q))
-            vid_c = str(c["video_id"])
-            st = c.get("start_sec", c["timestamp_sec"] - 1.0)
-            et = c.get("end_sec", c["timestamp_sec"] + 1.0)
-            merged = False
-            for cl in clusters_by_video.get(vid_c, ()):
-                tol = 8.0 if ("ocr" in cl["branches"] and "visual" not in cl["branches"]) else 4.5
-                if (st - tol) <= cl["rep_timestamp"] <= (et + tol):
-                    cl["asr_rrfs"].append(rrf_val)
-                    cl.setdefault("lex_qualities", []).append(lex_q)
-                    cl.setdefault("matched_idfs", []).append(idf_m)
-                    cl["branches"].add("asr")
-                    cl["fts_score"] = max(cl.get("fts_score", 0.0), c.get("score", 0.0))
-                    if c.get("matched_text"):
-                        cl["matched_texts"].append(c["matched_text"])
-                    merged = True
-            if not merged:
-                v_sim = self.lookup_true_visual_sim(
-                    vid_c,
-                    c["timestamp_sec"],
-                    start_sec=st,
-                    end_sec=et,
-                    primary_q_864=primary_q_864,
-                    primary_q_768=primary_q_768,
-                    curve_cache=video_curve_cache,
-                )
-                vp_r = vp_rank_map.get(vid_c)
-                cl_obj = {
-                    "video_id": vid_c,
-                    "rep_timestamp": c["timestamp_sec"],
-                    "visual_sim": v_sim,
-                    "rrf_vis": 0.0,
-                    "rrf_vp": (1.0 / (k_rrf + vp_r)) if vp_r is not None else 0.0,
-                    "vp_score": float(vp_retrieval_res.combined_scores.get(vid_c, 0.0)) if vp_retrieval_res else 0.0,
-                    "rrf_caption": 0.0,
-                    "rrf_vis_caption": 0.0,
-                    "ocr_rrfs": [],
-                    "asr_rrfs": [rrf_val],
-                    "lex_qualities": [lex_q],
-                    "matched_idfs": [idf_m],
-                    "branches": {"asr"},
-                    "fts_score": c.get("score", 0.0),
-                    "matched_texts": [c["matched_text"]] if c.get("matched_text") else [],
-                }
-                clusters.append(cl_obj)
-                clusters_by_video[vid_c].append(cl_obj)
-
-        # B3: Order-invariant RRF computation for each cluster
-        for cl in clusters:
-            cl["rrf_ocr"] = compute_order_invariant_rrf(cl["ocr_rrfs"]) if cl["ocr_rrfs"] else 0.0
-            cl["rrf_asr"] = compute_order_invariant_rrf(cl["asr_rrfs"]) if cl["asr_rrfs"] else 0.0
-
-        # =========================================================================
-        # Stage 5: Gated Lexical-Visual Fusion (B1, B9)
-        # =========================================================================
-        s_vis_max = max((cl["visual_sim"] for cl in clusters), default=0.0)
-        s_vis_floor = s_vis_max - 0.065
-        by_video_raw: dict[str, list[tuple[float, float, float, float, str]]] = defaultdict(list)
-        vid_ltr_eligible: set[str] = set()
-        per_video_exact_span: dict[str, bool] = defaultdict(bool)
-        per_video_evidence_status: dict[str, str] = {}
-        k_high_len = len(high_spec_tokens)
-        precleaned_qps = [
-            split_compound_tokens(qp).strip().lower()
-            for qp in quoted_phrases
-            if split_compound_tokens(qp).strip()
-        ] if quoted_phrases else []
-
-        _PURE_VIS_SET = {"visual"}
-        for cl in clusters:
-            v_sim = cl["visual_sim"]
-            rrf_ocr = cl["rrf_ocr"]
-            rrf_asr = cl["rrf_asr"]
-            if rrf_ocr == 0.0 and rrf_asr == 0.0 and cl["branches"] == _PURE_VIS_SET:
-                cl["lex_reliability_score"] = 0.0
-                cl["matched_idf_mean"] = 1.0
-                cl["evidence_status"] = "visual_only"
-                vid_cl = cl["video_id"]
-                per_video_evidence_status[vid_cl] = "visual_only"
-                cl["m_high"] = 0
-                cl["k_high"] = max(1, k_high_len)
-                cl["anchor_match"] = 0.0
-                cl["num_consist"] = 1.0
-                rrf_primary_fast = float(cl["rrf_vis"]) + 0.85 * float(cl.get("rrf_vp", 0.0))
-                score_fast = v_sim + 2.5 * rrf_primary_fast
-                vid_ltr_eligible.add(vid_cl)
-                rep_t_fast = float(cl["rep_timestamp"])
-                by_video_raw[vid_cl].append((
-                    float(score_fast),
-                    max(0.0, rep_t_fast - 1.0),
-                    rep_t_fast + 1.0,
-                    rep_t_fast,
-                    "visual",
-                ))
-                continue
-
-            delta_vis = max(0.0, s_vis_max - v_sim)
-
-            # Visual compatibility gate
-            gamma_vis = float(math.exp(-max(0.0, delta_vis - 0.012) * 35.0))
-            lex_qs = cl.get("lex_qualities") or []
-            lex_idfs = cl.get("matched_idfs") or []
-            cl_lex_q = max(lex_qs) if lex_qs else 0.0
-            cl_idf_mean = (sum(lex_idfs) / len(lex_idfs)) if lex_idfs else 1.0
-            cl["lex_reliability_score"] = float(cl_lex_q)
-            cl["matched_idf_mean"] = float(cl_idf_mean)
-            raw_base_lex = max(1.6 * rrf_ocr, 1.4 * rrf_asr) + 0.35 * min(1.6 * rrf_ocr, 1.4 * rrf_asr)
-            lex_rel_scale = (0.75 + 0.25 * min(1.4, cl_lex_q)) if cl_lex_q > 0.0 else 1.0
-            base_lex = raw_base_lex * lex_rel_scale
-            is_visually_anchored = ("visual" in cl["branches"]) or ("videoprism" in cl["branches"] and v_sim >= s_vis_max - 0.04)
-            has_unmatched_query_number = False
-
-            if base_lex <= 0.0:
-                lex_boost = 0.0
-                has_quoted_match = False
-                has_proper_noun_match = False
-                single_common_only = False
-                can_enter_case_a = False
-                m_high = 0
-                fts_sc = 0.0
-            else:
-                # B2: Strictly use per-cluster matched texts!
-                texts_combined = " ".join(cl.get("matched_texts", []))
-                clean_cand_text = split_compound_tokens(texts_combined).lower()
-                cand_words = set(_WORD_TOK_RE.findall(clean_cand_text))
-
-                has_quoted_match = any(cqp in clean_cand_text for cqp in precleaned_qps)
-
-                m_high = 0
-                for ht in high_spec_tokens:
-                    if ht in cand_words or (len(ht) >= 4 and ht in clean_cand_text):
-                        m_high += 1
-
-                m_low = 0
-                for lt in low_spec_tokens:
-                    if lt in cand_words or (len(lt) >= 4 and lt in clean_cand_text):
-                        m_low += 1
-
-                m_pn = sum(
-                    1 for pn in proper_nouns_lower
-                    if pn in cand_words or (len(pn) >= 4 and pn in clean_cand_text)
-                )
-                fts_sc = float(cl.get("fts_score", 0.0))
-                if len(proper_nouns_lower) >= 3 and m_pn == 1 and fts_sc < 15.0:
-                    has_proper_noun_match = False
-                elif len(proper_nouns_lower) == 1 and m_pn == 1 and m_high == 1 and k_high_len >= 2 and fts_sc < 15.0 and len(cl["branches"]) == 1:
-                    has_proper_noun_match = False
-                else:
-                    has_proper_noun_match = (m_pn >= 1)
-
-                lex_cov = m_high / float(max(1, k_high_len))
-                single_common_only = (
-                    not has_quoted_match
-                    and not has_proper_noun_match
-                    and m_high == 1
-                    and m_low == 0
-                    and (
-                        (k_high_len == 1 and next(iter(high_spec_tokens), "").endswith("ing"))
-                        or (k_high_len == 2 and fts_sc < 19.0)
-                        or (k_high_len >= 6 and fts_sc < 15.0)
-                    )
-                )
-                can_enter_case_a = False
-
-                if is_visually_anchored:
-                    # Visually Anchored Fusion: Case A / B / C
-                    if has_quoted_match or (has_proper_noun_match and m_high >= 1) or m_high >= 2:
-                        pn_multiplier = 1.30 if (has_proper_noun_match and m_high >= 1) else 1.0
-                        if fts_sc >= 20.0:
-                            rare_bm25_bonus = 2.00
-                        elif fts_sc >= 12.0:
-                            rare_bm25_bonus = 1.45
-                        else:
-                            rare_bm25_bonus = 1.0
-                        ocr_title_bonus = 1.15 if ("ocr" in cl["branches"] and m_high >= 2) else 1.0
-                        multi_tok = ((1.0 + 0.45 * min(m_high - 1, 3)) if m_high > 1 else 1.0) * pn_multiplier * rare_bm25_bonus * ocr_title_bonus
-                        vis_factor = (0.75 + 0.25 * gamma_vis) if (has_quoted_match or (has_proper_noun_match and (m_high >= 2 or fts_sc >= 10.0))) else (0.35 + 0.65 * gamma_vis)
-                        if v_sim < s_vis_floor and not has_quoted_match and fts_sc < 18.0:
-                            vis_factor *= max(0.25, gamma_vis)
-                        lex_boost = 5.5 * base_lex * vis_factor * multi_tok
-                    elif m_high == 1 and k_high_len >= 1:
-                        if single_common_only:
-                            lex_boost = 0.25 * gamma_vis * base_lex
-                        else:
-                            cov_ratio = 1.0 / math.sqrt(float(max(1, k_high_len)))
-                            bm25_factor = 1.35 if fts_sc >= 15.0 else 1.0
-                            gap_damp = gamma_vis if (not has_proper_noun_match and k_high_len >= 2 and (s_vis_max - v_sim) > 0.020 and fts_sc < 18.0) else 1.0
-                            lex_boost = 2.0 * cov_ratio * gamma_vis * gap_damp * base_lex * bm25_factor
-                    else:
-                        lex_boost = 0.15 * gamma_vis * base_lex
-                # B9: Pure-ASR / Pure-OCR False Positive Gate (Strict gating without visual anchor)
-                else:
-                    q_numbers = {t for t in high_spec_tokens if t.isdigit()}
-                    has_unmatched_query_number = bool(q_numbers and not (q_numbers & cand_words))
-                    can_enter_case_a = (
-                        not has_unmatched_query_number
-                        and (
-                            has_quoted_match
-                            or (has_proper_noun_match and (m_high >= 2 or fts_sc >= 22.0 or len(cl["branches"]) >= 2))
-                            or (m_high >= 2 and gamma_vis >= 0.45 and (has_proper_noun_match or fts_sc >= 22.0 or m_high >= max(3, int(math.ceil(0.6 * k_high_len)))))
-                        )
-                    )
-                    if can_enter_case_a:
-                        pn_multiplier = 1.30 if (has_proper_noun_match and m_high >= 1) else 1.0
-                        if fts_sc >= 20.0:
-                            rare_bm25_bonus = 2.00
-                        elif fts_sc >= 12.0:
-                            rare_bm25_bonus = 1.45
-                        else:
-                            rare_bm25_bonus = 1.0
-                        multi_tok = ((1.0 + 0.45 * min(m_high - 1, 3)) if m_high > 1 else 1.0) * pn_multiplier * rare_bm25_bonus
-                        vis_factor = (0.55 + 0.45 * gamma_vis) if (has_quoted_match or has_proper_noun_match) else gamma_vis
-                        if v_sim < s_vis_floor and not has_quoted_match and fts_sc < 18.0:
-                            vis_factor *= max(0.25, gamma_vis)
-                        lex_boost = 5.5 * base_lex * vis_factor * multi_tok
-                    elif m_high >= 1 and k_high_len >= 1:
-                        cov_ratio = 1.0 / math.sqrt(float(max(1, k_high_len)))
-                        lex_boost = 2.0 * cov_ratio * gamma_vis * base_lex * 0.45  # Gated suppression
-                    else:
-                        lex_boost = 0.15 * gamma_vis * base_lex * 0.45  # Dampened suppression
-
-            pure_visual_suppression = bool(
-                self.disable_pure_visual_lexical_bonus
-                and modality_intent == "pure_visual"
-                and not has_quoted_match
-                and not has_proper_noun_match
-            )
-            if pure_visual_suppression:
-                lex_boost = 0.0
-
-            is_llm_compact = routing_plan is not None and routing_plan.routing_mode == "llm_compact"
-            has_explicit_intent = (
-                is_visually_anchored
-                and is_llm_compact
-                and (
-                    (routing_plan.has_explicit_ocr_intent and "ocr" in cl["branches"])
-                    or (routing_plan.has_explicit_asr_intent and "asr" in cl["branches"])
-                )
-            )
-            purely_visual_intent = (
-                is_llm_compact
-                and not routing_plan.has_explicit_ocr_intent
-                and not routing_plan.has_explicit_asr_intent
-            )
-            if base_lex > 0.0 and lex_boost > 0.0 and has_explicit_intent:
-                lex_boost *= 1.15
-            elif base_lex > 0.0 and lex_boost > 0.0 and purely_visual_intent and single_common_only:
-                lex_boost *= 0.85
-
-            # P2 Visual Consensus Guardrail: dampen weak low-IDF single-token matches with poor visual agreement
-            if (
-                base_lex > 0.0
-                and lex_boost > 0.0
-                and not has_quoted_match
-                and not has_proper_noun_match
-                and m_high <= 1
-                and cl_idf_mean < 0.65
-                and v_sim < (s_vis_max - 0.045)
-            ):
-                lex_boost *= 0.35
-
-            if has_quoted_match:
-                per_video_exact_span[cl["video_id"]] = True
-
-            has_vis_b = "visual" in cl["branches"]
-            has_cap_b = bool(cl["branches"] & {"caption", "caption_lexical", "caption_dense"})
-            has_lex_b = bool(cl["branches"] & {"ocr", "asr"})
-            if has_vis_b and has_lex_b and has_cap_b:
-                ev_status = "visual+lexical+caption"
-            elif has_vis_b and has_lex_b:
-                ev_status = "visual+lexical"
-            elif has_vis_b and has_cap_b:
-                ev_status = "visual+caption"
-            elif has_vis_b:
-                ev_status = "visual_only"
-            elif has_lex_b and has_cap_b:
-                ev_status = "lexical+caption"
-            elif has_cap_b:
-                ev_status = "caption_only"
-            elif has_lex_b:
-                ev_status = "lexical_only"
-            else:
-                ev_status = "unknown"
-            cl["evidence_status"] = ev_status
-            if cl["video_id"] not in per_video_evidence_status or has_vis_b:
-                per_video_evidence_status[cl["video_id"]] = ev_status
-
-            cl["m_high"] = m_high
-            cl["k_high"] = max(1, k_high_len)
-            cl["anchor_match"] = 1.0 if (has_quoted_match or has_proper_noun_match) else 0.0
-            cl["num_consist"] = -1.0 if (not is_visually_anchored and has_unmatched_query_number) else 1.0
-
-            rrf_cap_term = 0.5 * gamma_vis * float(cl.get("rrf_caption", 0.0))
-            rrf_vp_term = 0.85 * float(cl.get("rrf_vp", 0.0))
-            rrf_vis_eff = float(cl["rrf_vis"]) + rrf_vp_term + rrf_cap_term
-            if pure_visual_suppression:
-                rrf_primary = rrf_vis_eff
-            elif is_visually_anchored or has_quoted_match or ((has_proper_noun_match or fts_sc >= 22.0) and can_enter_case_a):
-                if is_visually_anchored and not has_quoted_match and not has_proper_noun_match and ((m_high <= 1 and k_high_len >= 5) or single_common_only):
-                    rrf_primary = rrf_vis_eff if single_common_only else max(rrf_vis_eff, 0.35 * gamma_vis * max(cl["rrf_asr"], cl["rrf_ocr"]))
-                else:
-                    rrf_primary = max(rrf_vis_eff, 0.70 * cl["rrf_asr"], 0.70 * cl["rrf_ocr"])
-            else:
-                rrf_primary = rrf_vis_eff if single_common_only else max(rrf_vis_eff, 0.35 * gamma_vis * max(cl["rrf_asr"], cl["rrf_ocr"]))
-
-            synergy_branches = (
-                (cl["branches"] - {"ocr", "asr"})
-                if pure_visual_suppression
-                else cl["branches"]
-            )
-            synergy_bonus = (
-                0.0055
-                if (len(synergy_branches) >= 2 and not ((m_high <= 1 and k_high_len >= 5) or single_common_only))
-                else 0.0
-            )
-            score = v_sim + 2.5 * rrf_primary + lex_boost + synergy_bonus
-            branch_str = "+".join(sorted(cl["branches"])) if cl["branches"] else "visual"
-
-            pure_asr_suppressed = bool(base_lex > 0.0 and not is_visually_anchored and not can_enter_case_a)
-            if not pure_asr_suppressed:
-                vid_ltr_eligible.add(cl["video_id"])
-
-            rep_t_cl = float(cl["rep_timestamp"])
-            by_video_raw[cl["video_id"]].append((
-                float(score),
-                max(0.0, rep_t_cl - 1.0),
-                rep_t_cl + 1.0,
-                rep_t_cl,
-                branch_str,
-            ))
-
-        # =========================================================================
-        # Stage 6: Anchor-Aware Boundary Expansion (B10) & Video Aggregation
-        # =========================================================================
-        z_stats = compute_query_z_scores(
-            [float(c["score"]) for c in visual_candidates],
-            top_k=120,
+        s6_rerank = rerank_stage6_candidates(
+            self,
+            query=query,
+            top_k=top_k,
+            ablation_config=ablation_config,
+            filters=filters,
+            sub_clauses=sub_clauses,
+            cand_moments=s6_cands.cand_moments,
+            cand_ltr_features=s6_cands.cand_ltr_features,
+            vid_ltr_eligible=fusion.vid_ltr_eligible,
+            per_video_exact_span=fusion.per_video_exact_span,
+            vp_retrieval_res=vis_out.vp_retrieval_res,
+            vp_rank_map=vis_out.vp_rank_map,
+            video_event_chains=vis_out.video_event_chains,
+            vpg_rerank_signals=vis_out.vpg_rerank_signals,
+            active_sims_768_all=vis_out.active_sims_768_all,
+            primary_q_768=primary_q_768,
         )
-        vid_best_cluster: dict[str, dict[str, Any]] = {}
-        for cl in clusters:
-            vid_c = cl["video_id"]
-            prev = vid_best_cluster.get(vid_c)
-            if prev is None or float(cl["visual_sim"]) > float(prev["visual_sim"]):
-                vid_best_cluster[vid_c] = cl
-
-        sp_enabled, _ = self._is_spatial_patches_enabled(ablation_config)
-        sa_query_ctx = (
-            self.spatial_action_verifier.prepare_query_context(
-                query,
-                sub_clauses,
-                query_graph=(routing_plan.query_graph if routing_plan is not None else None),
-            )
-            if ablation_config not in ("A0", "A1", "A2", "A3")
-            else None
-        )
-        late_interaction_scored_candidates = 0
-        cand_moments: list[RankedMoment] = []
-        cand_ltr_features: dict[str, dict[str, Any]] = {}
-        sa_has_obj_or_motion = sa_query_ctx is not None and bool(
-            sa_query_ctx.get("obj_reqs")
-            or sa_query_ctx.get("spatial_rels")
-            or sa_query_ctx.get("has_motion_cue")
-        )
-        sa_has_order = sa_query_ctx is not None and bool(
-            sa_query_ctx.get("has_order_cue")
-            or len(sub_clauses) >= 2
-        )
-        if len(by_video_raw) <= 25:
-            top_heavy_vids = set(by_video_raw.keys())
-        else:
-            top_heavy_vids = {
-                v
-                for v, _ in sorted(
-                    ((v_k, max(x[0] for x in v_items)) for v_k, v_items in by_video_raw.items()),
-                    key=lambda kv: (-kv[1], kv[0]),
-                )[:25]
-            }
-        tc_score_by_vid: dict[str, float] = {}
-        tc_mat = self.temporal_context_768
-        if tc_mat is not None and len(tc_mat) > 0 and primary_q_768 is not None and by_video_raw:
-            tc_n = len(tc_mat)
-            tc_vids: list[str] = []
-            tc_fids: list[int] = []
-            for vid_tc, v_items_tc in by_video_raw.items():
-                b_cl_tc = vid_best_cluster.get(vid_tc)
-                rf_tc = b_cl_tc.get("faiss_id") if b_cl_tc is not None else None
-                if rf_tc is None:
-                    b_item_tc = max(v_items_tc, key=lambda x: x[0])
-                    b_t_tc = (
-                        float(b_cl_tc.get("rep_timestamp", b_item_tc[3]))
-                        if b_cl_tc is not None
-                        else float(b_item_tc[3])
-                    )
-                    pts_tc = self.video_kf_pts.get(vid_tc)
-                    fids_tc = self._video_kf_fids_arr.get(vid_tc)
-                    if pts_tc is not None and fids_tc is not None and len(pts_tc) == len(fids_tc) and len(pts_tc) > 0:
-                        pos_tc = bisect_left(pts_tc, b_t_tc)
-                        if pos_tc == 0:
-                            n_tc = 0
-                        elif pos_tc >= len(pts_tc):
-                            n_tc = len(pts_tc) - 1
-                        else:
-                            n_tc = pos_tc if (pts_tc[pos_tc] - b_t_tc) < (b_t_tc - pts_tc[pos_tc - 1]) else (pos_tc - 1)
-                        rf_tc = int(fids_tc[n_tc])
-                    else:
-                        kf_v_tc = self.video_keyframes.get(vid_tc, [])
-                        if kf_v_tc:
-                            nearest_tc = min(kf_v_tc, key=lambda k: abs(float(k.get("pts_time", 0.0)) - b_t_tc))
-                            rf_tc = int(nearest_tc["faiss_id"])
-                if rf_tc is not None and 0 <= int(rf_tc) < tc_n:
-                    tc_vids.append(vid_tc)
-                    tc_fids.append(int(rf_tc))
-            if tc_fids:
-                tc_arr = np.asarray(tc_fids, dtype=np.int64)
-                tc_dots = (tc_mat[tc_arr] @ primary_q_768.reshape(-1)).tolist()
-                tc_score_by_vid = dict(zip(tc_vids, (float(x) for x in tc_dots)))
-
-        for vid, vid_items in by_video_raw.items():
-            if not self._video_passes_filters(vid, filters):
-                continue
-            m_count = len(vid_items)
-            if m_count > 1:
-                vid_items.sort(key=lambda x: x[0], reverse=True)
-            s_max = vid_items[0][0]
-            n_kf = len(self.video_keyframes.get(vid, []))
-
-            if m_count == 1:
-                top3_mean = s_max
-                top5_mean = s_max
-                adjacent_pairs = 0
-                local_window_mean = s_max
-            else:
-                scores = [x[0] for x in vid_items]
-                top3_mean = sum(scores[:min(m_count, 3)]) / min(m_count, 3)
-                top5_mean = sum(scores[:min(m_count, 5)]) / min(m_count, 5)
-                adjacent_pairs = self._count_spaced_adjacent_pairs(
-                    vid_items, min_spacing_sec=1.5, max_gap_sec=6.0
-                )
-                best_rep_tmp = vid_items[0][3]
-                local_window_scores = sorted(
-                    (x[0] for x in vid_items if abs(x[3] - best_rep_tmp) <= 3.5),
-                    reverse=True,
-                )[:2]
-                local_window_mean = (sum(local_window_scores) / len(local_window_scores)) if local_window_scores else s_max
-
-            effective_s_max = max(0.0, s_max)
-            v_dur_norm = float(self.video_durations.get(vid, max(10.0, float(n_kf) * 1.5)))
-            eff_n_kf = min(float(n_kf), max(1.0, v_dur_norm / 2.0))
-            ratio = min(1.0, adjacent_pairs / max(1.0, eff_n_kf - 1.0))
-            density_bonus = (0.060 * effective_s_max) * min(adjacent_pairs, 3) + 0.015 * effective_s_max * ratio
-            if eff_n_kf > 30.0 and s_max < 0.225 and (m_count / eff_n_kf) < 0.12:
-                density_bonus *= 0.50
-
-            best_sc, best_st, best_et, best_rep_t, best_branch = vid_items[0]
-
-            # Targeted Single-Frame Outlier Spike Guard (only when m_count == 1 and pure visual)
-            tail_adjustment = 0.0
-            spike_drop_val = 0.0
-            if ablation_config != "A0" and m_count == 1 and n_kf >= 3 and best_branch == "visual":
-                top2_vis = self._video_top2_visual_scores(
-                    vid,
-                    primary_q_864=primary_q_864,
-                    primary_q_768=primary_q_768,
-                )
-                if top2_vis is not None:
-                    kf1, kf2 = top2_vis
-                    spike_drop = kf1 - kf2
-                    spike_drop_val = max(0.0, spike_drop)
-                    if spike_drop > 0.20:
-                        tail_adjustment = -0.05 * (spike_drop - 0.20)
-                    elif kf2 >= 0.88 * kf1 and kf2 >= 0.42:
-                        tail_adjustment = 0.012 * kf2
-
-            if best_branch in ("asr", "ocr", "asr+ocr") and (len(proper_nouns_lower) >= 1 or len(quoted_phrases) >= 1 or m_count == 1):
-                video_score = (
-                    0.85 * s_max
-                    + 0.10 * top3_mean
-                    + 0.05 * top5_mean
-                    + density_bonus
-                    + tail_adjustment
-                )
-            elif "asr" in best_branch or "ocr" in best_branch:
-                video_score = (
-                    0.65 * s_max
-                    + 0.15 * top3_mean
-                    + 0.20 * top5_mean
-                    + density_bonus
-                    + tail_adjustment
-                )
-            elif ablation_config == "A5":
-                video_score = (
-                    0.54 * s_max
-                    + 0.15 * top3_mean
-                    + 0.29 * top5_mean
-                    + 0.02 * local_window_mean
-                    + density_bonus
-                    + tail_adjustment
-                )
-            else:
-                video_score = (
-                    0.55 * s_max
-                    + 0.15 * top3_mean
-                    + 0.30 * top5_mean
-                    + density_bonus
-                    + tail_adjustment
-                )
-            if self.stage5_seq_blend_weight > 0.0 and len(sub_clauses) >= 2 and vid in video_seq_scores:
-                w_s5 = min(0.85, max(0.0, float(self.stage5_seq_blend_weight)))
-                video_score = (1.0 - w_s5) * video_score + w_s5 * float(video_seq_scores[vid])
-            if m_count == 1 and best_branch not in ("supported", "partial", "unknown", "contradicted"):
-                branch_attribution = best_branch if best_branch else "visual"
-            else:
-                all_branches_in_video: set[str] = set()
-                for item in vid_items:
-                    b_status = item[4]
-                    if b_status and b_status not in ("supported", "partial", "unknown", "contradicted"):
-                        for b in b_status.split("+"):
-                            all_branches_in_video.add(b.strip())
-                branch_attribution = "+".join(sorted(all_branches_in_video)) if all_branches_in_video else "visual"
-
-            best_cl = vid_best_cluster.get(vid, {})
-            v_clusters = clusters_by_video.get(vid, ())
-            best_vis_t = float(best_cl.get("rep_timestamp", best_rep_t))
-            if len(v_clusters) == 1:
-                v_s0 = float(v_clusters[0]["visual_sim"])
-                top3_vis_mean = v_s0
-                top5_vis_mean = v_s0
-                local_vis_coherence = v_s0
-            else:
-                vid_vis_sims = sorted(
-                    (float(cl["visual_sim"]) for cl in v_clusters),
-                    reverse=True,
-                )
-                if vid_vis_sims:
-                    top3_vis_mean = sum(vid_vis_sims[:min(len(vid_vis_sims), 3)]) / min(len(vid_vis_sims), 3)
-                    top5_vis_mean = sum(vid_vis_sims[:min(len(vid_vis_sims), 5)]) / min(len(vid_vis_sims), 5)
-                else:
-                    top3_vis_mean = 0.0
-                    top5_vis_mean = 0.0
-                local_vis_scores = sorted(
-                    (
-                        float(cl["visual_sim"])
-                        for cl in v_clusters
-                        if abs(float(cl["rep_timestamp"]) - best_vis_t) <= 3.5
-                    ),
-                    reverse=True,
-                )[:2]
-                local_vis_coherence = (
-                    (sum(local_vis_scores) / len(local_vis_scores))
-                    if local_vis_scores
-                    else float(best_cl.get("visual_sim", 0.0))
-                )
-
-            vis_ctx_coherence = tc_score_by_vid.get(vid, float(local_vis_coherence))
-
-            if vid in top_heavy_vids and sp_enabled and self.spatial_patches is not None and len(self.spatial_patches) > 0:
-                late_interaction_scored_candidates += 1
-                late_int_sc = self._score_late_interaction_window(
-                    vid, best_st - 2.0, best_et + 2.0, primary_q_768
-                )
-            else:
-                late_int_sc = 0.0
-
-            att_sc = 0.0
-            if vid in top_heavy_vids and ablation_config not in ("A0", "A1"):
-                use_768_att = self.all_embeddings is not None and len(self.all_embeddings) > 0 and primary_q_768 is not None
-                att_q = primary_q_768.reshape(-1) if use_768_att else primary_q_864.reshape(-1)
-                att_emb_mat = self.all_embeddings if use_768_att else self.augmented_embeddings
-                if att_emb_mat is not None and len(att_emb_mat) > 0:
-                    n_att_mat = len(att_emb_mat)
-                    valid_fids: list[int] | np.ndarray = ()
-                    pts_v = self.video_kf_pts.get(vid)
-                    fids_arr_v = self._video_kf_fids_arr.get(vid)
-                    if (
-                        pts_v is not None
-                        and fids_arr_v is not None
-                        and len(pts_v) == len(fids_arr_v)
-                        and len(pts_v) > 0
-                        and int(fids_arr_v.max()) < n_att_mat
-                    ):
-                        i_l = bisect_left(pts_v, best_st - 2.0)
-                        i_r = bisect_right(pts_v, best_et + 2.0)
-                        span_cnt = i_r - i_l
-                        if 1 <= span_cnt <= 5:
-                            valid_fids = fids_arr_v[i_l:i_r]
-                        else:
-                            if span_cnt == 0:
-                                pos_mid = bisect_left(pts_v, best_rep_t)
-                                cand_l = max(0, pos_mid - 5)
-                                cand_r = min(len(pts_v), pos_mid + 5)
-                            else:
-                                cand_l, cand_r = i_l, i_r
-                            picked_idxs = sorted(
-                                range(cand_l, cand_r),
-                                key=lambda idx_k: abs(pts_v[idx_k] - best_rep_t),
-                            )[:5]
-                            picked_idxs.sort()
-                            valid_fids = fids_arr_v[picked_idxs]
-                    else:
-                        kf_list = self.video_keyframes.get(vid, [])
-                        if kf_list:
-                            win_kfs = [
-                                k for k in kf_list
-                                if (best_st - 2.0) <= float(k.get("pts_time", 0.0)) <= (best_et + 2.0)
-                            ]
-                            if not win_kfs:
-                                win_kfs = sorted(
-                                    kf_list,
-                                    key=lambda k: abs(float(k.get("pts_time", 0.0)) - best_rep_t),
-                                )[:5]
-                            elif len(win_kfs) > 5:
-                                win_kfs = sorted(
-                                    win_kfs,
-                                    key=lambda k: abs(float(k.get("pts_time", 0.0)) - best_rep_t),
-                                )[:5]
-                                win_kfs.sort(key=lambda k: float(k.get("pts_time", 0.0)))
-                            valid_fids = [int(k["faiss_id"]) for k in win_kfs if 0 <= int(k["faiss_id"]) < n_att_mat]
-                    if len(valid_fids) > 0:
-                        pre_att_cos = (
-                            active_sims_768_all[valid_fids]
-                            if (use_768_att and active_sims_768_all is not None and self._all_embeddings_unit_norm)
-                            else None
-                        )
-                        att_sc = float(
-                            query_guided_temporal_attention_score(
-                                att_q,
-                                att_emb_mat[valid_fids],
-                                tau=12.0,
-                                precomputed_cos_sims=pre_att_cos,
-                                assume_unit_norm=bool(use_768_att and self._all_embeddings_unit_norm),
-                            )
-                        )
-
-            sa_graph_score = 0.0
-            sa_spatial_score = 0.0
-            sa_order_score = 0.0
-            vid_dedup_objs = self._dedup_video_objects.get(vid, ())
-            if vid in top_heavy_vids and sa_query_ctx is not None and (sa_has_order or (sa_has_obj_or_motion and bool(vid_dedup_objs))):
-                vid_clause_curve: np.ndarray | None = None
-                kf_fids_v = self._video_kf_fids_arr.get(vid)
-                if clause_sims_all is not None and kf_fids_v is not None and len(kf_fids_v) >= 2:
-                    if int(kf_fids_v.max()) < clause_sims_all.shape[1]:
-                        vid_clause_curve = clause_sims_all[:, kf_fids_v]
-                elif self.videoprism_retriever is not None and self.videoprism_retriever.available and len(sub_clauses) >= 2:
-                    vp_curve = self.videoprism_retriever.get_subclip_curve(vid, query, sub_clauses)
-                    if vp_curve is not None and vp_curve[2] is not None:
-                        vid_clause_curve = vp_curve[2]
-                sa_res = self.spatial_action_verifier.verify_candidate(
-                    query_ctx=sa_query_ctx,
-                    video_id=vid,
-                    window_start=best_st,
-                    window_end=best_et,
-                    video_objects=vid_dedup_objs,
-                    video_obj_pts=self._dedup_video_obj_pts.get(vid),
-                    detector_ran=(vid in self.detector_covered_videos),
-                    clause_curve=vid_clause_curve,
-                    already_deduplicated=True,
-                )
-                sa_graph_score = float(sa_res.score)
-                sa_spatial_score = float(sa_res.spatial_predicate_score)
-                sa_order_score = float(sa_res.action_order_score)
-                if abs(sa_graph_score) > 1e-6:
-                    video_score += 0.012 * sa_graph_score
-
-            s_vis_blend_val = float(best_cl.get("visual_sim", 0.0))
-            subclause_weak_val = float(video_min_clause_sim.get(vid, s_vis_blend_val))
-            coherence_ratio = (
-                float(local_vis_coherence) / max(s_vis_blend_val, 0.05)
-                if s_vis_blend_val > 0.0
-                else 0.0
-            )
-            win_energy_conc = min(1.5, coherence_ratio * (1.0 + 0.10 * min(adjacent_pairs, 3)))
-            z_vis_val = ((s_vis_blend_val - z_stats.mean) / (z_stats.std + 1e-6)) if z_stats is not None else 0.0
-            delta_z_vis_val = (z_stats.z_max - z_vis_val) if z_stats is not None else 0.0
-            fts_raw_val = float(best_cl.get("fts_score", 0.0))
-            bm25_log_val = math.log1p(max(0.0, fts_raw_val))
-            m_high_val = max(0.0, float(best_cl.get("m_high", 0.0)))
-            k_high_val = max(1.0, float(best_cl.get("k_high", max(1, k_high_len))))
-            high_spec_cov_val = m_high_val / k_high_val
-            rrf_ocr_val = float(best_cl.get("rrf_ocr", 0.0))
-            rrf_asr_val = float(best_cl.get("rrf_asr", 0.0))
-            lex_rrf_sum = rrf_ocr_val + rrf_asr_val
-            vis_lex_syn_val = max(0.0, s_vis_blend_val - 0.12) * lex_rrf_sum
-            unver_lex_haz_val = max(0.0, 0.50 - z_vis_val) * lex_rrf_sum
-
-            raw_ltr_cand: dict[str, Any] = {
-                "s_vis_blend_max": s_vis_blend_val,
-                "z_vis_max": float(z_vis_val),
-                "delta_z_vis": float(delta_z_vis_val),
-                "s_vis_top3_mean": float(top3_vis_mean),
-                "s_vis_top5_mean": float(top5_vis_mean),
-                "s_vis_ctx_coherence": float(vis_ctx_coherence),
-                "s_late_interaction": float(late_int_sc),
-                "spike_drop_ratio": float(spike_drop_val),
-                "rrf_vis": float(best_cl.get("rrf_vis", 0.0)),
-                "rrf_ocr": rrf_ocr_val,
-                "rrf_asr": rrf_asr_val,
-                "fts_score": fts_raw_val,
-                "bm25_log_score": float(bm25_log_val),
-                "m_high": m_high_val,
-                "k_high": k_high_val,
-                "high_spec_token_coverage": float(high_spec_cov_val),
-                "anchor_lexical_match": float(best_cl.get("anchor_match", 0.0)),
-                "number_consistency": float(best_cl.get("num_consist", 1.0)),
-                "yolo_object_verification_boost": float(best_cl.get("obj_boost", 0.0)),
-                "graph_relation_score": sa_graph_score,
-                "spatial_predicate_score": sa_spatial_score,
-                "action_order_score": sa_order_score,
-                "rrf_vp": float(best_cl.get("rrf_vp", 0.0)),
-                "lex_reliability_score": float(best_cl.get("lex_reliability_score", 0.0)),
-                "llm_modality_alignment": 1.0 if (
-                    routing_plan is not None
-                    and routing_plan.routing_mode == "llm_compact"
-                    and (
-                        (routing_plan.has_explicit_ocr_intent and "ocr" in branch_attribution)
-                        or (routing_plan.has_explicit_asr_intent and "asr" in branch_attribution)
-                    )
-                ) else 0.0,
-                "vis_lexical_synergy": float(vis_lex_syn_val),
-                "unverified_lexical_hazard": float(unver_lex_haz_val),
-                "subclause_weakest_link": subclause_weak_val,
-                "window_energy_concentration": float(win_energy_conc),
-                "temporal_attention_coherence": float(att_sc),
-                "rrf_vis_caption": float(best_cl.get("rrf_vis_caption", 0.0)),
-                "vp_whole_cos": 0.0,
-                "vp_subclip_max": 0.0,
-                "vp_z": 0.0,
-                "vp_csls": 0.0,
-            }
-            cand_ltr_features[vid] = raw_ltr_cand
-            cand_moments.append(RankedMoment(
-                moment_id=f"{vid}_{round(best_rep_t, 1)}",
-                video_id=vid,
-                moment_start_seconds=best_st,
-                moment_end_seconds=best_et,
-                start_original_frame_index=0,
-                end_original_frame_index=0,
-                representative_original_frame_index=0,
-                representative_timestamp_seconds=best_rep_t,
-                ranking_score=video_score,
-                match_status=branch_attribution,
-            ))
-
-        # Section 2.2: Capture pre-rerank video IDs after Stage 5 base fusion, BEFORE Step H / LTR / temporal rerank
-        pre_rerank_sorted = sorted(
-            cand_moments,
-            key=lambda m: (-float(m.ranking_score), str(m.video_id)),
-        )
-        pre_rerank_video_ids: list[str] = list(dict.fromkeys(m.video_id for m in pre_rerank_sorted))
-
-        # Step H: VideoPrism Top-20 Reranking (computes vp_* signals & bounded consensus adjustment)
-        videoprism_stats: dict[str, Any] = {
-            "enabled": bool(self.enable_videoprism),
-            "available": bool(self.videoprism_retriever is not None and self.videoprism_retriever.available),
-            "status": self.videoprism_retriever.status if self.videoprism_retriever is not None else "disabled",
-            "retrieval_status": vp_retrieval_res.status if vp_retrieval_res is not None else "skipped",
-            "query_source": vp_retrieval_res.query_source if vp_retrieval_res is not None else "none",
-            "retrieved_count": len(vp_rank_map),
-            "reranked_top20_count": 0,
-            "top1_flipped": False,
-        }
-        if (
-            ablation_config == "A5"
-            and self.enable_videoprism
-            and self.videoprism_retriever is not None
-            and self.videoprism_retriever.available
-            and pre_rerank_video_ids
-        ):
-            vp_union_vids = (
-                [v for v, _ in vp_retrieval_res.ranked_videos[: self.videoprism_rerank_top_k] if v in cand_ltr_features]
-                if vp_retrieval_res is not None
-                else []
-            )
-            vp_top_k_vids = list(dict.fromkeys([*pre_rerank_video_ids[: self.videoprism_rerank_top_k], *vp_union_vids]))
-            vp_rerank_sigs = self.videoprism_retriever.rerank_top_candidates(
-                query=query,
-                clauses=sub_clauses,
-                candidate_video_ids=vp_top_k_vids,
-                retrieval_result=vp_retrieval_res,
-            )
-            if vp_rerank_sigs:
-                videoprism_stats["reranked_top20_count"] = len(vp_rerank_sigs)
-                pre_vp_top1 = pre_rerank_video_ids[0]
-                vp_adjusted: list[RankedMoment] = []
-                for m in cand_moments:
-                    sig = vp_rerank_sigs.get(m.video_id)
-                    if sig is None:
-                        vp_adjusted.append(m)
-                        continue
-                    fdict = cand_ltr_features.get(m.video_id)
-                    if fdict is not None:
-                        fdict["vp_whole_cos"] = float(sig.whole_cos)
-                        fdict["vp_subclip_max"] = float(sig.subclip_max_cos)
-                        fdict["vp_z"] = float(sig.vp_z)
-                        fdict["vp_csls"] = float(sig.csls_score)
-                        fdict["vp_clause_order"] = float(sig.clause_order_score)
-                    delta_vp = self.videoprism_rerank_weight * float(np.tanh(0.75 * sig.vp_z))
-                    if per_video_exact_span.get(m.video_id, False):
-                        delta_vp *= 0.35
-                    vp_adjusted.append(
-                        RankedMoment(
-                            moment_id=m.moment_id,
-                            video_id=m.video_id,
-                            moment_start_seconds=m.moment_start_seconds,
-                            moment_end_seconds=m.moment_end_seconds,
-                            start_original_frame_index=m.start_original_frame_index,
-                            end_original_frame_index=m.end_original_frame_index,
-                            representative_original_frame_index=m.representative_original_frame_index,
-                            representative_timestamp_seconds=m.representative_timestamp_seconds,
-                            ranking_score=float(m.ranking_score) + delta_vp,
-                            match_status=(m.match_status if "videoprism" in m.match_status else f"{m.match_status}+videoprism"),
-                        )
-                    )
-                cand_moments = vp_adjusted
-                post_vp_top1 = max(cand_moments, key=lambda x: float(x.ranking_score)).video_id
-                videoprism_stats["top1_flipped"] = bool(post_vp_top1 != pre_vp_top1)
-
-        pre_ltr_videos = self._build_ranked_videos(cand_moments, cand_moments, top_k=5)
-        pre_ltr_top1 = pre_ltr_videos[0].video_id if pre_ltr_videos else None
-        pre_ltr_top5 = [m.video_id for m in pre_ltr_videos]
-        pre_ltr_top1_margin = (
-            float(pre_ltr_videos[0].ranking_score) - float(pre_ltr_videos[1].ranking_score)
-            if len(pre_ltr_videos) >= 2
-            else None
-        )
-        eff_ltr_weight = float(self.ltr_blend_weight)
-        if (
-            abs(eff_ltr_weight - 0.015) <= 1e-9
-            and self.ltr_ranker.is_loaded
-            and self.ltr_ranker.model_type == "tree_ensemble"
-            and isinstance(self.ltr_ranker.metadata, dict)
-            and self.ltr_ranker.metadata.get("blend_weight") is not None
-        ):
-            eff_ltr_weight = float(self.ltr_ranker.metadata["blend_weight"])
-
-        ltr_stats: dict[str, Any] = {
-            "enabled": bool(self.ltr_ranker.is_loaded and eff_ltr_weight > 0.0),
-            "applied": False,
-            "reason": (
-                None
-                if (self.ltr_ranker.is_loaded and eff_ltr_weight > 0.0)
-                else ("disabled_by_weight" if eff_ltr_weight <= 0.0 else "ltr_not_loaded")
-            ),
-            "ltr_blend_weight": float(eff_ltr_weight),
-            "eligible_candidates": 0,
-            "total_candidates": len(cand_moments),
-            "delta_min": 0.0,
-            "delta_p50": 0.0,
-            "delta_max": 0.0,
-            "max_abs_delta": 0.0,
-            "pre_ltr_top1": pre_ltr_top1,
-            "post_ltr_top1": pre_ltr_top1,
-            "top1_flipped": False,
-            "top5_changed": False,
-            "pre_ltr_top1_margin": round(pre_ltr_top1_margin, 6) if pre_ltr_top1_margin is not None else None,
-            "flip_base_margin": None,
-        }
-        ltr_multievent_guard = bool(self.skip_ltr_on_multievent and self.enable_grounder_v2 and len(sub_clauses) >= 2)
-        if self.ltr_ranker.is_loaded and cand_moments and eff_ltr_weight > 0.0 and not ltr_multievent_guard:
-            active_ltr_names = (
-                LTR_FEATURE_NAMES_V2
-                if int(getattr(self.ltr_ranker, "n_features", len(LTR_FEATURE_NAMES))) == len(LTR_FEATURE_NAMES_V2)
-                else LTR_FEATURE_NAMES
-            )
-            ltr_matrix = np.array(
-                [
-                    [float(cand_ltr_features[m.video_id].get(name, 0.0)) for name in active_ltr_names]
-                    for m in cand_moments
-                ],
-                dtype=np.float32,
-            )
-            ltr_scores = self.ltr_ranker.score_matrix(ltr_matrix)
-            eligible_deltas: list[float] = []
-            updated_ltr_moments: list[RankedMoment] = []
-            for m, ltr_sc in zip(cand_moments, ltr_scores.tolist()):
-                is_elig = m.video_id in vid_ltr_eligible
-                delta = eff_ltr_weight * float(np.tanh(ltr_sc)) if is_elig else 0.0
-                if is_elig:
-                    eligible_deltas.append(delta)
-                updated_ltr_moments.append(
-                    RankedMoment(
-                        moment_id=m.moment_id,
-                        video_id=m.video_id,
-                        moment_start_seconds=m.moment_start_seconds,
-                        moment_end_seconds=m.moment_end_seconds,
-                        start_original_frame_index=m.start_original_frame_index,
-                        end_original_frame_index=m.end_original_frame_index,
-                        representative_original_frame_index=m.representative_original_frame_index,
-                        representative_timestamp_seconds=m.representative_timestamp_seconds,
-                        ranking_score=float(m.ranking_score) + delta,
-                        match_status=m.match_status,
-                    )
-                )
-            cand_moments = updated_ltr_moments
-            post_ltr_videos = self._build_ranked_videos(cand_moments, cand_moments, top_k=5)
-            post_ltr_top1 = post_ltr_videos[0].video_id if post_ltr_videos else None
-            post_ltr_top5 = [m.video_id for m in post_ltr_videos]
-            top1_flipped = bool(pre_ltr_top1 is not None and post_ltr_top1 is not None and post_ltr_top1 != pre_ltr_top1)
-            d_arr = np.asarray(eligible_deltas, dtype=np.float64) if eligible_deltas else np.zeros(1, dtype=np.float64)
-            ltr_stats.update({
-                "applied": bool(eligible_deltas),
-                "reason": "applied" if eligible_deltas else "no_eligible_candidates",
-                "eligible_candidates": len(eligible_deltas),
-                "delta_min": round(float(np.min(d_arr)), 6),
-                "delta_p50": round(float(np.median(d_arr)), 6),
-                "delta_max": round(float(np.max(d_arr)), 6),
-                "max_abs_delta": round(float(np.max(np.abs(d_arr))), 6),
-                "post_ltr_top1": post_ltr_top1,
-                "top1_flipped": top1_flipped,
-                "top5_changed": post_ltr_top5 != pre_ltr_top5,
-                "flip_base_margin": round(pre_ltr_top1_margin, 6) if (top1_flipped and pre_ltr_top1_margin is not None) else None,
-            })
-
-        precomputed_clip_score_res: ClipBranchScoreResult | None = None
-        if ablation_config == "A5" and self.enable_clip_consensus_boost:
-            cand_moments, precomputed_clip_score_res, clip_consensus_stats = self._apply_clip_consensus_boost(
-                cand_moments,
-                primary_q_768,
-                filters,
-                precomputed_frame_dots=(active_sims_768_all if self._all_embeddings_unit_norm else None),
-            )
-        else:
-            pre_cons_top_k = [
-                m.video_id for m in self._build_ranked_videos(cand_moments, cand_moments, top_k=10)
-            ] if cand_moments else []
-            clip_consensus_stats = {
-                "enabled": bool(self.enable_clip_consensus_boost),
-                "applied": False,
-                "reason": "disabled_by_flag" if ablation_config == "A5" else "ablation_not_a5",
-                "rule": None,
-                "pre_consensus_top_k": pre_cons_top_k,
-                "post_consensus_top_k": list(pre_cons_top_k),
-                "top1_changed": False,
-                "a5_top1_video_id": pre_cons_top_k[0] if pre_cons_top_k else None,
-                "branch_top1_video_id": None,
-                "rank_frame": None,
-                "rank_clip": None,
-                "f_diff": None,
-                "c_diff": None,
-                "a5_gap": None,
-                "boost": 0.0,
-                "valid_gallery_count": 0,
-            }
-        self._last_clip_score_res = precomputed_clip_score_res
-
-        cand_moments.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
-
-        clip_branch_stats: dict[str, Any] = {}
-        if self.enable_clip_branch:
-            cand_moments, a5_pool_ids, clip_pool_ids, clip_branch_stats = self._apply_clip_reserve_stage(
-                cand_moments,
-                primary_q_768,
-                filters,
-                precomputed_score_res=precomputed_clip_score_res,
-            )
-        else:
-            a5_pool_ids = [
-                m.video_id for m in self._build_ranked_videos(cand_moments, cand_moments, top_k=top_k)
-            ]
-            clip_pool_ids = []
-
-        # Section 3.1: NumPy Temporal Rerank Challenger on fixed Top-K base videos
-        tr_enabled, _ = self._is_temporal_rerank_enabled(ablation_config)
-        temporal_rerank_stats: dict[str, Any] = {}
-        temporal_rerank_scored_candidates = 0
-        if tr_enabled:
-            if self.enable_clip_branch and clip_pool_ids:
-                reranker_input_ids = list(clip_pool_ids)
-                rerank_k_override: int | None = len(clip_pool_ids)
-            else:
-                reranker_input_ids = list(
-                    dict.fromkeys(m.video_id for m in cand_moments)
-                )[: self.temporal_rerank_top_k]
-                rerank_k_override = None
-            if float(self.temporal_rerank_lambda) != 0.0 and cand_moments:
-                cand_moments, temporal_rerank_stats = self._apply_temporal_rerank(
-                    cand_moments, primary_q_768, top_k_override=rerank_k_override
-                )
-                temporal_rerank_scored_candidates = int(temporal_rerank_stats.get("scored_count", 0))
-                cand_moments.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
-        else:
-            reranker_input_ids = list(clip_pool_ids) if (self.enable_clip_branch and clip_pool_ids) else list(pre_rerank_video_ids)
-
-        if self.grounder_dp_rerank_weight > 0.0 and len(sub_clauses) >= 2 and video_event_chains and cand_moments:
-            raw_dp_coh: dict[str, float] = {
-                vid_dp: 0.70 * float(ch_dp.avg_score) + 0.30 * float(np.clip(ch_dp.directional_order_margin, -1.0, 1.0))
-                for vid_dp, ch_dp in video_event_chains.items()
-            }
-            mean_dp_coh = float(sum(raw_dp_coh.values())) / float(len(raw_dp_coh))
-            w_dp = float(self.grounder_dp_rerank_weight)
-            dp_reranked: list[RankedMoment] = []
-            for m_dp in cand_moments:
-                coh = raw_dp_coh.get(m_dp.video_id)
-                if coh is None:
-                    dp_reranked.append(m_dp)
-                else:
-                    delta_dp = w_dp * (coh - mean_dp_coh)
-                    dp_reranked.append(RankedMoment(
-                        moment_id=m_dp.moment_id,
-                        video_id=m_dp.video_id,
-                        moment_start_seconds=m_dp.moment_start_seconds,
-                        moment_end_seconds=m_dp.moment_end_seconds,
-                        start_original_frame_index=m_dp.start_original_frame_index,
-                        end_original_frame_index=m_dp.end_original_frame_index,
-                        representative_original_frame_index=m_dp.representative_original_frame_index,
-                        representative_timestamp_seconds=m_dp.representative_timestamp_seconds,
-                        ranking_score=float(m_dp.ranking_score) + delta_dp,
-                        match_status=m_dp.match_status,
-                    ))
-            cand_moments = dp_reranked
-            cand_moments.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
-
-        if (
-            self.grounder_vpg_rerank_weight > 0.0
-            and len(sub_clauses) >= 2
-            and len(vpg_rerank_signals) >= 2
-            and cand_moments
-        ):
-            vm_vals = [v[0] for v in vpg_rerank_signals.values()]
-            sa_vals = [v[1] for v in vpg_rerank_signals.values()]
-            mu_vm, sd_vm = float(np.mean(vm_vals)), max(1e-4, float(np.std(vm_vals)))
-            mu_sa, sd_sa = float(np.mean(sa_vals)), max(1e-4, float(np.std(sa_vals)))
-            w_vpg = float(self.grounder_vpg_rerank_weight)
-            vpg_reranked: list[RankedMoment] = []
-            for m_vp in cand_moments:
-                sigs = vpg_rerank_signals.get(m_vp.video_id)
-                if sigs is None:
-                    vpg_reranked.append(m_vp)
-                else:
-                    z_comb = (
-                        self.grounder_vpg_alpha * ((sigs[0] - mu_vm) / sd_vm)
-                        + self.grounder_vpg_beta * ((sigs[1] - mu_sa) / sd_sa)
-                    )
-                    vpg_reranked.append(RankedMoment(
-                        moment_id=m_vp.moment_id,
-                        video_id=m_vp.video_id,
-                        moment_start_seconds=m_vp.moment_start_seconds,
-                        moment_end_seconds=m_vp.moment_end_seconds,
-                        start_original_frame_index=m_vp.start_original_frame_index,
-                        end_original_frame_index=m_vp.end_original_frame_index,
-                        representative_original_frame_index=m_vp.representative_original_frame_index,
-                        representative_timestamp_seconds=m_vp.representative_timestamp_seconds,
-                        ranking_score=float(m_vp.ranking_score) + w_vpg * z_comb,
-                        match_status=m_vp.match_status,
-                    ))
-            cand_moments = vpg_reranked
-            cand_moments.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
-
-        aggregated_moments = cand_moments[:top_k]
         t_fusion_end = time.perf_counter()
 
-        # Stage 6 Refinement with P5 Multimodal DP + Shot Snapping:
-        lex_ts_by_vid: dict[str, list[float]] = defaultdict(list)
-        if ablation_config == "A5":
-            for c_lex in ocr_candidates:
-                lex_ts_by_vid[str(c_lex["video_id"])].append(float(c_lex["timestamp_sec"]))
-            for c_lex in asr_candidates:
-                lex_ts_by_vid[str(c_lex["video_id"])].append(float(c_lex["timestamp_sec"]))
-
-        if (
-            self.enable_grounder_v2
-            and self.grounder_stage6_fallback_top_k > 0
-            and len(sub_clauses) >= 2
-            and self.multibackbone_features_dir is not None
-            and ablation_config not in ("A0", "A1")
-        ):
-            s6_missing_vids: list[str] = []
-            s6_rank_hints: dict[str, int] = {}
-            for r_i, m_ag in enumerate(aggregated_moments[: self.grounder_stage6_fallback_top_k]):
-                v_ag = str(m_ag.video_id)
-                if v_ag not in video_event_chains and len(self.video_keyframes.get(v_ag, [])) >= 2:
-                    s6_missing_vids.append(v_ag)
-                    s6_rank_hints[v_ag] = r_i
-            if s6_missing_vids:
-                s6_batch = self._batch_localize_with_grounder_v2(
-                    s6_missing_vids,
-                    sub_clause_ids,
-                    sub_clauses,
-                    sub_clause_rels,
-                    telemetry_list_out=grounder_backend_telemetry,
-                    grounder_traces_out=(grounder_traces if self.enable_grounder_trace else None),
-                    rank_hints=s6_rank_hints,
-                    stage_tag="stage7_fallback",
-                )
-                video_event_chains.update(s6_batch)
-
-        final_results: list[RankedMoment] = []
-        for rank_idx, moment in enumerate(aggregated_moments, 1):
-            vid = moment.video_id
-            rep_t = moment.representative_timestamp_seconds
-            kf_list = self.video_keyframes.get(vid, [])
-            v_dur = self.video_durations.get(
-                vid,
-                (max(kf["pts_time"] for kf in kf_list) + 2.0) if kf_list else 300.0,
-            )
-
-            best_idx = 0
-            ts_array: list[float] = []
-            exact_curve: list[float] = []
-            if ablation_config in ("A0", "A1", "A2", "A3"):
-                delta = min(5.0, 0.45 * v_dur)
-                start_sec = max(0.0, rep_t - delta / 2.0)
-                end_sec = min(v_dur, rep_t + delta / 2.0)
-                if kf_list:
-                    best_idx = min(range(len(kf_list)), key=lambda i: abs(float(kf_list[i].get("pts_time", 0.0)) - rep_t))
-            elif len(kf_list) > 1:
-                ts_array = self.video_kf_pts.get(vid) or [float(kf["pts_time"]) for kf in kf_list]
-                if vid in video_curve_cache:
-                    exact_curve = video_curve_cache[vid][1].tolist()
-                else:
-                    cached_pts, sims = self._compute_video_visual_curve(
-                        vid,
-                        primary_q_864=primary_q_864,
-                        primary_q_768=primary_q_768,
-                        blend_768_864=True,
-                    )
-                    if cached_pts:
-                        ts_array = cached_pts
-                    video_curve_cache[vid] = (ts_array, sims)
-                    exact_curve = sims.tolist()
-
-                anchor_win = video_anchor_windows.get(vid)
-                if ablation_config == "A5" and rank_idx <= 2:
-                    frame_vecs_768: np.ndarray | None = None
-                    vid_cl_curve: np.ndarray | None = None
-                    kf_fids_v = self._video_kf_fids_arr.get(vid)
-                    n_ts = len(ts_array)
-                    if (
-                        n_ts >= 15
-                        and kf_fids_v is not None
-                        and len(kf_fids_v) == n_ts
-                        and self.all_embeddings is not None
-                        and len(self.all_embeddings) > 0
-                        and int(kf_fids_v.max()) < len(self.all_embeddings)
-                    ):
-                        frame_vecs_768 = self.all_embeddings[kf_fids_v]
-                    if (
-                        clause_sims_all is not None
-                        and kf_fids_v is not None
-                        and len(kf_fids_v) == n_ts
-                        and int(kf_fids_v.max()) < clause_sims_all.shape[1]
-                    ):
-                        vid_cl_curve = clause_sims_all[:, kf_fids_v]
-                    vp_sub_curve = (
-                        self.videoprism_retriever.get_subclip_curve(vid, query, sub_clauses)
-                        if (
-                            n_ts >= 15
-                            and self.enable_videoprism
-                            and self.videoprism_retriever is not None
-                            and self.videoprism_retriever.available
-                        )
-                        else None
-                    )
-                    start_sec, end_sec, fused_boundary_curve = localize_moments_multimodal_dp(
-                        timestamps=ts_array,
-                        visual_scores=exact_curve,
-                        v_dur=v_dur,
-                        frame_vectors_768=frame_vecs_768,
-                        subclip_curve=vp_sub_curve,
-                        clause_curves=vid_cl_curve,
-                        lexical_timestamps=lex_ts_by_vid.get(vid, ()),
-                        rep_timestamp=rep_t,
-                        anchor_window=anchor_win,
-                        decay_lambda=0.015,
-                        c_thresh=0.45,
-                        max_gap_sec=4.0,
-                        max_dur_ratio=0.45,
-                    )
-                    if n_ts >= 20:
-                        exact_curve = fused_boundary_curve
-                    rep_t = 0.5 * (start_sec + end_sec)
-                    best_idx = min(range(n_ts), key=lambda i: abs(ts_array[i] - rep_t))
-                else:
-                    if anchor_win is not None:
-                        t_mid = (anchor_win[0] + anchor_win[1]) / 2.0
-                        best_idx = min(range(len(ts_array)), key=lambda i: abs(ts_array[i] - t_mid))
-                    else:
-                        best_idx = min(range(len(ts_array)), key=lambda i: abs(ts_array[i] - rep_t))
-
-                    start_sec, end_sec = expand_boundary_contrast(
-                        ts=ts_array,
-                        curve=exact_curve,
-                        v_dur=v_dur,
-                        anchor_idx=best_idx,
-                        anchor_window=anchor_win,
-                        decay_lambda=0.015,
-                        c_thresh=0.45,
-                        max_gap_sec=4.0,
-                        max_dur_ratio=0.45,
-                    )
-            else:
-                delta = min(5.0, 0.45 * v_dur)
-                start_sec = max(0.0, rep_t - delta / 2.0)
-                end_sec = min(v_dur, rep_t + delta / 2.0)
-
-            s_orig_idx, e_orig_idx, rep_orig_idx, ev_indices = _resolve_moment_frame_indices(
-                kf_list, start_sec, end_sec, best_idx
-            )
-            chain_obj = video_event_chains.get(vid)
-            if (
-                chain_obj is None
-                and rank_idx <= self.grounder_stage6_fallback_top_k
-                and self.enable_grounder_v2
-                and len(sub_clauses) >= 2
-                and len(kf_list) >= 2
-                and ablation_config not in ("A0", "A1")
-            ):
-                kf_fids_fb = self._video_kf_fids_arr.get(vid)
-                ts_fb = self.video_kf_pts.get(vid) or [float(kf["pts_time"]) for kf in kf_list]
-                ords_fb = [int(kf.get("source_frame_index", i_k)) for i_k, kf in enumerate(kf_list)]
-                cl_fb: np.ndarray | None = None
-                emb_fb: np.ndarray | None = None
-                if (
-                    clause_sims_all is not None
-                    and kf_fids_fb is not None
-                    and len(kf_fids_fb) == len(ts_fb)
-                    and int(kf_fids_fb.max()) < clause_sims_all.shape[1]
-                ):
-                    cl_fb = clause_sims_all[:, kf_fids_fb]
-                if (
-                    kf_fids_fb is not None
-                    and len(kf_fids_fb) == len(ts_fb)
-                    and self.all_embeddings is not None
-                    and len(self.all_embeddings) > 0
-                    and int(kf_fids_fb.max()) < len(self.all_embeddings)
-                ):
-                    emb_fb = self.all_embeddings[kf_fids_fb]
-                if cl_fb is not None:
-                    tr_s7: dict[str, Any] | None = {} if self.enable_grounder_trace else None
-                    tel_s7: dict[str, Any] = {"stage": "stage7_fallback", "rank_hint": int(rank_idx - 1)}
-                    chain_obj = self._localize_with_grounder_v2(
-                        vid,
-                        ts_fb,
-                        ords_fb,
-                        cl_fb,
-                        sub_clause_ids,
-                        sub_clauses,
-                        sub_clause_rels,
-                        frame_embs_768=emb_fb,
-                        clause_embeddings=sub_vecs_768_mat,
-                        trace_out=tr_s7,
-                        telemetry_out=tel_s7,
-                    )
-                    grounder_backend_telemetry.append(tel_s7)
-                    if tr_s7:
-                        grounder_traces[vid] = tr_s7
-                    if chain_obj is not None:
-                        video_event_chains[vid] = chain_obj
-            ev_spans_tuple = chain_obj.to_dict_list() if chain_obj is not None else ()
-            final_results.append(RankedMoment(
-                moment_id=f"{vid}_{round(start_sec, 1)}_{round(end_sec, 1)}",
-                video_id=vid,
-                moment_start_seconds=round(start_sec, 2),
-                moment_end_seconds=round(end_sec, 2),
-                start_original_frame_index=s_orig_idx,
-                end_original_frame_index=e_orig_idx,
-                representative_original_frame_index=rep_orig_idx,
-                representative_timestamp_seconds=round(rep_t, 2),
-                ranking_score=round(float(moment.ranking_score), 5),
-                match_status=moment.match_status,
-                evidence_frame_indices=ev_indices,
-                event_spans=ev_spans_tuple,
-            ))
-
-            # Soft-NMS Multi-Peak Proposals for Top-1 Video (enabled in A5):
-            if ablation_config == "A5" and rank_idx == 1 and len(kf_list) > 3 and exact_curve:
-                extra_windows = propose_soft_nms_secondary_windows(
-                    ts=ts_array,
-                    curve=exact_curve,
-                    v_dur=v_dur,
-                    primary_start=start_sec,
-                    primary_end=end_sec,
-                    base_ranking_score=float(moment.ranking_score),
-                    iou_thresh=0.30,
-                    decay_lambda=0.015,
-                    c_thresh=0.45,
-                    max_gap_sec=4.0,
-                    max_dur_ratio=0.45,
-                )
-                for p_idx, (st_p, et_p, rep_t_p, win_p_score) in enumerate(extra_windows, 2):
-                    best_idx_p = min(range(len(ts_array)), key=lambda i: abs(ts_array[i] - rep_t_p))
-                    s_orig_p, e_orig_p, rep_orig_p, ev_indices_p = _resolve_moment_frame_indices(
-                        kf_list, st_p, et_p, best_idx_p
-                    )
-                    final_results.append(RankedMoment(
-                        moment_id=f"{vid}_{round(st_p, 1)}_{round(et_p, 1)}_win{p_idx}",
-                        video_id=vid,
-                        moment_start_seconds=round(st_p, 2),
-                        moment_end_seconds=round(et_p, 2),
-                        start_original_frame_index=s_orig_p,
-                        end_original_frame_index=e_orig_p,
-                        representative_original_frame_index=rep_orig_p,
-                        representative_timestamp_seconds=round(rep_t_p, 2),
-                        ranking_score=round(win_p_score, 5),
-                        match_status=f"{moment.match_status}+multi_window",
-                        evidence_frame_indices=ev_indices_p,
-                    ))
-
-        final_results.sort(key=lambda m: float(m.ranking_score), reverse=True)
-        final_results, cand_moments, vlm_rerank_stats = self._apply_vlm_reranker(
-            query,
-            final_results,
-            cand_moments,
-            video_event_chains,
-            ablation_config,
+        # Stage 6 refinement (DP/Soft-NMS/VLM/diagnostics) & Stage 7 diversity output
+        return refine_and_finalize_moments(
+            self,
+            original_query=original_query,
+            query=query,
+            top_k=top_k,
+            ranking_mode=ranking_mode,
+            ablation_config=ablation_config,
+            modality_intent=modality_intent,
+            qa=qa,
+            vis_out=vis_out,
+            lex_out=lex_out,
+            clustering=clustering,
+            fusion=fusion,
+            s6_cands=s6_cands,
+            s6_rerank=s6_rerank,
+            stage2_fallback_reason=stage2_fallback_reason,
+            primary_q_768=primary_q_768,
+            primary_q_864=primary_q_864,
+            t_start=t_start,
+            t_encode_end=t_encode_end,
+            t_fusion_end=t_fusion_end,
         )
-
-        self._active_query_sims = None
-        t_boundary_end = time.perf_counter()
-
-        t_parse_ms = (t_parse_end - t_start) * 1000.0
-        t_encode_ms = (t_encode_end - t_parse_end) * 1000.0 + t_e5_encode_ms
-        t_faiss_ms = (t_faiss_end - t_encode_end) * 1000.0
-        t_fts5_ms = max(0.0, (t_fts5_end - t_faiss_end) * 1000.0 - t_e5_encode_ms)
-        t_fusion_ms = (t_fusion_end - t_fts5_end) * 1000.0
-        t_boundary_ms = (t_boundary_end - t_fusion_end) * 1000.0
-        t_non_neural_ms = t_faiss_ms + t_fts5_ms + t_fusion_ms + t_boundary_ms
-        t_total_ms = (t_boundary_end - t_start) * 1000.0
-
-        self.last_timings = {
-            "t_parse_ms": t_parse_ms,
-            "t_encode_ms": t_encode_ms,
-            "t_faiss_ms": t_faiss_ms,
-            "t_fts5_ms": t_fts5_ms,
-            "t_fusion_ms": t_fusion_ms,
-            "t_boundary_ms": t_boundary_ms,
-            "t_non_neural_ms": t_non_neural_ms,
-            "t_total_ms": t_total_ms,
-        }
-        union_candidate_ids = list(dict.fromkeys([*visual_candidate_ids, *lex_ordered_vids, *caption_ordered_vids]))
-        ranked_video_ids_default = [
-            m.video_id for m in self._build_ranked_videos(final_results, cand_moments, top_k=top_k)
-        ]
-
-        def _trace_moment_rows(moments_seq: Sequence[RankedMoment]) -> list[dict[str, Any]]:
-            rows: list[dict[str, Any]] = []
-            for rank_i, mom in enumerate(moments_seq[:20], 1):
-                vid_i = str(mom.video_id)
-                branches_i = sorted({b.strip() for b in str(mom.match_status).split("+") if b.strip()}) if mom.match_status else ["visual"]
-                rows.append({
-                    "rank": rank_i,
-                    "video_id": vid_i,
-                    "score": round(float(mom.ranking_score), 6),
-                    "branches": branches_i,
-                    "visual_score": round(float(vid_best_cluster.get(vid_i, {}).get("visual_sim", pre_fusion_vis_map.get(vid_i, 0.0))), 6),
-                    "ocr_rank": per_video_ocr_rank.get(vid_i),
-                    "asr_rank": per_video_asr_rank.get(vid_i),
-                    "caption_rank": per_video_caption_rank.get(vid_i),
-                    "exact_span_match": bool(per_video_exact_span.get(vid_i, False)),
-                    "evidence_status": per_video_evidence_status.get(vid_i, "unknown"),
-                })
-            return rows
-
-        def _dedup_lex_trace(cands: Sequence[dict[str, Any]], branch_tag: str) -> list[dict[str, Any]]:
-            seen_v: set[str] = set()
-            out: list[dict[str, Any]] = []
-            for c_item in cands:
-                vid_i = str(c_item["video_id"])
-                if vid_i in seen_v:
-                    continue
-                seen_v.add(vid_i)
-                out.append({
-                    "rank": len(out) + 1,
-                    "video_id": vid_i,
-                    "score": round(float(c_item["score"]), 6),
-                    "branch": branch_tag,
-                    "ocr_rank": per_video_ocr_rank.get(vid_i),
-                    "asr_rank": per_video_asr_rank.get(vid_i),
-                    "caption_rank": per_video_caption_rank.get(vid_i),
-                    "exact_span_match": bool(per_video_exact_span.get(vid_i, False)),
-                    "evidence_status": "lexical_only",
-                })
-                if len(out) >= 20:
-                    break
-            return out
-
-        pre_fusion_vis_sorted = sorted(
-            pre_fusion_vis_map.items(),
-            key=lambda item: (-float(item[1]), str(item[0])),
-        )
-        after_rerank_videos = self._build_ranked_videos(final_results, cand_moments, top_k=20)
-        stage_traces: dict[str, Any] = {
-            "before_base_fusion": {
-                "visual_candidates": [
-                    {
-                        "rank": rank_i,
-                        "video_id": vid_i,
-                        "score": round(float(sc_i), 6),
-                        "visual_score": round(float(sc_i), 6),
-                        "ocr_rank": per_video_ocr_rank.get(vid_i),
-                        "asr_rank": per_video_asr_rank.get(vid_i),
-                        "caption_rank": per_video_caption_rank.get(vid_i),
-                        "exact_span_match": bool(per_video_exact_span.get(vid_i, False)),
-                        "evidence_status": "visual_only",
-                    }
-                    for rank_i, (vid_i, sc_i) in enumerate(pre_fusion_vis_sorted[:20], 1)
-                ],
-                "ocr_candidates": _dedup_lex_trace(ocr_candidates, "ocr"),
-                "asr_candidates": _dedup_lex_trace(asr_candidates, "asr"),
-                "caption_candidates": [
-                    {
-                        "rank": rank_i,
-                        "video_id": vid_i,
-                        "caption_rank": rank_i,
-                        "branches": sorted(per_video_cap_sources.get(vid_i, ())),
-                        "ocr_rank": per_video_ocr_rank.get(vid_i),
-                        "asr_rank": per_video_asr_rank.get(vid_i),
-                        "exact_span_match": bool(per_video_exact_span.get(vid_i, False)),
-                        "evidence_status": "caption_only",
-                    }
-                    for rank_i, vid_i in enumerate(caption_ordered_vids[:20], 1)
-                ],
-            },
-            "before_rerank": _trace_moment_rows(pre_rerank_sorted),
-            "after_rerank": _trace_moment_rows(after_rerank_videos),
-        }
-
-        self.last_diagnostics = {
-            "lexical_status": "complete" if fts_query and self.db_conn is not None and ablation_config not in ("A0", "A1", "A2") else "not_run",
-            "modality_intent": modality_intent,
-            "p85_coverage_mode": self.p85_coverage_mode,
-            "stage2_retrieval_path": stage2_retrieval_path,
-            "video_proposal_stats": video_proposal_stats,
-            "stage_traces": stage_traces,
-            "visual_top30_vids": set(visual_candidate_ids[:30]),
-            "visual_top120_vids": set(visual_candidate_ids[:120]),
-            "lexical_top30_vids": set(lex_ordered_vids[:30]),
-            "ocr_vids": list(dict.fromkeys(c["video_id"] for c in ocr_candidates)),
-            "asr_vids": list(dict.fromkeys(c["video_id"] for c in asr_candidates)),
-            "caption_vids": caption_ordered_vids,
-            "visual_candidate_ids": visual_candidate_ids,
-            "visual_frame_depth": visual_frame_depth,
-            "visual_distinct_videos": visual_distinct_videos,
-            "union_candidate_ids": union_candidate_ids,
-            "union_dedup_vids": union_candidate_ids,
-            "pre_rerank_video_ids": pre_rerank_video_ids,
-            "shortlist_before_rerank_vids": pre_rerank_video_ids,
-            "a5_pool_ids": a5_pool_ids,
-            "clip_pool_ids": clip_pool_ids,
-            "reranker_input_ids": reranker_input_ids,
-            "ranked_video_ids": ranked_video_ids_default,
-            "fused_top10_vids": set(pre_rerank_video_ids[:10]),
-            "all_candidate_moments": cand_moments,
-            "visual_candidates": visual_candidates[:30],
-            "ocr_candidates": ocr_candidates[:15],
-            "asr_candidates": asr_candidates[:15],
-            "candidate_ltr_features": cand_ltr_features,
-            "viterbi_modality_availability": viterbi_availability,
-            "grounder_traces": grounder_traces,
-            "grounder_backend_telemetry": grounder_backend_telemetry,
-            "feature_flags": {
-                "stage2_selection_mode": self.stage2_selection_mode,
-                "video_proposal_mode": self.video_proposal_mode,
-                "video_proposal_top_n": self.video_proposal_top_n,
-                "video_proposal_anchors_per_video": self.video_proposal_anchors_per_video,
-                "video_proposal_min_pts_gap": self.video_proposal_min_pts_gap,
-                "video_proposal_clip_reserve_ratio": self.video_proposal_clip_reserve_ratio,
-                "disable_pure_visual_lexical_bonus": self.disable_pure_visual_lexical_bonus,
-                "enable_spatial_patches": self.enable_spatial_patches,
-                "enable_vlm_caption_lexical": self.enable_vlm_caption_lexical,
-                "enable_vlm_caption_dense": self.enable_vlm_caption_dense,
-                "enable_temporal_rerank": self.enable_temporal_rerank,
-                "temporal_rerank_mode": self.temporal_rerank_mode,
-                "temporal_rerank_lambda": self.temporal_rerank_lambda,
-                "temporal_rerank_top_k": self.temporal_rerank_top_k,
-                "temporal_rerank_window_sec": self.temporal_rerank_window_sec,
-                "temporal_rerank_max_frames": self.temporal_rerank_max_frames,
-                "temporal_rerank_tau": self.temporal_rerank_tau,
-                "enable_clip_branch": self.enable_clip_branch,
-                "enable_clip_consensus_boost": self.enable_clip_consensus_boost,
-                "enable_videoprism": self.enable_videoprism,
-                "clip_reserve_k": self.clip_reserve_k,
-                "clip_window_size": self.clip_window_size,
-                "ltr_blend_weight": self.ltr_blend_weight,
-            },
-            "feature_compute_counts": {
-                "late_interaction_scored_candidates": late_interaction_scored_candidates,
-                "vlm_caption_lexical_hits": vlm_caption_lexical_hits,
-                "vlm_caption_dense_hits": vlm_caption_dense_hits,
-                "temporal_rerank_scored_candidates": temporal_rerank_scored_candidates,
-            },
-            "ltr_stats": ltr_stats,
-            "detector_evidence_status": {
-                "frame_object_runs_present": self._has_frame_object_runs,
-                "covered_videos_count": len(self.detector_covered_videos),
-            },
-            "clip_branch_stats": clip_branch_stats,
-            "clip_consensus_stats": clip_consensus_stats,
-            "videoprism_stats": videoprism_stats,
-            "temporal_rerank_stats": temporal_rerank_stats,
-            "vlm_rerank_enabled": bool(self.vlm_reranker is not None and self.vlm_reranker.enabled),
-            "vlm_rerank_stats": vlm_rerank_stats,
-            "fast_reranker": {"mode": self.fast_reranker_mode, "applied": False, "fallback": True},
-            "query_plan_mode": routing_plan.routing_mode if routing_plan is not None else None,
-            "parser_status": str(
-                getattr(getattr(getattr(routing_plan, "query_graph", None), "parser", None), "status", None)
-                or ("rule" if event_chain_source == "rule_event_chain" else "unknown")
-            ),
-            "event_clauses": list(sub_clauses),
-            "event_clause_ids": list(sub_clause_ids),
-            "event_relations_to_prev": list(sub_clause_rels),
-            "temporal_edges": [dict(e) for e in temporal_edges],
-            "event_chain_source": event_chain_source,
-            "embedding_source": "store" if prefetched_vpg else "none",
-            "online_text_encoded": False,
-            "active_mb_backbones": ["pe_bigg", "pe_l", "sig400"] if prefetched_vpg else [],
-            "fallback_reason": stage2_fallback_reason,
-            "query_plan_cache_hit": routing_plan.cache_hit if routing_plan is not None else None,
-            "llm_enabled": bool(getattr(getattr(self.query_decomposer, "llm_backend", None), "enabled", False)),
-            "query_plan_prompt_version": getattr(self.query_decomposer, "prompt_version", None),
-            "query_decomposer_stats": (
-                self.query_decomposer.get_stats()
-                if hasattr(self.query_decomposer, "get_stats")
-                else None
-            ),
-            "degraded": self._build_degraded_diagnostics(ablation_config),
-            "translation": dict(self.last_translation_info) if self.last_translation_info else None,
-        }
-
-        # =========================================================================
-        # Stage 7: Video Diversity Aggregation & RankedMoment Output
-        # =========================================================================
-        if ranking_mode == "diverse_video":
-            seen_vids = set()
-            diverse_moments: list[RankedMoment] = []
-            for m in final_results:
-                if m.video_id not in seen_vids:
-                    seen_vids.add(m.video_id)
-                    diverse_moments.append(m)
-            return diverse_moments[:top_k]
-
-        return final_results[:top_k]
 
     def close(self) -> None:
         """Close SQLite persistent connection and persist any dirty disk cache."""

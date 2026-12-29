@@ -275,3 +275,240 @@ def test_modal_worker_shard_validation_and_pilot_cost(tmp_path: Path) -> None:
     assert cost["total_billed_sec"] == 12.5
     assert cost["usd_per_100_videos"] is not None
     assert cost["usd_per_1000_pairs"] is not None
+
+
+def test_monotonic_vs_strict_temporal_ordering() -> None:
+    locked_queries = [
+        {
+            "query_id": "q_overlap_ok_mono",
+            "video_id": "v1",
+            "source_group_id": "g1",
+            "events": [
+                {"clause_id": "e0", "start_sec": 0.0, "end_sec": 10.0},
+                {"clause_id": "e1", "start_sec": 12.0, "end_sec": 20.0},
+            ],
+        }
+    ]
+    preds = {
+        "q_overlap_ok_mono": {
+            "top_k_results": [
+                {
+                    "video_id": "v1",
+                    "event_spans": [
+                        {"clause_id": "e0", "start_sec": 0.0, "end_sec": 13.0},  # tIoU = 10/13 >= 0.5
+                        {"clause_id": "e1", "start_sec": 11.0, "end_sec": 20.0},  # tIoU = 8/9 >= 0.5; sa<=sb, ea<=eb, but ea > sb
+                    ],
+                }
+            ]
+        }
+    }
+    res = evaluate_activitynet_full_chain(locked_queries, preds, indexed_video_ids={"v1"})
+    assert pytest.approx(res["full_chain_hit_at_1"], abs=1e-6) == 1.0
+    assert pytest.approx(res["full_chain_hit_at_1_monotonic"], abs=1e-6) == 1.0
+    assert pytest.approx(res["full_chain_hit_at_1_strict_order"], abs=1e-6) == 0.0
+    assert res["full_chain_hit_at_1_strict_order_count"] == 0
+    assert pytest.approx(res["given_video_full_chain_hit_at_1_strict_order"], abs=1e-6) == 0.0
+
+
+def test_edge_cases_duplicates_invalid_intervals_and_k1_separation() -> None:
+    locked_queries = [
+        {
+            "query_id": "q_k1",
+            "video_id": "v1",
+            "source_group_id": "g1",
+            "events": [{"clause_id": "e0", "start_sec": 2.0, "end_sec": 8.0}],
+        },
+        {
+            "query_id": "q_k5_bad",
+            "video_id": "v2",
+            "source_group_id": "g2",
+            "events": [
+                {"clause_id": f"e{i}", "start_sec": float(i * 5), "end_sec": float(i * 5 + 4)}
+                for i in range(5)
+            ],
+        },
+        {
+            "query_id": "q_k6",
+            "video_id": "v3",
+            "source_group_id": "g3",
+            "events": [
+                {"clause_id": f"e{i}", "start_sec": float(i * 4), "end_sec": float(i * 4 + 3)}
+                for i in range(6)
+            ],
+        },
+    ]
+    preds = {
+        "q_k1": {
+            "top_k_results": [
+                {
+                    "video_id": "v1",
+                    "event_spans": [{"clause_id": "e0", "start_sec": 2.0, "end_sec": 8.0}],
+                }
+            ]
+        },
+        "q_k5_bad": {
+            "top_k_results": [
+                {
+                    "video_id": "v2",
+                    "event_spans": [
+                        {"clause_id": "e0", "start_sec": 0.0, "end_sec": 4.0},
+                        {"clause_id": "e0", "start_sec": 5.0, "end_sec": 9.0},  # duplicate clause_id
+                        {"clause_id": "e2", "start_sec": 14.0, "end_sec": 10.0},  # invalid end <= start
+                        {"clause_id": "e3", "start_sec": float("nan"), "end_sec": 19.0},  # NaN interval
+                        {"clause_id": "e4", "start_sec": 20.0, "end_sec": 24.0},
+                    ],
+                }
+            ]
+        },
+        "q_k6": {
+            "top_k_results": [
+                {
+                    "video_id": "v3",
+                    "event_spans": [
+                        {"clause_id": f"e{i}", "start_sec": float(i * 4), "end_sec": float(i * 4 + 3)}
+                        for i in range(6)
+                    ],
+                }
+            ]
+        },
+    }
+    res = evaluate_activitynet_full_chain(locked_queries, preds, indexed_video_ids={"v1", "v2", "v3"})
+    assert "1" in res["by_chain_length"]
+    assert res["by_chain_length"]["1"]["queries"] == 1
+    assert res["by_chain_length"]["2"]["queries"] == 0
+    exact = res["by_exact_chain_length"]
+    assert set(exact.keys()) == {"1", "2", "3", "4", "5", ">=6"}
+    assert exact["1"]["queries"] == 1
+    assert exact["1"]["full_chain_hit_at_1"] == 1.0
+    assert exact["5"]["queries"] == 1
+    assert exact["5"]["full_chain_hit_at_1"] == 0.0
+    assert exact[">=6"]["queries"] == 1
+    assert exact[">=6"]["full_chain_hit_at_1"] == 1.0
+    assert res["diagnostics"]["duplicate_clause_id_queries"] == 1
+    assert res["diagnostics"]["invalid_interval_spans"] >= 2
+
+
+def test_standardized_retrieval_grounding_and_relation_metrics() -> None:
+    locked_queries = [
+        {
+            "query_id": "q1",
+            "video_id": "v1",
+            "source_group_id": "g1",
+            "events": [
+                {"clause_id": "e0", "start_sec": 0.0, "end_sec": 10.0},
+                {"clause_id": "e1", "start_sec": 6.0, "end_sec": 16.0},  # concurrent overlap with e0
+                {"clause_id": "e2", "start_sec": 20.0, "end_sec": 30.0},
+            ],
+        },
+        {
+            "query_id": "q2",
+            "video_id": "v2",
+            "source_group_id": "g2",
+            "events": [
+                {"clause_id": "e0", "start_sec": 0.0, "end_sec": 10.0},
+                {"clause_id": "e1", "start_sec": 12.0, "end_sec": 20.0},
+            ],
+        },
+    ]
+    preds = {
+        "q1": {
+            "top_k_results": [
+                {
+                    "video_id": "v1",
+                    "event_spans": [
+                        {"clause_id": "e0", "start_sec": 0.0, "end_sec": 10.0},
+                        {"clause_id": "e1", "start_sec": 6.0, "end_sec": 16.0},
+                        {"clause_id": "e2", "start_sec": 20.0, "end_sec": 30.0},
+                    ],
+                }
+            ]
+        },
+        "q2": {
+            "top_k_results": [
+                {"video_id": "v_wrong", "event_spans": []},
+                {
+                    "video_id": "v2",
+                    "event_spans": [
+                        {"clause_id": "e0", "start_sec": 0.0, "end_sec": 10.0},
+                        {"clause_id": "e1", "start_sec": 12.0, "end_sec": 20.0},
+                    ],
+                },
+            ]
+        },
+    }
+    res = evaluate_activitynet_full_chain(locked_queries, preds, indexed_video_ids={"v1", "v2", "v_wrong"})
+    ret = res["retrieval"]
+    assert pytest.approx(ret["r_at_1"], abs=1e-6) == 0.5
+    assert pytest.approx(ret["r_at_5"], abs=1e-6) == 1.0
+    assert pytest.approx(ret["r_at_10"], abs=1e-6) == 1.0
+    assert pytest.approx(ret["r_at_20"], abs=1e-6) == 1.0
+    assert pytest.approx(ret["mrr"], abs=1e-6) == 0.75
+    assert pytest.approx(ret["medr"], abs=1e-6) == 1.5
+    assert ret["ndcg_at_10"] > 0.8
+
+    gv = res["given_video_grounding"]
+    assert pytest.approx(gv["r1_at_03"], abs=1e-6) == 1.0
+    assert pytest.approx(gv["r1_at_05"], abs=1e-6) == 1.0
+    assert pytest.approx(gv["r1_at_07"], abs=1e-6) == 1.0
+    assert pytest.approx(gv["miou"], abs=1e-6) == 1.0
+
+    assert pytest.approx(res["e2e_mean_tiou"], abs=1e-6) == 0.6  # 3/5 events matched on rank-1
+    assert pytest.approx(res["conditional_full_chain_hit_at_1_given_top1_video"], abs=1e-6) == 1.0
+    trel = res["temporal_relations"]
+    assert trel["total_order_pairs"] == 3  # (e0,e2),(e1,e2) in q1 + (e0,e1) in q2
+    assert pytest.approx(trel["monotonic_order_accuracy"], abs=1e-6) == 1.0
+    assert trel["total_concurrent_pairs"] == 1
+    assert pytest.approx(trel["concurrent_overlap_consistency"], abs=1e-6) == 1.0
+
+
+def test_per_query_strict_hits_matches_aggregate_count() -> None:
+    locked_queries = [
+        {
+            "query_id": "q_strict_ok",
+            "video_id": "v1",
+            "source_group_id": "g1",
+            "events": [
+                {"clause_id": "e0", "start_sec": 0.0, "end_sec": 10.0},
+                {"clause_id": "e1", "start_sec": 12.0, "end_sec": 20.0},
+            ],
+        },
+        {
+            "query_id": "q_mono_only",
+            "video_id": "v2",
+            "source_group_id": "g2",
+            "events": [
+                {"clause_id": "e0", "start_sec": 0.0, "end_sec": 10.0},
+                {"clause_id": "e1", "start_sec": 12.0, "end_sec": 20.0},
+            ],
+        },
+    ]
+    preds = {
+        "q_strict_ok": {
+            "top_k_results": [
+                {
+                    "video_id": "v1",
+                    "event_spans": [
+                        {"clause_id": "e0", "start_sec": 0.0, "end_sec": 10.0},
+                        {"clause_id": "e1", "start_sec": 12.0, "end_sec": 20.0},
+                    ],
+                }
+            ]
+        },
+        "q_mono_only": {
+            "top_k_results": [
+                {
+                    "video_id": "v2",
+                    "event_spans": [
+                        {"clause_id": "e0", "start_sec": 0.0, "end_sec": 13.0},
+                        {"clause_id": "e1", "start_sec": 11.0, "end_sec": 20.0},
+                    ],
+                }
+            ]
+        },
+    }
+    res = evaluate_activitynet_full_chain(locked_queries, preds, indexed_video_ids={"v1", "v2"})
+    assert "per_query_strict_hits" in res
+    assert res["per_query_strict_hits"] == [1, 0]
+    assert res["per_query_hits"] == [1, 1]
+    assert sum(res["per_query_strict_hits"]) == res["full_chain_hit_at_1_strict_order_count"]
+    assert set(res["per_query_strict_hits"]).issubset({0, 1})

@@ -4,6 +4,11 @@ Thư mục này lưu giữ các kết quả đo kiểm chính thức của hệ 
 
 ## Các Báo Cáo Hiện Hành
 
+- **[Mới 14/12/2026]:** [Tái định vị Chọn lọc Sau sửa P0](corrected_relocalization_ablation.md) ([`.json`](corrected_relocalization_ablation.json)) · [Định vị Thích nghi `VPG v5` & Sinkhorn OT](adaptive_grounding_results.md) ([`.json`](adaptive_grounding_results.json)) · [Độ bền vững Đa ngôn ngữ 320q](multilingual_robustness.md) · [Hiệu chuẩn Bằng chứng & No-Answer](evidence_reliability_results.md)
+- [Tiếp nối Kiểm toán 13/12/2026](../docs/audit/system_audit_followup_20261213.md) · [Phân tích Nguyên nhân gốc Full-Chain](../docs/audit/root_cause_analysis_20261213.md) · [Thiết kế Tái định vị Chọn lọc](../docs/research/selective_temporal_relocalization_design_20261213.md)
+- [Báo cáo Ablation Kiểm soát 10 cấu hình](ablation_report_20261213.md) & [`.json`](ablation_report_20261213.json) · [Profiling Latency & Telemetry Trước/Sau](performance_profile_20261213.json) · [QA Sống Open-Vocab & Tiếng Việt 128q](open_vocab_functional_qa_20261213.json)
+- [Kiểm toán 13/12/2026 gốc](../docs/audit/system_review_20261213.md) so sánh hai đường mã hóa trên cùng 200 câu Tune. Xem [receipt tổng hợp](system_audit_20261213.json), [10 ca API](system_smoke_20261213.json) và [mã tái lập](audit_tune.py).
+
 | Tệp | Trạng thái | Phạm vi đánh giá |
 | :--- | :--- | :--- |
 | [`activitynet_videocomp_benchmark_results.md`](activitynet_videocomp_benchmark_results.md) & [`.json`](activitynet_videocomp_benchmark_results.json) | `[Chính thức · Sealed Test]` | Kết quả Multi-Backbone (`PE-bigG` + `PE-L` + `SigLIP2-SO400M`) trên **ActivityNet Captions** (`200` queries) và **VideoComp** (`628` cặp) thuộc phân vùng niêm phong `Test` |
@@ -22,6 +27,8 @@ Thư mục này lưu giữ các kết quả đo kiểm chính thức của hệ 
 | [`vlm_free_reranking_and_translation_20261205.md`](vlm_free_reranking_and_translation_20261205.md) & [`.json`](vlm_free_reranking_and_translation_20261205.json) | `[VLM-Free Champion · RTX 3060 6GB]` | Benchmark toàn diện loại bỏ VLM online: `LightGBM LambdaRank` (31 features, `train_clean` Zero Leakage) + Query-Bank Hubness + Temporal DP/Sinkhorn OT + Offline VLM Narration (`1.07s/vid`) + Dịch `VI→EN` (`Opus-MT Apache-2.0` `88.89%`) + Rocchio/MMR (`1.4 ms` UI). |
 | [`e2e_latency_accuracy_tiou_20261205.md`](e2e_latency_accuracy_tiou_20261205.md) & [`.json`](e2e_latency_accuracy_tiou_20261205.json) | `[Chính thức E2E Serve Default · RTX 3060 6GB]` | Đo trực tiếp Latency (`median/p95/p99` & VRAM), Accuracy và tIoU/mIoU sau sửa clip-only playback & export `video_id,frame_index` trên `Tune 200q`: **`vpg_sota_v4/rl`** (`92.50%` VH@1, `52.66%` E2E mIoU, `29.00%` FC@1, `385.99 ms` med, `851.02 MiB` VRAM) vs `vpg_sota_v3_span2d` (`90.50%`, `52.22%`, `437.02 ms`). |
 | [`full_groundtruth_and_sota_comparison_20261205.md`](full_groundtruth_and_sota_comparison_20261205.md) & [`.json`](full_groundtruth_and_sota_comparison_20261205.json) | `[Full Ground Truth 1,199q & Đối chứng SOTA · RTX 3060 6GB]` | Đánh giá read-only toàn bộ `1,199` queries / `4,877` events (`Tune 400q`, `Valid-Confirm 400q`, `Test 399q`, `Gộp 1,000` & `2,674` videos) kèm kiểm chứng `SHA-256` trước/sau 100%, và đối chứng với `CLIP4Clip`/`UMT`/`InternVideo2`/`PRVG`/`SVPTR`/`HSCNet`/`DMR-JRG`. |
+| [`baseline_freeze_20261206.json`](baseline_freeze_20261206.json) | `[Phase 0 Baseline Freeze · RTX 3060 6GB]` | Đóng băng bất biến môi trường, SHA-256 manifests/checkpoints, runtime defaults & benchmark đối chứng mới (`Tune 200q` `vpg_sota_v4/rl` `rules-only`: `90.00%` VH@1, `28.50%` FC@1, `400.24 ms` med). |
+| [`zero_leakage_audit_20261206.json`](zero_leakage_audit_20261206.json) | `[Phase 4 Zero-Leakage Receipt]` | Kiểm toán độc lập 15 cặp splits (`0` giao `video_id`/`source_group_id`/`canonical_yt_id`/`query_text`), `220/220` DB media/keyframes hợp lệ, xác nhận `fresh_test` còn nguyên vẹn. |
 
 ## Lưu Trữ Lịch Sử (`archive/`)
 

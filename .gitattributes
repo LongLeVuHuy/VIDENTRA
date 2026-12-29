@@ -1,0 +1,4 @@
+# The final protocol records SHA-256 over the original LF bytes.
+scripts/eval_vprg_benchmark.py text eol=lf
+scripts/extract_vprg_pel_features.py text eol=lf
+benchmark/protocol_locks/*.lock.json -text

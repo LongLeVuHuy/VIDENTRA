@@ -926,6 +926,155 @@ def compute_asymmetric_duration_loss(
     return (pen * short_w).mean()
 
 
+def compute_center_regression_loss(
+    pred_spans: torch.Tensor,
+    gt_spans: torch.Tensor,
+    *,
+    min_gt_dur: float = 0.05,
+    beta: float = 0.05,
+) -> torch.Tensor:
+    """Inverse-duration-weighted center SmoothL1 loss targeting displaced short/middle events."""
+    cp = 0.5 * (pred_spans[..., 0].float() + pred_spans[..., 1].float())
+    cg = 0.5 * (gt_spans[..., 0].float() + gt_spans[..., 1].float())
+    dur_g = torch.clamp(gt_spans[..., 1].float() - gt_spans[..., 0].float(), min=float(min_gt_dur))
+    inv_w = 1.0 / dur_g
+    inv_w = inv_w / torch.clamp(inv_w.mean(dim=-1, keepdim=True), min=1e-6)
+    err = F.smooth_l1_loss(cp, cg, reduction="none", beta=float(beta))
+    return (err * inv_w).mean()
+
+
+def compute_short_event_boundary_iou_loss(
+    pred_spans: torch.Tensor,
+    gt_spans: torch.Tensor,
+    *,
+    min_gt_dur: float = 0.05,
+    tau: float = 6.0,
+) -> torch.Tensor:
+    """Inverse-duration-weighted 1D-GIoU loss combined with smooth-min chain quality surrogate."""
+    ps, pe = pred_spans[..., 0].float(), pred_spans[..., 1].float()
+    gs, ge = gt_spans[..., 0].float(), gt_spans[..., 1].float()
+    inter = torch.clamp(torch.minimum(pe, ge) - torch.maximum(ps, gs), min=0.0)
+    dur_p = torch.clamp(pe - ps, min=1e-6)
+    dur_g = torch.clamp(ge - gs, min=1e-6)
+    union = torch.clamp(dur_p + dur_g - inter, min=1e-6)
+    iou = inter / union
+    enclosing = torch.clamp(torch.maximum(pe, ge) - torch.minimum(ps, gs), min=1e-6)
+    giou = iou - (enclosing - union) / enclosing
+    deficit = 1.0 - giou
+
+    inv_w = 1.0 / torch.clamp(dur_g, min=float(min_gt_dur))
+    inv_w = inv_w / torch.clamp(inv_w.mean(dim=-1, keepdim=True), min=1e-6)
+    weighted_mean = (deficit * inv_w).mean()
+    soft_worst = (torch.logsumexp(float(tau) * deficit, dim=-1) / float(tau)).mean()
+    return 0.65 * weighted_mean + 0.35 * soft_worst
+
+
+def compute_strict_disjoint_order_loss(
+    pred_spans: torch.Tensor,
+    gt_spans: torch.Tensor,
+    *,
+    rel_ids: torch.Tensor | None = None,
+    margin: float = 0.0,
+    tolerance_sec: float = 1e-6,
+    duration_sec: torch.Tensor | float | None = None,
+) -> torch.Tensor:
+    """Penalize chronological overlap when GT is strictly disjoint (matching multievent_evaluator tolerance).
+
+    `RELATION_TO_ID`: 0=`start`, 1=`before` (e_{k-1} before e_k), 2=`after` (e_k before e_{k-1}),
+    3=`simultaneous` (concurrent allowed), -1=`unknown` (not constrained).
+    """
+    k_ev = int(pred_spans.shape[1])
+    if k_ev < 2:
+        return pred_spans.new_zeros(())
+
+    ps_prev = pred_spans[:, :-1, 0]
+    pe_prev = pred_spans[:, :-1, 1]
+    ps_curr = pred_spans[:, 1:, 0]
+    pe_curr = pred_spans[:, 1:, 1]
+    gs_prev = gt_spans[:, :-1, 0]
+    ge_prev = gt_spans[:, :-1, 1]
+    gs_curr = gt_spans[:, 1:, 0]
+    ge_curr = gt_spans[:, 1:, 1]
+
+    if duration_sec is None:
+        tol_norm: torch.Tensor | float = float(max(0.0, tolerance_sec))
+    elif isinstance(duration_sec, torch.Tensor):
+        dur_t = torch.clamp(duration_sec.to(device=pred_spans.device, dtype=pred_spans.dtype), min=1e-3)
+        while dur_t.ndim < gs_prev.ndim:
+            dur_t = dur_t.unsqueeze(-1)
+        tol_norm = float(max(0.0, tolerance_sec)) / dur_t
+    else:
+        tol_norm = float(max(0.0, tolerance_sec)) / max(1e-3, float(duration_sec))
+
+    # Match multievent_evaluator._extract_gt_strict_order_pairs tolerance & start/end ordering
+    disjoint_fwd = (ge_prev <= gs_curr + tol_norm) & (
+        (gs_prev < gs_curr - tol_norm) | (ge_prev < ge_curr - tol_norm)
+    )
+    disjoint_rev = (ge_curr <= gs_prev + tol_norm) & (
+        (gs_curr < gs_prev - tol_norm) | (ge_curr < ge_prev - tol_norm)
+    )
+
+    if rel_ids is not None:
+        r_next = rel_ids[:, 1:]
+        # 0 (`start`) / 1 (`before`): forward disjoint order; 2 (`after`): reverse disjoint order;
+        # 3 (`simultaneous`) and -1 (`unknown`): unconstrained
+        fwd_mask = disjoint_fwd & ((r_next == 0) | (r_next == 1))
+        rev_mask = disjoint_rev & (r_next == 2)
+    else:
+        fwd_mask = disjoint_fwd
+        rev_mask = torch.zeros_like(disjoint_fwd, dtype=torch.bool)
+
+    allowed_fwd = torch.clamp(ge_prev - gs_curr, min=0.0)
+    allowed_rev = torch.clamp(ge_curr - gs_prev, min=0.0)
+    ov_fwd = F.relu((pe_prev - ps_curr) - allowed_fwd + float(margin))
+    ov_rev = F.relu((pe_curr - ps_prev) - allowed_rev + float(margin))
+
+    valid_mask = fwd_mask | rev_mask
+    denom = valid_mask.float().sum()
+    if float(denom.item()) < 0.5:
+        return pred_spans.new_zeros(())
+    total_ov = ov_fwd * fwd_mask.float() + ov_rev * rev_mask.float()
+    return total_ov.sum() / denom
+
+
+def compute_boundary_focal_distribution_loss(
+    p_start: torch.Tensor,
+    p_end: torch.Tensor,
+    gt_spans: torch.Tensor,
+    tau: torch.Tensor,
+    *,
+    gamma: float = 2.0,
+    sigma: float = 0.03,
+) -> torch.Tensor:
+    """Focal-weighted KL divergence focusing gradients on misaligned/ambiguous start & end boundaries."""
+    tau_f = tau.float()
+    if tau_f.ndim == 2:
+        tau_f = tau_f.unsqueeze(1)  # (B, 1, M)
+    gs = gt_spans[..., 0:1].float()
+    ge = gt_spans[..., 1:2].float()
+    sig = max(1e-3, float(sigma))
+
+    q_s = torch.exp(-0.5 * ((tau_f - gs) / sig) ** 2)
+    q_s = q_s / torch.clamp(q_s.sum(dim=-1, keepdim=True), min=1e-6)
+    q_e = torch.exp(-0.5 * ((tau_f - ge) / sig) ** 2)
+    q_e = q_e / torch.clamp(q_e.sum(dim=-1, keepdim=True), min=1e-6)
+
+    p_s = torch.clamp(p_start.float(), min=1e-6)
+    p_s = p_s / torch.clamp(p_s.sum(dim=-1, keepdim=True), min=1e-6)
+    p_e = torch.clamp(p_end.float(), min=1e-6)
+    p_e = p_e / torch.clamp(p_e.sum(dim=-1, keepdim=True), min=1e-6)
+
+    kl_s = (q_s * (torch.log(torch.clamp(q_s, min=1e-6)) - torch.log(torch.clamp(p_s, min=1e-6)))).sum(dim=-1)
+    kl_e = (q_e * (torch.log(torch.clamp(q_e, min=1e-6)) - torch.log(torch.clamp(p_e, min=1e-6)))).sum(dim=-1)
+
+    ov_s = torch.minimum(q_s, p_s).sum(dim=-1).clamp(0.0, 1.0)
+    ov_e = torch.minimum(q_e, p_e).sum(dim=-1).clamp(0.0, 1.0)
+    w_s = 0.2 + 0.8 * ((1.0 - ov_s) ** float(gamma))
+    w_e = 0.2 + 0.8 * ((1.0 - ov_e) ** float(gamma))
+
+    return 0.5 * ((w_s * kl_s).mean() + (w_e * kl_e).mean())
+
+
 def compute_order_margin_loss(
     pred_spans: torch.Tensor,
     gt_spans: torch.Tensor,
@@ -1846,6 +1995,8 @@ class JointVPGTransformerGrounder:
         self.last_boundary_precision: float = 0.0
         self.last_seed_consensus: np.ndarray | None = None
         self.last_batch_seed_consensus: list[np.ndarray] = []
+        self.last_event_signals: dict[str, np.ndarray] | None = None
+        self.last_batch_event_signals: list[dict[str, np.ndarray]] = []
 
     @classmethod
     def from_dir(
@@ -2122,6 +2273,7 @@ class JointVPGTransformerGrounder:
         results: list[tuple[EventChainLocalizationResult, float, float] | None] = [None] * len(items)
         batch_cons_out: list[np.ndarray | None] = [None] * len(items)
         batch_extra_out: list[dict[str, float] | None] = [None] * len(items)
+        batch_event_sigs_out: list[dict[str, np.ndarray] | None] = [None] * len(items)
         n_m = float(len(self.models))
 
         for (m_v, bb_sig), grp_idxs in groups.items():
@@ -2143,6 +2295,7 @@ class JointVPGTransformerGrounder:
                         if self.last_seed_consensus is not None
                         else np.ones((k_ev,), dtype=np.float64)
                     )
+                    batch_event_sigs_out[idx] = self.last_event_signals
                 continue
 
             b_sz = len(grp_idxs)
@@ -2172,6 +2325,9 @@ class JointVPGTransformerGrounder:
             clause_score_acc = np.zeros((b_sz, k_ev), dtype=np.float64)
             vid_score_acc = np.zeros((b_sz,), dtype=np.float64)
             prec_batch_acc = np.zeros((b_sz,), dtype=np.float64)
+            clause_bp_acc = np.zeros((b_sz, k_ev), dtype=np.float64)
+            p_start_acc = np.zeros((b_sz, k_ev, m_v), dtype=np.float64)
+            p_end_acc = np.zeros((b_sz, k_ev, m_v), dtype=np.float64)
             prec_acc = 0.0
 
             durs_arr = np.asarray(durs, dtype=np.float64)[:, None, None]
@@ -2194,11 +2350,16 @@ class JointVPGTransformerGrounder:
                     if ta_np is None:
                         ta_np = ta_t.detach().cpu().numpy()
                         tb_np = tb_t.detach().cpu().numpy()
-                if self.overlap_trim_alpha > 0.0:
-                    pin = torch.sigmoid(out["inside_logits"]).detach().cpu().numpy().astype(np.float64)
-                    inside_prob_acc = pin if inside_prob_acc is None else (inside_prob_acc + pin)
+                pin = torch.sigmoid(out["inside_logits"]).detach().cpu().numpy().astype(np.float64)
+                inside_prob_acc = pin if inside_prob_acc is None else (inside_prob_acc + pin)
                 clause_score_acc += torch.sigmoid(out["clause_match_logits"]).detach().cpu().numpy().astype(np.float64)
                 vid_score_acc += torch.sigmoid(out["video_match_logit"]).detach().cpu().numpy().astype(np.float64)
+                if "clause_boundary_precision" in out:
+                    clause_bp_acc += out["clause_boundary_precision"].detach().cpu().numpy().astype(np.float64)
+                if "p_start_global" in out:
+                    p_start_acc += out["p_start_global"].detach().cpu().numpy().astype(np.float64)
+                if "p_end_global" in out:
+                    p_end_acc += out["p_end_global"].detach().cpu().numpy().astype(np.float64)
                 if "boundary_precision" in out:
                     bp_vec = out["boundary_precision"].detach().cpu().numpy().astype(np.float64)
                     prec_batch_acc += bp_vec
@@ -2213,6 +2374,10 @@ class JointVPGTransformerGrounder:
             clause_scores_batch = clause_score_acc / n_m
             vid_scores_batch = vid_score_acc / n_m
             prec_batch = prec_batch_acc / n_m
+            clause_bp_batch = clause_bp_acc / n_m
+            p_start_batch = p_start_acc / n_m
+            p_end_batch = p_end_acc / n_m
+            seed_spans_stacked = np.stack(seed_spans_list, axis=0)  # (S, B, K, 2)
 
             for bi, idx in enumerate(grp_idxs):
                 it = items[idx]
@@ -2227,7 +2392,7 @@ class JointVPGTransformerGrounder:
                     eff_txts,
                     eff_rels,
                     eff_ords,
-                    inside_probs=(inside_probs_batch[bi] if inside_probs_batch is not None else None),
+                    inside_probs=(inside_probs_batch[bi] if (self.overlap_trim_alpha > 0.0 and inside_probs_batch is not None) else None),
                     tiou_2d_probs=(t2d_probs_batch[bi] if t2d_probs_batch is not None else None),
                     p05_2d_probs=(p05_probs_batch[bi] if p05_probs_batch is not None else None),
                     span2d_ta=ta_np,
@@ -2251,9 +2416,21 @@ class JointVPGTransformerGrounder:
                     "clause_min_match": float(np.min(c_sc_row)) if c_sc_row.size > 0 else 0.0,
                     "clause_std_match": float(np.std(c_sc_row)) if c_sc_row.size > 0 else 0.0,
                 }
+                batch_event_sigs_out[idx] = {
+                    "seed_spans": seed_spans_stacked[:, bi].copy(),
+                    "seed_consensus": cons_row.copy(),
+                    "clause_boundary_precision": clause_bp_batch[bi].copy(),
+                    "p_start_global": p_start_batch[bi].copy(),
+                    "p_end_global": p_end_batch[bi].copy(),
+                    "inside_probs": inside_probs_batch[bi].copy() if inside_probs_batch is not None else np.zeros((k_ev, m_v), dtype=np.float64),
+                    "clause_scores": c_sc_row.copy(),
+                }
 
         self.last_batch_seed_consensus = [
             c if c is not None else np.ones((k_ev,), dtype=np.float64) for c in batch_cons_out
+        ]
+        self.last_batch_event_signals = [
+            e if e is not None else {} for e in batch_event_sigs_out
         ]
         self.last_batch_extra_signals = [
             e if e is not None else {
@@ -2322,6 +2499,9 @@ class JointVPGTransformerGrounder:
         ta_np: np.ndarray | None = None
         tb_np: np.ndarray | None = None
         clause_score_acc = np.zeros((k_ev,), dtype=np.float64)
+        clause_bp_acc = np.zeros((k_ev,), dtype=np.float64)
+        p_start_acc = np.zeros((k_ev, m_v), dtype=np.float64)
+        p_end_acc = np.zeros((k_ev, m_v), dtype=np.float64)
         vid_score_acc = 0.0
         prec_acc = 0.0
 
@@ -2344,10 +2524,15 @@ class JointVPGTransformerGrounder:
                 if ta_np is None:
                     ta_np = ta_t.detach().cpu().numpy()
                     tb_np = tb_t.detach().cpu().numpy()
-            if self.overlap_trim_alpha > 0.0:
-                pin = torch.sigmoid(out["inside_logits"][0]).detach().cpu().numpy().astype(np.float64)
-                inside_prob_acc = pin if inside_prob_acc is None else (inside_prob_acc + pin)
+            pin = torch.sigmoid(out["inside_logits"][0]).detach().cpu().numpy().astype(np.float64)
+            inside_prob_acc = pin if inside_prob_acc is None else (inside_prob_acc + pin)
             clause_score_acc += torch.sigmoid(out["clause_match_logits"][0]).detach().cpu().numpy().astype(np.float64)
+            if "clause_boundary_precision" in out:
+                clause_bp_acc += out["clause_boundary_precision"][0].detach().cpu().numpy().astype(np.float64)
+            if "p_start_global" in out and m_v > 0:
+                p_start_acc += out["p_start_global"][0].detach().cpu().numpy().astype(np.float64)
+            if "p_end_global" in out and m_v > 0:
+                p_end_acc += out["p_end_global"][0].detach().cpu().numpy().astype(np.float64)
             vid_score_acc += float(torch.sigmoid(out["video_match_logit"][0]).item())
             if "boundary_precision" in out:
                 prec_acc += float(out["boundary_precision"][0].item())
@@ -2355,8 +2540,18 @@ class JointVPGTransformerGrounder:
         n_m = float(len(self.models))
         self.last_boundary_precision = float(prec_acc / n_m)
         self.last_seed_consensus = compute_seed_consensus_scores(seed_spans_list)
+        inside_probs_all = (inside_prob_acc / n_m) if inside_prob_acc is not None else np.zeros((k_ev, m_v), dtype=np.float64)
+        self.last_event_signals = {
+            "seed_spans": np.stack(seed_spans_list, axis=0),
+            "seed_consensus": self.last_seed_consensus.copy(),
+            "clause_boundary_precision": clause_bp_acc / n_m,
+            "p_start_global": p_start_acc / n_m,
+            "p_end_global": p_end_acc / n_m,
+            "inside_probs": inside_probs_all.copy(),
+            "clause_scores": clause_score_acc / n_m,
+        }
         spans_sec = self._aggregate_seed_spans(seed_spans_list)
-        inside_probs = (inside_prob_acc / n_m) if inside_prob_acc is not None else None
+        inside_probs = inside_probs_all if self.overlap_trim_alpha > 0.0 else None
         t2d_probs = (t2d_prob_acc / n_m) if t2d_prob_acc is not None else None
         p05_probs = (p05_prob_acc / n_m) if p05_prob_acc is not None else None
         clause_scores = clause_score_acc / n_m
