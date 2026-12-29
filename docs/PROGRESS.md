@@ -1,5 +1,9 @@
 # Tiến độ triển khai VIDENTRA
 
+## 30/12/2026 — Quy tắc đặt file cho các agent
+
+- Thêm mục 6 vào [AGENTS.md](../AGENTS.md) để phân loại module, lệnh vận hành, runner nghiên cứu, cấu hình, test và dữ liệu. Hướng dẫn dùng đúng module hiện hữu trong thời gian chuyển sang cấu trúc mới.
+
 ## 30/12/2026 — Chuẩn bị prompt refactor cho Antigravity
 
 - Bổ sung cây thư mục đích và quy tắc phân biệt code thực nghiệm với dữ liệu trong `data/`, model trong `models/` và đầu ra trong `work/`. Thêm bước kiểm tra đường dẫn bằng fixture khi chuyển script. Không di chuyển dữ liệu.

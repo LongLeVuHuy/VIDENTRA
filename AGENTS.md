@@ -58,3 +58,24 @@
 - **Self-Documenting Layout:** Tách `data/datasets/<id>/`, `data/processed/{catalog,visual_keyframes,visual_clips,text_evidence}/`, `data/cache/{query_embeddings,query_plans,calibration}/`.
 - **Clean Canonical Naming:** Dùng tên chuẩn trực tiếp (`hybrid_adaptive`, `hybrid_legacy`, `videntra_ltr.json`, `rebuild_corpus_hybrid_adaptive.py`, `run_activitynet_videocomp_pipeline.py`, `run_activitynet_grounder_upgrade.py`, `test_ranking_upgrades.py`), không hậu tố `_v1`/`_v2` dư thừa; chỉ giữ alias tương thích ngược trong `config/` khi cần.
 - **Tests & Bảng Benchmark `README.md`:** Ghi đúng commands chạy, kết quả, hardware và limitations; không gọi planning QA là engine benchmark. Trong bảng benchmark `README.md`, cột đầu tiên phải đặt tên là **"Phương pháp"** với tên mô hình/tổ hợp dễ hiểu, tuyệt đối không dùng mã config nội bộ (`B0`, `B1`, `R8`, `R9a`–`R9d`).
+
+## 6. Đặt đúng thư mục khi sửa lỗi hoặc thêm tính năng
+
+Áp dụng cho mọi thay đổi trong repo. Trước khi viết code, tìm nơi đang triển khai hành vi, các caller và test tương ứng. Sửa tại module chịu trách nhiệm, tránh sao chép logic sang nơi gọi. Nếu tính năng trải qua nhiều tầng, tách từng phần theo bảng dưới. Các đường dẫn ở cột thứ hai tính từ `src/videntra/`.
+
+| Trách nhiệm | Module |
+|---|---|
+| Đăng ký dataset, nhập video, chọn frame, ánh xạ PTS | `registry/`, `ingestion/`, `sampling/`, `timeline/` |
+| Trích xuất chữ, lời nói, mã hóa, chuẩn hóa bằng chứng | `ocr/`, `asr/`, `encoders/`, `evidence/` |
+| Lưu trữ và tạo chỉ mục | `storage/`, `indexing/` |
+| Hiểu truy vấn, quan hệ, truy hồi ứng viên | `query/`, `relations/`, `retrieval/` |
+| Kết hợp tín hiệu, xếp hạng, định vị thời gian | `fusion/`, `ranking/`, `localization/` |
+| Điều phối stage, HTTP/SSE, lệnh CLI | `pipelines/`, `api/`, `cli/` |
+| Metric và evaluator, adapter và protocol benchmark | `evaluation/`, `benchmarks/` |
+| Schema và validation, đọc cấu hình, tài nguyên khi chạy, vận hành | `contracts/`, `config/`, `runtime/`, `ops/` |
+
+- **Trong giai đoạn chuyển đổi**, đối chiếu [cây thư mục đích](docs/plans/antigravity_maintainability_refactor.md) với [kiến trúc hiện tại](PROJECT.md). Nếu chưa tách `fusion/`, `pipelines/` hoặc `cli/`, dùng nơi triển khai hiện hữu như `retrieval/fusion.py`, `retrieval/unified_pipeline.py` hoặc `cli.py`. Không tạo hai bản triển khai, tạo package trùng tên file hay di chuyển hàng loạt khi chỉ sửa một lỗi. Chỉ thêm module mới khi có trách nhiệm riêng và test đi kèm.
+- **Giữ ranh giới giữa các tầng.** API, CLI và pipeline chỉ nhận đầu vào, điều phối và trả kết quả. Ví dụ, thêm reranker thì đặt thuật toán ở `src/videntra/ranking/`, nối nó vào pipeline và viết test ở `tests/ranking/`. Logic dùng chung phải có API công khai trong `src/videntra/`. Không thêm import từ thư viện sang `scripts/` hoặc `experiments/`, hay dùng một script làm thư viện cho script khác.
+- **Chọn nơi đặt file mới ở gốc repo theo mục đích.** Lệnh vận hành vào `scripts/{prepare,train,evaluate,benchmark,maintenance}/`. Runner nghiên cứu vào `experiments/<dataset>/`, `experiments/ablations/` hoặc `experiments/diagnostics/`. Preset vào `configs/`, tài liệu vào `docs/`, báo cáo và protocol lock vào `benchmark/`. Không đặt script rời ở gốc repo.
+- **Tách code khỏi dữ liệu.** Theo mục 5 cho `data/`. Trọng số đặt ở `models/`, đầu ra từng lần chạy và checkpoint ở `work/`. Giữ đường dẫn và tài sản hiện có. Dùng fixture tạm cho test.
+- **Trước khi commit**, đối chiếu từng file mới hoặc đổi tên trong diff với trách nhiệm ở trên, chạy test trong `tests/<domain>/` và test tích hợp liên quan. Khi đổi cấu trúc, cập nhật `PROJECT.md` và bảng này nếu cần. Khi thêm hoặc đổi lệnh, cập nhật `scripts/README.md` hoặc hướng dẫn CLI tương ứng.
