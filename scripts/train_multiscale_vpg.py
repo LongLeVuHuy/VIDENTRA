@@ -35,7 +35,7 @@ from scripts.run_activitynet_grounder_upgrade import (
     DEFAULT_UPGRADE_SEED,
     _split_train_clean_internal,
 )
-from scripts.run_activitynet_videocomp_pipeline import _load_split_feature_store
+from videntra.storage.feature_store import load_split_feature_store as _load_split_feature_store
 from scripts.train_vpg_transformer import (
     BACKBONE_DIMS_3BB,
     _build_query_records,

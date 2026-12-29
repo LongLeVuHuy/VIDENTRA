@@ -1,43 +1,18 @@
-"""Standalone evaluation script consuming frozen predictions and ground truth."""
-import argparse
-from dataclasses import asdict
-import json
+"""Compatibility entry point forwarding to ``scripts.evaluate.evaluate``."""
+from __future__ import annotations
+
+import importlib
 from pathlib import Path
+import runpy
 import sys
 
-from videntra.evaluation.evaluator import evaluate_predictions
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(_REPO_ROOT / "src"), str(_REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description="VIDENTRA Offline Evaluator")
-    parser.add_argument("--predictions", type=Path, required=True, help="Path to predictions JSONL")
-    parser.add_argument("--ground-truth", type=Path, required=True, help="Path to ground truth JSONL")
-    parser.add_argument("--output", type=Path, default=None, help="Optional output JSON path")
-    args = parser.parse_args(argv)
-
-    def _read_jsonl(p: Path) -> list[dict]:
-        items = []
-        with open(p, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    items.append(json.loads(line))
-        return items
-
-    preds = _read_jsonl(args.predictions)
-    gts = _read_jsonl(args.ground_truth)
-
-    report = evaluate_predictions(preds, gts)
-    report_dict = asdict(report)
-
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        with open(args.output, "w", encoding="utf-8") as f:
-            json.dump(report_dict, f, indent=2, ensure_ascii=False)
-
-    print(json.dumps(report_dict, indent=2, ensure_ascii=False))
-    return 0
-
-
+_TARGET = "scripts.evaluate.evaluate"
 if __name__ == "__main__":
-    sys.exit(main())
+    runpy.run_module(_TARGET, run_name="__main__")
+else:
+    sys.modules[__name__] = importlib.import_module(_TARGET)

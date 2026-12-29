@@ -28,10 +28,12 @@ from scripts.diagnose_chain_buckets import diagnose_predictions_by_bucket
 from scripts.run_activitynet_grounder_upgrade import (
     _build_or_load_tune_query_bank,
     _compute_stage1_calibrated_rankings,
-    _load_dense128_frame_data,
     _load_locked_stage1_hparams,
 )
-from scripts.run_activitynet_videocomp_pipeline import _load_split_feature_store
+from videntra.storage.feature_store import (
+    load_dense128_frame_data as _load_dense128_frame_data,
+    load_split_feature_store as _load_split_feature_store,
+)
 from videntra.evaluation.multievent_evaluator import compute_tiou, paired_source_group_bootstrap_ci
 from videntra.evaluation.receipts import (
     assert_receipt_path_available,

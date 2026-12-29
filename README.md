@@ -80,7 +80,7 @@ All screenshots below were captured directly from the live VIDENTRA Web Workstat
 
 ## 5. System Architecture
 
-Verified directly against [`src/videntra/cli.py`](src/videntra/cli.py) and [`src/videntra/retrieval/unified_pipeline.py`](src/videntra/retrieval/unified_pipeline.py):
+Verified directly against [`src/videntra/cli/`](src/videntra/cli/__init__.py) and [`src/videntra/retrieval/unified_pipeline.py`](src/videntra/retrieval/unified_pipeline.py):
 
 ```mermaid
 flowchart TB

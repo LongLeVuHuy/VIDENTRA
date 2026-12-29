@@ -114,6 +114,7 @@ VIDENTRA_PHASE9_AUDIT_AND_NEXT_RESEARCH.md
 indexes/
 media/
 experiments/
+!/experiments/
 node_modules/
 ui/dist/
 *.zip

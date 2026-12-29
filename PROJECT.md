@@ -9,7 +9,43 @@
 
 ---
 
-## 2. Luồng Xử lý Dữ liệu (Production Lean VPG Cascade & Legacy Fallback)
+## 2. Luồng Gọi & Xử Lý Dữ Liệu Sau Tái Cấu Trúc (30/12/2026)
+
+```mermaid
+flowchart LR
+    CLI["videntra.cli (app/commands_search/commands_ops)"] --> FAC["retrieval.pipeline_factory"]
+    API["videntra.api (search/app/SSE)"] --> FAC
+    FAC --> PIPE["UnifiedMultimodalSearchPipeline\n(retrieval/unified_pipeline.py)"]
+    PIPE --> Q["pipelines.query_stage\n(analyze / fast exit / relation rerank)"]
+    Q -->|lean_vpg=True| LEAN["pipelines.lean_cascade\n(3-BB shortlist -> VPG -> Fast/VLM)"]
+    Q -->|fallback / legacy| VIS["pipelines.visual_stage\n(FAISS / alignment / VideoPrism)"]
+    VIS --> LEX["pipelines.lexical_stage\n(FTS5 OCR/ASR / E5 / captions)"]
+    LEX --> FUS["fusion.candidate_fusion\n(Stage 4 clustering + Stage 5 gates)"]
+    FUS --> RER["pipelines.rerank_stage\n(Stage 6 features + VP/LTR/Clip/DP/VPG)"]
+    RER --> FIN["pipelines.localization_finalize_stage\n(DP/Soft-NMS/VLM + Stage 7 diversity)"]
+```
+
+- **Tách biệt Production vs Research/Experiments:** Đường phục vụ (`src/videntra/`) tuyệt đối không import ngược `scripts/` hay `experiments/` (khóa bằng [`tests/test_architecture_invariants.py`](tests/test_architecture_invariants.py)). Các hàm dùng chung đã đưa về `src/videntra/storage/feature_store.py` và `src/videntra/evaluation/moment_selection.py`.
+
+### Bố cục Dữ liệu, Model & Đầu ra
+- `data/datasets/<id>/`: dữ liệu nguồn và metadata theo từng dataset ID (đăng ký trong `data/datasets.json`).
+- `data/processed/`: chỉ mục phục vụ truy hồi (`catalog/corpus_metadata.db`, `visual_keyframes/`, `visual_clips/`, `text_evidence/`).
+- `data/cache/`: cache runtime (`query_embeddings/`, `query_plans/`, `calibration/`).
+- `models/`: trọng số & tài nguyên model cục bộ (không đưa vào Git).
+- `work/`: checkpoint, artifact thực nghiệm và kết quả từng lần chạy.
+
+### Vị trí Sửa Mã Nguồn Theo Nhu Cầu
+| Nhu cầu thay đổi | Module cần mở đầu tiên |
+| :--- | :--- |
+| Thêm hoặc sửa kênh truy hồi (visual / lexical / clip) | `src/videntra/pipelines/visual_stage.py`, `src/videntra/pipelines/lexical_stage.py`, `src/videntra/retrieval/` |
+| Thay đổi gộp ứng viên / gating OCR-ASR | `src/videntra/fusion/candidate_fusion.py`, `src/videntra/fusion/multimodal.py` |
+| Thay đổi xếp hạng / reranker (LightGBM, VideoPrism, Clip, VLM) | `src/videntra/pipelines/rerank_stage.py`, `src/videntra/ranking/` |
+| Sửa định vị thời gian, DP, Voronoi edges | `src/videntra/localization/temporal_primitives.py`, `src/videntra/localization/refine.py`, `src/videntra/pipelines/localization_finalize_stage.py` |
+| Thay đổi luồng Lean VPG Cascade | `src/videntra/pipelines/lean_cascade.py` |
+| Thêm metric / evaluator | `src/videntra/evaluation/` |
+| Thêm lệnh CLI | `src/videntra/cli/` |
+
+### Chi tiết các Stage (Production Lean VPG Cascade & Legacy Fallback)
 1. **Dịch Truy vấn & Phân rã Sự kiện (`Translator` + `AdaptiveQueryDecomposer`):**
    - Khôi phục dấu tiếng Việt không dấu bằng `ViT5` (CPU), dịch `VI→EN` bằng `Shared Qwen2.5-1.5B NF4` (`Opus-MT` fallback khi `--rules-only`), bỏ qua `0 ms` với câu tiếng Anh.
    - Tách chuỗi sự kiện (`E1..EK`) và trích quan hệ thời gian (`before`, `simultaneous`, `after`, `unknown`) kèm guard phủ từ nội dung (`>= 0.82`) và guard câu đơn (`<= 22` từ).
@@ -32,23 +68,26 @@
 | :--- | :--- |
 | `videntra.api` | `app.py` (`/health` telemetry + `fast_reranker_mode` + `translator_backend`/`loaded`), `search.py` (`POST /v1/search`, `/v1/search/stream`, `/v1/search/feedback`, `top_k <= 200`, `diversity_lambda`, `translate_vi`, `lean_vpg`), `media.py` (HTTP 206 Range + `render_h264_clip_bytes` `GET /v1/media/{video_id}/clip`), `frames.py` (`GET /v1/videos/{video_id}/neighbors`), `exports.py` (`aic_kis` / `answer` xuất nghiêm ngặt `video_id,frame_index` tối đa 100 dòng & giữ nguyên ID bắt đầu bằng `-`, `aic_trake`, `vbs_csv`), `ui_html.py` (Nền trắng tối giản VBS Workstation: thanh lệnh 1 hàng, drawer `Tuỳ chọn`, lưới 4 cột, timeline `E1..EK`, Clip-Only Modal) |
 | `videntra.asr` | `vad.py`, `transcription.py` (`PhoWhisperTranscriber` / `Faster-Whisper`), `alignment.py` (`TimelineAligner`) |
+| `videntra.cli` | Package tách từ `cli.py` (30/12/2026): `app.py` (`build_parser`, `main`), `manifest.py`, `commands_ops.py` (`doctor`, `dataset`, `ingest`, `timeline`, `sampling`, `index`, `evidence`, `evaluate`), `commands_search.py` (`search`, `serve`), `__init__.py` re-export toàn bộ symbol tương thích (`videntra = "videntra.cli:main"`) |
 | `videntra.config` | `paths.py` SSOT đường dẫn tự mô tả (`PROCESSED_SUBDIRS`, `CACHE_SUBDIRS`, `DEFAULT_*`, `resolve_processed_root`, `resolve_artifact_path`, `resolve_metadata_db_path`, `resolve_keyframe_faiss_path`, `resolve_env_db_path`, `resolve_env_faiss_path`); cấu hình Ingestion/Timeline/Sampling (`SamplingConfig` 5 chiến lược `VALID_SAMPLING_STRATEGIES`); device auto-resolution (`device.py`: `resolve_device`, `preferred_cuda_dtype`, `get_device_info`, `collect_environment_report`) cùng `VIDENTRA_*` |
-| `videntra.contracts` | `schemas/` và validator cho `dataset`, `media_asset`, `frame_record`, `query_graph`, `result` |
+| `videntra.contracts` | `primitives.py` (`ContractError`, `require`, `finite` — tách gỡ cycle), `schemas/`, `evidence.py`, `validation.py`, `timing.py` |
 | `videntra.encoders` | `siglip2.py` (`SigLIP2Encoder`, `MockSigLIP2Encoder`), `multibackbone_text.py` (`OnlineMultiBackboneTextEncoder` — mã hóa live open-vocab `google/siglip2-so400m-patch14-384` `1152-d` khớp offline) |
-| `videntra.evaluation` | `evaluator.py`, `multievent_evaluator.py` (`evaluate_activitynet_full_chain` xuất `per_query_strict_hits`, `evaluate_videocomp`, `paired_source_group_bootstrap_ci` trên `source_group_id`), `core_research_stats.py` (`paired_cluster_bootstrap`, `exact_mcnemar_pvalue`, `holm_bonferroni_adjust`, `build_experiment_receipt`), `vprg_evaluator.py`, `tvr_vcmr_evaluator.py`, `provenance.py` (32d/24d OOF gate, `compute_run_fingerprint`, `can_resume_run`, `aggregate_k_ge_4`, `evaluate_promotion_guardrails`, `compute_code_sha256` & media leakage gate), `split_lock.py`, `corpus_gate.py` |
+| `videntra.evaluation` | `__init__.py` lazy (PEP 562 — không kéo `torch`/`faiss`), `moment_selection.py` (`select_representative_moments_by_video`), `evaluator.py`, `multievent_evaluator.py`, `core_research_stats.py`, `vprg_evaluator.py`, `tvr_vcmr_evaluator.py`, `provenance.py`, `split_lock.py`, `corpus_gate.py` |
 | `videntra.evidence` | `store.py`, `normalize.py` (đọc/ghi `OCR`/`ASR` & chuẩn hóa văn bản) |
+| `videntra.fusion` | `multimodal.py` (`MultimodalCluster`, `MultimodalMomentFusion`, `aggregate_video_moments`), `candidate_fusion.py` (`cluster_multimodal_candidates`, `fuse_lexical_visual_clusters` — Stage 4 & 5); shim tương thích giữ tại `videntra.retrieval.fusion` |
 | `videntra.indexing` | `augmented_vector.py` (`deduplicate_and_filter_frame_objects` NMS, vector `864d`, bbox dims `10/11/15`), `text_store.py` (FTS5 + precompiled regexes), `visual_store.py`, `snapshot.py` |
 | `videntra.ingestion` | `probe.py`, `decode.py` (`DecodeConfig.thread_count` + presentation-order PyAV), `jobs.py` (`IngestionJobManager` atomic resume, chiến lược động `sampler_rev`) |
-| `videntra.localization` | `refine.py` (`expand_boundary_contrast`, `snap_boundaries_to_shot_cuts`, vectorized `_optimal_contrast_segment`, `localize_moments_multimodal_dp`, `propose_soft_nms_secondary_windows`), `span_grounder.py` (`JointMultiEventGrounder`, `CrossEventSpanNet`, `SpanGrounderLGBM`), `vpg_transformer.py` (`CrossModalVPGTransformer`, `JointVPGTransformerGrounder`, `compute_center_regression_loss`, `compute_short_event_boundary_iou_loss`, `compute_strict_disjoint_order_loss`, `compute_boundary_focal_distribution_loss`, `last_batch_event_signals`), `selective_relocalization.py` (`EventUncertaintyEstimator` 15d `raw_score=True` Platt, `CandidateSpanQualityScorer` 19d/20d `debiased` schema, `generate_event_span_candidates` hỗ trợ `vpg_multihyp`, `compute_event_frame_ot_alignment` Unbalanced Sinkhorn OT, `select_events_to_refine` hỗ trợ `uncertainty_mass`, `decode_multicandidate_chain_dp` bảo toàn `before`/`after`/`simultaneous`, `selective_relocalize_chain`), `multiscale_vpg.py` (`OrderDebiasedVPGTransformer`, `MSTridentVPGTransformer`, `RelAwareCHNMVPGTransformer`, `warm_start_from_vpg_v5`, `compute_concurrence_preserve_loss`, `compute_trident_pyramid_loss`), `counterfactual_negatives.py` (4-axis `actor`/`object`/`state`/`order` + `video_reversal` + `partial_chain_swap`, `IntraEventPrePostDelta`, `ReliabilityGatedSoftMinPool`, `compute_chnm_margin_loss`), `calibrated_afg.py` (Calibrated Adaptive Factor Graph DP/TRWS), `video_evidence_graph.py` (3-pillar `VideoEvidenceGraph` với `fit_corpus_global_mean` & v2 IDF/quoted-literal `sparse_gv_evidence`) |
+| `videntra.localization` | `__init__.py` lazy (PEP 562), `temporal_primitives.py` (`ViterbiLocalizationResult`, `viterbi_subevent_localization`, `voronoi_frame_edges`/`_voronoi_frame_edges`, `solve_pairwise_soft_dp`/`_solve_pairwise_soft_dp` — tách gỡ cycle), `refine.py`, `span_grounder.py`, `vpg_transformer.py`, `selective_relocalization.py`, `multiscale_vpg.py`, `counterfactual_negatives.py`, `calibrated_afg.py`, `video_evidence_graph.py` |
 | `videntra.ocr` | `detection.py`, `recognition.py` (`GeneralOCRRecognizer`, `VietOCRRecognizer`), `routing.py`, `tracking.py` |
-| `videntra.query` | `schemas.py`, `rules.py` (`EventClause`, `decompose_query_event_chain` bảo toàn quote OCR/ASR & chronology đảo chiều `Before/Trước khi/After`, `_QUOTED_LITERAL_RE`), `relation_graph.py` (`Gq-Lite` Typed Query Relation Graph), `canonicalize.py`, `llm.py` (`AdaptiveQueryDecomposer`, `LocalSmallLLMBackend` Qwen2.5-1.5B), `translator.py` (`detect_query_language`, `VietnameseToEnglishTranslator` hỗ trợ `opus_mt` Apache-2.0, `vinai_v2` AGPL-3.0, `qwen_llm` + `structure_preserving` tách mệnh đề VI & bảo vệ literal bằng sentinel số học) |
-| `videntra.ranking` | `fast_reranker.py`, `relevance_feedback.py`, `vlm_reranker.py`, `evidence_reliability.py` (`EvidenceState`, `extract_required_literals`, `assess_search_evidence` tách visual score khỏi literal verify bất biến `top_k`), `features.py`, `learned_ranker.py`, `vedje_reranker.py`, `cross_modal_adapter.py`, `vl_reranker_cache.py`, `calibration.py`, `ranker.py` |
-| `videntra.registry` | `datasets.py` (`DatasetRegistryManager`, `DatasetPaths`, `resolve_keyframe_roots`, `validate_dataset_id` quản lý `data/datasets/<id>/` tự chứa gồm `catalog/corpus_metadata.db`, `embeddings/`, `evidence/`, đồng bộ `data/datasets.json` & `asset_roots.json`, `verify` & `remove --yes --prune-processed`), `access.py` (`MediaResolver` isolation), `store.py` (`Registry`) |
-| `videntra.relations` | `spatial_action_verifier.py` (`SpatialActionVerifier` 2D geometry + monotonic DP), `matcher.py`, `predicates.py`, `entities.py`, `attributes.py`, `temporal.py` |
-| `videntra.retrieval` | `pipeline_factory.py` (Single-Source factory chung cho `cli search`, `serve`, API, bật `structure_preserving=True`), `unified_pipeline.py` (hỗ trợ `defer_768_encode_mode`), `hubcal_alignment.py` (`D1-1b` train-only frame hubness calibration, multi-scale Clause-MaxSim, concurrence Drop-DTW), `query_understanding.py`, `lexical_evidence.py` (`verify_literal_evidence`), `result_assembly.py`, `diagnostics_support.py`, `videoprism_branch.py`, `clip_branch.py`, `alignment.py`, `visual.py`, `branches.py`, `fusion.py`, `union.py` |
-| `videntra.runtime` | `AdmissionController`, `DeadlineBudget`, `stall_watchdog.py` (real-progress subprocess stall watchdog, GPU release verification & `stall_status.json`), `prefetcher.py` (`WindowsPinnedPrefetcher` timeout/exception-safe), `hardware_profiles.py` (`ThermalAndReliabilityGuard` & `eco`/`balanced`/`performance`), `checkpointing.py` (atomic save/load & RNG capture/restore), `telemetry_profiler.py` |
-| `videntra.sampling` | `hybrid.py` (`HybridAdaptiveSampler` hỗ trợ 5 chiến lược `hybrid_adaptive` mặc định, `sharpness_lookahead`, `shot_medoid_submodular`, `hybrid_legacy`, `uniform_matched`; `_FrameSignalEntry` tách biệt pixels, `63-AC pHash`, C++ SIMD `cv2`, Composite Quality lookahead & chống cut giả motion-blur/flash), `probes.py` (`select_ocr_probes` reset theo `epoch_id` + `burst_ordinals`), `compare.py` (`QualityBenchmarkMetrics`, `evaluate_keyframe_quality`, `compare_sampling_strategies`) |
-| `videntra.storage` | `database.py` (kết nối SQLite `finally: conn.close()` an toàn), Parquet snapshot I/O |
+| `videntra.pipelines` | `context.py` (typed stage outputs), `query_stage.py` (`analyze_query_stage`, `execute_fast_search`, `apply_relation_rerank`), `lean_cascade.py` (`run_lean_vpg_cascade`), `visual_stage.py`, `lexical_stage.py`, `rerank_stage.py`, `localization_finalize_stage.py` |
+| `videntra.query` | `schemas.py`, `rules.py`, `relation_graph.py`, `canonicalize.py`, `llm.py`, `translator.py` |
+| `videntra.ranking` | `fast_reranker.py`, `relevance_feedback.py`, `vlm_reranker.py`, `evidence_reliability.py`, `features.py`, `learned_ranker.py`, `vedje_reranker.py`, `cross_modal_adapter.py`, `vl_reranker_cache.py`, `calibration.py`, `ranker.py` |
+| `videntra.registry` | `datasets.py` (`DatasetRegistryManager`, `DatasetPaths`, `resolve_keyframe_roots`, `validate_dataset_id`), `access.py` (`MediaResolver` isolation), `store.py` (`Registry`) |
+| `videntra.relations` | `spatial_action_verifier.py` (`SpatialActionVerifier`), `matcher.py`, `predicates.py`, `entities.py`, `attributes.py`, `temporal.py` |
+| `videntra.retrieval` | `pipeline_factory.py`, `unified_pipeline.py` (`search()` thu gọn còn 276 dòng gọi sang `pipelines/` & `fusion/`), `fusion.py` (shim re-export), `hubcal_alignment.py`, `query_understanding.py`, `lexical_evidence.py`, `result_assembly.py`, `diagnostics_support.py`, `videoprism_branch.py`, `clip_branch.py`, `alignment.py` (re-export `temporal_primitives`), `visual.py`, `branches.py`, `union.py` |
+| `videntra.runtime` | `AdmissionController`, `DeadlineBudget`, `stall_watchdog.py`, `prefetcher.py`, `hardware_profiles.py`, `checkpointing.py`, `telemetry_profiler.py` |
+| `videntra.sampling` | `hybrid.py`, `probes.py`, `compare.py` |
+| `videntra.storage` | `database.py` (SQLite an toàn), `feature_store.py` (`load_split_feature_store`, `load_dense128_frame_data` — NumPy-only dùng chung cho `scripts/` & `experiments/`), Parquet snapshot I/O |
 | `videntra.timeline` | `ledger.py` (presentation-order PTS ledger) |
 
 ---
