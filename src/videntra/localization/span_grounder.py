@@ -15,9 +15,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from videntra.localization.temporal_primitives import voronoi_frame_edges as _voronoi_frame_edges
 from videntra.retrieval.alignment import (
     EventChainLocalizationResult,
-    _voronoi_frame_edges,
     localize_soft_overlap_segment_dp,
 )
 

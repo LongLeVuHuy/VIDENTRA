@@ -1069,10 +1069,3 @@ def _extract_dense_embeddings_on_gpu(
     tmp_rcpt.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
     tmp_rcpt.replace(receipt_path)
     return {"reused_validated_shard": False, "receipt": receipt}
-
-
-def build_modal_app() -> Any:
-    """Lazily return global-scope Modal App module defining CPU sync, L4, and L40S functions."""
-    from scripts.modal_app_functions import app
-
-    return app

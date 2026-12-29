@@ -3,31 +3,12 @@ from functools import lru_cache
 from fractions import Fraction
 from importlib.resources import files
 import json
-import math
 
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 
+from .evidence import validate_projection
+from .primitives import ContractError, finite, require
 from .timing import interval, microseconds
-
-
-class ContractError(ValueError):
-    pass
-
-
-def require(condition: bool, message: str) -> None:
-    if not condition:
-        raise ContractError(message)
-
-
-def finite(value):
-    if isinstance(value, float):
-        require(math.isfinite(value), "Non-finite numeric value")
-    elif isinstance(value, dict):
-        for child in value.values():
-            finite(child)
-    elif isinstance(value, list):
-        for child in value:
-            finite(child)
 
 
 @lru_cache
@@ -169,6 +150,5 @@ def validate_result(record, production):
             source = timing["source_" + bound + "_seconds"]
             require(source is not None and abs(source - (record["moment_" + bound + "_seconds"] + offset)) <= 1e-6,
                     "Source conversion mismatch")
-    from .evidence import validate_projection
     validate_projection(record["evidence"])
 

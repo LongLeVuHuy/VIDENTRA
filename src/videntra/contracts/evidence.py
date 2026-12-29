@@ -3,7 +3,7 @@ import unicodedata
 import re
 from datetime import datetime
 from jsonschema import Draft202012Validator
-from .validation import require, finite, ContractError
+from .primitives import require, finite, ContractError
 from .timing import interval
 
 S = {"type": "string", "minLength": 1}

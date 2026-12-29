@@ -6,6 +6,8 @@ import math
 from typing import Sequence
 import numpy as np
 
+from .temporal_primitives import viterbi_subevent_localization
+
 
 def smooth_1d_temporal_scores(scores: Sequence[float]) -> list[float]:
     """Applies 3-point Gaussian-like moving average [0.25, 0.50, 0.25] to smooth score curves."""
@@ -583,7 +585,6 @@ def localize_moments_multimodal_dp(
     else:
         eff_win = None
         if clause_curves is not None and clause_curves.ndim == 2 and clause_curves.shape[0] >= 2 and clause_curves.shape[1] == n and n >= 3:
-            from videntra.retrieval.alignment import viterbi_subevent_localization
             v_res = viterbi_subevent_localization(ts_list, clause_curves)
             if v_res is not None and 2.0 <= float(v_res.end_sec - v_res.start_sec) <= 0.35 * float(v_dur):
                 t_peak = ts_list[int(np.argmax(vis_arr))]

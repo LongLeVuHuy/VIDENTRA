@@ -8,7 +8,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from videntra.localization.vpg_transformer import enforce_monotonic_start_order
-from videntra.retrieval.alignment import _voronoi_frame_edges
+from videntra.localization.temporal_primitives import voronoi_frame_edges as _voronoi_frame_edges
 
 
 @dataclass(frozen=True)
