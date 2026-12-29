@@ -1,6 +1,7 @@
 """TDD tests for shared library helpers extracted from scripts (P3)."""
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 import subprocess
@@ -9,6 +10,20 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+
+
+def test_runners_use_extracted_helpers_directly() -> None:
+    root = Path(__file__).resolve().parents[2]
+    shared = {"select_representative_moments_by_video", "_load_split_feature_store", "_load_dense128_frame_data"}
+    offenders = []
+    for directory in ("scripts", "experiments"):
+        for path in (root / directory).rglob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"))):
+                if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(("scripts.", "experiments.")):
+                    for alias in node.names:
+                        if alias.name in shared:
+                            offenders.append((path.name, node.lineno, alias.name))
+    assert not offenders
 
 
 def _write_fake_split(work_root: Path, split: str, *, num_frames: int = 4, vid_id: str = "full::v0") -> None:

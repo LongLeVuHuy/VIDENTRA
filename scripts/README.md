@@ -4,7 +4,7 @@ Toàn bộ `84/84` script của VIDENTRA được phân tách rõ ràng giữa:
 - **Lệnh vận hành (`scripts/{prepare,train,evaluate,benchmark,maintenance}/`):** 31 script chuẩn hóa phục vụ chuẩn bị dữ liệu, huấn luyện, đánh giá, benchmark và kiểm toán.
 - **Runner nghiên cứu (`experiments/{activitynet,ablations,diagnostics}/`):** 19 runner thực nghiệm theo dataset/giả thuyết/chẩn đoán.
 - **Shim tương thích (`scripts/<name>.py`):** 50 shim chuyển tiếp mỏng đảm bảo `from scripts.<name> import ...` và `python scripts/<name>.py` tiếp tục hoạt động 100% (với `scripts/evaluate/` re-export `main` trong `__init__.py` để tránh đụng tên package).
-- **Giữ nguyên tại `scripts/`:** 34 script gồm cloud workers (Modal/Kaggle), file có ràng buộc test đọc nguồn / monkeypatch trực tiếp (`offline_processor.py`, `audit_decoded_timeline.py`, `propose_timeline_repairs.py`, `benchmark_sse_concurrency.py`, `eval_live_query_gap.py`, `ablate_single_event_boundary_refine.py`), `5` script đang có sửa đổi sẵn (`M`) và `14` script untracked (`??`) của chủ repo.
+- **Giữ tại `scripts/` (34):** 15 công cụ hạ tầng hoặc có caller phụ thuộc đường dẫn và 19 runner ở mục 8. Hai script VPRG đã khóa SHA-256 phải giữ nguyên nội dung.
 
 > **Lưu ý kiến trúc:** Thư viện `src/videntra/` tuyệt đối không import ngược từ `scripts/` hay `experiments/` (khóa bằng `tests/test_architecture_invariants.py`).
 
@@ -106,12 +106,12 @@ Toàn bộ `84/84` script của VIDENTRA được phân tách rõ ràng giữa:
 | [`eval_live_query_gap.py`](eval_live_query_gap.py) | `tests/scripts/test_benchmark_receipts.py` đọc trực tiếp đường dẫn |
 | [`ablate_single_event_boundary_refine.py`](ablate_single_event_boundary_refine.py) | `tests/scripts/test_benchmark_receipts.py` đọc trực tiếp đường dẫn |
 | [`train_ltr_ranker_cv.py`](train_ltr_ranker_cv.py) | Huấn luyện 32d Monotonic LightGBM (nhiều test import trực tiếp) |
-| [`train_multiscale_vpg.py`](train_multiscale_vpg.py) | Huấn luyện `H-CORE-3..8` (giữ cùng `train_tvr_vcmr_v4.py` / `run_tvr_h6_continuation.py` để tránh xáo trộn phụ thuộc untracked) |
-| [`train_tvr_vcmr_v4.py`](train_tvr_vcmr_v4.py) | Huấn luyện Track 2 `VIDENTRA-VCMR-TVR v4` (phụ thuộc module `videntra.benchmarks.tvr` đang untracked) |
-| [`run_tvr_h6_continuation.py`](run_tvr_h6_continuation.py) | Điều phối continuation `H-TVR-6` (phụ thuộc module `videntra.benchmarks.tvr` đang untracked) |
+| [`train_multiscale_vpg.py`](train_multiscale_vpg.py) | Huấn luyện `H-CORE-3..8` |
+| [`train_tvr_vcmr_v4.py`](train_tvr_vcmr_v4.py) | Huấn luyện Track 2 `VIDENTRA-VCMR-TVR v4` (phụ thuộc module `videntra.benchmarks.tvr`) |
+| [`run_tvr_h6_continuation.py`](run_tvr_h6_continuation.py) | Điều phối continuation `H-TVR-6` (phụ thuộc module `videntra.benchmarks.tvr`) |
 
-## 8. Giữ nguyên tại `scripts/` — Đang sửa sẵn (`M`) hoặc Untracked (`??`) của chủ repo (19)
+## 8. Các runner còn ở cấp gốc (19)
 
-**Đang sửa sẵn trước refactor (`M`, 5):** `eval_multilingual_robustness.py`, `eval_phase8_evidence_reliability.py`, `eval_vpg_v5_e2e.py`, `run_adaptive_grounding_experiments.py`, `run_corrected_relocalization_ablation.py`.
+**Đánh giá và ablation (5)** `eval_multilingual_robustness.py`, `eval_phase8_evidence_reliability.py`, `eval_vpg_v5_e2e.py`, `run_adaptive_grounding_experiments.py`, `run_corrected_relocalization_ablation.py`.
 
-**Untracked có sẵn (`??`, 14):** `benchmark_hardware_optimizations.py`, `eval_tvr_vcmr_v4_final.py`, `eval_vprg_benchmark.py`, `eval_vprg_dev.py`, `extract_vprg_pel_features.py`, `run_main_tune_h2_local_peak_gate.py`, `run_main_tune_wave2_diagnostic.py`, `run_track_d_hw_parity.py`, `run_tvr_dev_wave2_ablations.py`, `run_tvr_r2_h2_postprocess.py`, `run_vprg_dev_wave2_ablations.py`, `run_vprg_h4_peakwin4.py`, `train_tvr_vcmr_v3.py`, `train_tvr_vr_v3.py`.
+**Benchmark, TVR, VPRG và chẩn đoán (14)** `benchmark_hardware_optimizations.py`, `eval_tvr_vcmr_v4_final.py`, `eval_vprg_benchmark.py`, `eval_vprg_dev.py`, `extract_vprg_pel_features.py`, `run_main_tune_h2_local_peak_gate.py`, `run_main_tune_wave2_diagnostic.py`, `run_track_d_hw_parity.py`, `run_tvr_dev_wave2_ablations.py`, `run_tvr_r2_h2_postprocess.py`, `run_vprg_dev_wave2_ablations.py`, `run_vprg_h4_peakwin4.py`, `train_tvr_vcmr_v3.py`, `train_tvr_vr_v3.py`.

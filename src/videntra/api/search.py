@@ -323,7 +323,9 @@ def _format_pipeline_search_payload(
     if evidence_assessment is None:
         from videntra.ranking.evidence_reliability import (
             assess_search_evidence,
+            extract_required_literal_specs,
             extract_required_literals,
+            load_evidence_calibrator,
         )
         from videntra.retrieval.lexical_evidence import verify_literal_evidence
 
@@ -361,6 +363,7 @@ def _format_pipeline_search_payload(
             or getattr(pipeline, "_last_original_query", "")
             or ""
         )
+        req_specs = extract_required_literal_specs(orig_query, query_graph_dict)
         req_lits, lit_mod = extract_required_literals(orig_query, query_graph_dict)
         lit_ver: dict[str, Any] | None = None
         if req_lits and top1_vid:
@@ -377,22 +380,31 @@ def _format_pipeline_search_payload(
                 start_ms=s_ms,
                 end_ms=e_ms,
                 modality=lit_mod,
+                literal_specs=req_specs,
                 moment_evidence=top1_ev,
             )
             lex_hit_verified = bool(lit_ver.get("verified_all") and lit_ver.get("matched_in_scope"))
         else:
             lex_hit_verified = False
 
+        ev_cal = getattr(pipeline, "evidence_calibrator", None)
+        if ev_cal is None:
+            ev_cal = load_evidence_calibrator()
+        ev_uncs = diag_raw.get("event_uncertainties")
         evidence_assessment = assess_search_evidence(
             top_scores=top_sc,
             raw_visual_scores=raw_vis,
             event_scores=ev_sc,
+            event_uncertainties=ev_uncs,
             required_literals=req_lits,
             literal_verification=lit_ver,
             lexical_hit_top1=lex_hit_verified,
             relation_status=rel_st,
             speaker_mismatch=bool(lit_ver.get("speaker_mismatch", False)) if lit_ver else False,
+            calibrator=ev_cal,
         )
+    if isinstance(evidence_assessment, dict) and "calibrator_info" in evidence_assessment:
+        diag_summary["evidence_calibrator"] = evidence_assessment["calibrator_info"]
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
     sr_timings = dict(search_result.get("timings") or {})
     lock_wait_ms = float(sr_timings.get("lock_wait_ms", 0.0))

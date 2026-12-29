@@ -13,6 +13,7 @@ groups & EN vs VI pairs) and HTTP vs SSE parity.
 """
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 import sys
@@ -48,6 +49,7 @@ def _eval_translation_pipeline(
     lang_ok, lang_tot = 0, 0
     k_ok, k_tot = 0, 0
     rel_ok, rel_tot = 0, 0
+    bef_aft_ok, bef_aft_tot = 0, 0
     lit_ok, lit_tot = 0, 0
     pol_ok, pol_tot = 0, 0
     mg_k: dict[str, set[int]] = {}
@@ -88,6 +90,36 @@ def _eval_translation_pipeline(
             if any(c.relation_to_prev == "simultaneous" for c in chain):
                 rel_ok += 1
 
+        exp_first = str(item.get("expected_chronological_first") or "").strip().lower()
+        exp_second = str(item.get("expected_chronological_second") or "").strip().lower()
+        if exp_first and exp_second:
+            bef_aft_tot += 1
+            if len(chain) >= 2 and (exp_first in chain[0].text.lower()) and (exp_second in chain[1].text.lower()):
+                bef_aft_ok += 1
+        elif item.get("category") == "reverse_chrono" and len(src_chain := decompose_query_event_chain(q)) >= 2:
+            bef_aft_tot += 1
+            # For reverse_chrono ("Before X, Y" / "Y after X" / "Trước khi X, Y" / "Sau khi X, Y"),
+            # source chain[0] is the chronologically EARLIER clause. Compare English translation of src_chain[0] vs src_chain[1]
+            # against translated output chain[0] when available.
+            if exp_lang == "en":
+                c0_toks = {w.lower() for w in src_chain[0].text.split() if len(w) > 3}
+                c1_toks = {w.lower() for w in src_chain[1].text.split() if len(w) > 3}
+                out0_toks = {w.lower() for w in chain[0].text.split() if len(w) > 3} if chain else set()
+                if len(chain) >= 2 and len(out0_toks & c0_toks) > len(out0_toks & c1_toks):
+                    bef_aft_ok += 1
+            else:
+                tr_c0 = translator._run_model(src_chain[0].text).lower() if hasattr(translator, "_run_model") else ""
+                tr_c1 = translator._run_model(src_chain[1].text).lower() if hasattr(translator, "_run_model") else ""
+                c0_toks = {w for w in tr_c0.split() if len(w) > 3}
+                c1_toks = {w for w in tr_c1.split() if len(w) > 3}
+                out0_toks = {w.lower() for w in chain[0].text.split() if len(w) > 3} if chain else set()
+                if len(chain) >= 2 and len(out0_toks & c0_toks) >= len(out0_toks & c1_toks) and len(out0_toks & c0_toks) > 0:
+                    bef_aft_ok += 1
+        elif item.get("expected_relation") in ("before", "after"):
+            bef_aft_tot += 1
+            if len(chain) >= 2 and all(c.relation_to_prev in ("start", "before", "after") for c in chain):
+                bef_aft_ok += 1
+
         if "expected_literal" in item:
             lit = str(item["expected_literal"])
             lit_tot += 1
@@ -126,6 +158,10 @@ def _eval_translation_pipeline(
         "metamorphic_k_consistent_groups": mg_consistent,
         "metamorphic_k_consistency": round(mg_consistent / max(1, len(mg_k)), 4),
         "relation_acc": round(rel_ok / max(1, rel_tot), 4) if rel_tot else 1.0,
+        "simultaneous_rel_acc": round(rel_ok / max(1, rel_tot), 4) if rel_tot else 1.0,
+        "before_after_order_ok": bef_aft_ok,
+        "before_after_order_tot": bef_aft_tot,
+        "before_after_order_acc": round(bef_aft_ok / max(1, bef_aft_tot), 4) if bef_aft_tot else 1.0,
         "literal_acc": round(lit_ok / max(1, lit_tot), 4) if lit_tot else 1.0,
         "negation_acc": round(pol_ok / max(1, pol_tot), 4) if pol_tot else 1.0,
         "sample_outputs": sample_diffs,
@@ -200,7 +236,14 @@ def _eval_live_retrieval_consistency(
 
 
 def main() -> None:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser(description="Phase 7 Multilingual Robustness Evaluation.")
+    parser.add_argument("--out-dir", type=Path, default=OUT_DIR)
+    parser.add_argument("--skip-live-retrieval", action="store_true")
+    args = parser.parse_args()
+
+    out_dir = args.out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    is_custom_out = out_dir.resolve() != OUT_DIR.resolve()
     data = json.loads(FIXTURE_320.read_text(encoding="utf-8"))
     all_q = list(data["queries"])
     dev_q = [q for q in all_q if q.get("split") == "dev"]
@@ -229,14 +272,18 @@ def main() -> None:
     tr_struct.unload()
 
     # Live retrieval consistency on metamorphic groups (real local Opus-MT + ViT5 + VIDENTRA pipeline)
-    tr_flat_live = VietnameseToEnglishTranslator(backend="opus_mt", device="cpu", structure_preserving=False)
-    tr_struct_live = VietnameseToEnglishTranslator(backend="opus_mt", device="cpu", structure_preserving=True)
-    report["live_retrieval_consistency"] = {
-        "dev_groups": _eval_live_retrieval_consistency(dev_q, translator_struct=tr_struct_live, translator_flat=tr_flat_live),
-        "independent_groups": _eval_live_retrieval_consistency(ind_q, translator_struct=tr_struct_live, translator_flat=tr_flat_live),
-    }
+    if not args.skip_live_retrieval:
+        tr_flat_live = VietnameseToEnglishTranslator(backend="opus_mt", device="cpu", structure_preserving=False)
+        tr_struct_live = VietnameseToEnglishTranslator(backend="opus_mt", device="cpu", structure_preserving=True)
+        report["live_retrieval_consistency"] = {
+            "dev_groups": _eval_live_retrieval_consistency(dev_q, translator_struct=tr_struct_live, translator_flat=tr_flat_live),
+            "independent_groups": _eval_live_retrieval_consistency(ind_q, translator_struct=tr_struct_live, translator_flat=tr_flat_live),
+        }
 
-    (OUT_DIR / "multilingual_robustness.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    (out_dir / "multilingual_robustness.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    if is_custom_out:
+        print(f"[phase7] Saved {out_dir / 'multilingual_robustness.json'}", flush=True)
+        return
 
     md = [
         "# Đánh giá Độ bền vững Đa ngôn ngữ & Bảo toàn Cấu trúc Truy vấn (Phase 7)\n",

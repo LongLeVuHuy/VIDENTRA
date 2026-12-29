@@ -1,0 +1,418 @@
+{
+  "baseline_id": "videntra_phase0_baseline_20261206",
+  "created_at": "2026-12-06T04:41:43Z",
+  "git": {
+    "head_commit_sha": "567c77ec70e232766a0c0f4ce5ad964466ce50ab",
+    "branch": "main",
+    "notes": "Baseline frozen on HEAD commit 567c77ec70e232766a0c0f4ce5ad964466ce50ab after Phase 0 safe cleanup of obsolete scripts/temp files (zero production code changes)."
+  },
+  "environment": {
+    "os_platform": "Windows-11-10.0.26300-SP0",
+    "python_version": "3.12.10",
+    "pytorch_version": "2.14.1+cu126",
+    "cuda_version": "12.6",
+    "cuda_available": true,
+    "gpu_name": "NVIDIA GeForce RTX 3060 Laptop GPU",
+    "vram_total_mb": 6143.5,
+    "cpu_model": "AMD Ryzen 9 5900HX with Radeon Graphics",
+    "cpu_cores": 8,
+    "cpu_logical_processors": 16,
+    "ram_total_gb": 31.42,
+    "disk_free_gb": {
+      "C": 200.91,
+      "D": 340.82
+    }
+  },
+  "dataset_versions_and_manifests": {
+    "split_seed": 20261124,
+    "split_protocol": "40/40/20 by source_group_id + train_clean (2400) + fresh_test (200)",
+    "manifests": [
+      {
+        "path": "work/activitynet_videocomp_20261124/splits/fresh_test_manifest.json",
+        "exists": true,
+        "bytes": 329564,
+        "sha256": "e38bb8701b1719109a15dc014abc8051afce711f0b823a613abe02b4a8cd611d"
+      },
+      {
+        "path": "work/activitynet_videocomp_20261124/splits/test_manifest.json",
+        "exists": true,
+        "bytes": 1466452,
+        "sha256": "24e5a40a2606a1e08caa38771de26d972fa9e72c0abc09bfd9d8f6cb6f8d13b5"
+      },
+      {
+        "path": "work/activitynet_videocomp_20261124/splits/train_clean_ext_manifest.json",
+        "exists": true,
+        "bytes": 10797528,
+        "sha256": "7fae53ae0c9fd8b71ccd2a624451e6a4ee46c0060d92d1350f5ed22b8f2f3440"
+      },
+      {
+        "path": "work/activitynet_videocomp_20261124/splits/train_clean_manifest.json",
+        "exists": true,
+        "bytes": 3814411,
+        "sha256": "ad265f9dc457a199cbad64daf4edf3994c76d38d9f2fdf4b77d6093bac173d65"
+      },
+      {
+        "path": "work/activitynet_videocomp_20261124/splits/tune_manifest.json",
+        "exists": true,
+        "bytes": 2776138,
+        "sha256": "092cd3176e653652a0463116735bdc7e7be563392d4a17f8d8e601a3a4f462eb"
+      },
+      {
+        "path": "work/activitynet_videocomp_20261124/splits/valid_confirm_manifest.json",
+        "exists": true,
+        "bytes": 2855659,
+        "sha256": "0bc4127802fec7a761055cb7f2646de9a1b57faa13a4d717a87129cee495b94b"
+      }
+    ],
+    "processed_artifacts": [
+      {
+        "path": "data/processed/catalog/corpus_metadata.db",
+        "exists": true,
+        "bytes": 52862976,
+        "sha256": "a8759a2bd0e0e929e0447bb53173d854224297313623dab8c2a2f32abc7abffb"
+      },
+      {
+        "path": "data/processed/visual_keyframes/siglip2_keyframes_768d.faiss",
+        "exists": true,
+        "bytes": 112567341,
+        "sha256": "59cf5755f27e479ff6d3eb2f1d7fcb069db84bf285fffe53a2d2756cb5b77f50"
+      },
+      {
+        "path": "data/processed/visual_keyframes/siglip2_yolo_augmented_864d.npy",
+        "exists": true,
+        "bytes": 126638336,
+        "sha256": "a13b1eb58e51543a5e7dd4a3f3a1e36662cf2190104acbbb7fe2c3646441355b"
+      },
+      {
+        "path": "data/processed/text_evidence/e5_ocr_asr_384d.faiss",
+        "exists": true,
+        "bytes": 10722861,
+        "sha256": "0cfc374d9d5acf5814c8743814594f14ff81b3af7cf62d22d976bc7e702dedab"
+      },
+      {
+        "path": "data/processed/text_evidence/e5_ocr_asr_manifest.json",
+        "exists": true,
+        "bytes": 1568043,
+        "sha256": "5e26aa630d35e1a30da99a0efd0f782d17cc6dcc60f5cc4e962cd8bc7fc86e1d"
+      },
+      {
+        "path": "work/activitynet_videocomp_20261124/query_bank_train_clean.npz",
+        "exists": true,
+        "bytes": 130757703,
+        "sha256": "0ebf7ca09eb4ac7ea646da55d58f82b5108bb2bf9a576079e8516abe020c92d7"
+      },
+      {
+        "path": "work/activitynet_videocomp_20261124/offline_narrations_tune.npz",
+        "exists": true,
+        "bytes": 858197,
+        "sha256": "491e3845c0da5bbb03aac2cdeaf19bb1156a1dc20fd380ce5f27990113d2c105"
+      }
+    ]
+  },
+  "production_checkpoints": [
+    {
+      "path": "work/activitynet_videocomp_20261124/vpg_sota_v4/rl/eval_tune_48f_direct.json",
+      "exists": true,
+      "bytes": 10561,
+      "sha256": "ba247ab56136b4a0e3647778e01a9ba5d00bee462c361f2a1091e226d4fc2cd1"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/vpg_sota_v4/rl/eval_valid_confirm_48f_direct_vc_48f.json",
+      "exists": true,
+      "bytes": 3393,
+      "sha256": "7c788a525d7aaba4dda7e9297289d2d5bcb4248600d9b7ccf784d8929772501d"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/vpg_sota_v4/rl/rl_train_receipt.json",
+      "exists": true,
+      "bytes": 776,
+      "sha256": "88c6010d64e63fae1e1d02f032c733b95890dd40d80c34c08f6620949255c449"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/vpg_sota_v4/rl/vpg_transformer_s102.pt",
+      "exists": true,
+      "bytes": 15841241,
+      "sha256": "5caea78fed29b5cd3a9bc2211583961f0c0b27d85df11b2d3078e7a6b4984c7e"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/vpg_sota_v4/rl/vpg_transformer_s202.pt",
+      "exists": true,
+      "bytes": 15841241,
+      "sha256": "2b075982ea174c3de98cf8ea2fa2e5bb0cd5e46802527c5c528496dfc9590fe6"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/vpg_sota_v4/rl/vpg_transformer_s42.pt",
+      "exists": true,
+      "bytes": 15841007,
+      "sha256": "753a77c09c0d77687425f328a9d1255cb3cd2710a1114f7611ef419e1d1832f3"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/vpg_sota_v3_span2d/eval_tune_48f_direct.json",
+      "exists": true,
+      "bytes": 48237,
+      "sha256": "2fbbf6fddbf780932305943413b53c6ebc479b7aa3d99838213764832028f950"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/vpg_sota_v3_span2d/train_receipt.json",
+      "exists": true,
+      "bytes": 812,
+      "sha256": "2ee49e42550344f0885d168089331b826ceb84cf17d391dcb27e709ef3b75947"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/vpg_sota_v3_span2d/vpg_transformer_s102.pt",
+      "exists": true,
+      "bytes": 16128265,
+      "sha256": "9485e763fe73097c165ded92d2dfb711bcf185492002b1e88a84769462a5aa4e"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/vpg_sota_v3_span2d/vpg_transformer_s202.pt",
+      "exists": true,
+      "bytes": 16128265,
+      "sha256": "873dfb0519ed15321d8d0d18ae2cbe2105f4e5f3eb4f554ab3417caee5e60ba0"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/vpg_sota_v3_span2d/vpg_transformer_s42.pt",
+      "exists": true,
+      "bytes": 16128015,
+      "sha256": "3f66f027bb31f75d600dd5a9f1b339b099e9678aae3ad25842ef453d83f80439"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/fast_rerankers/cross_video_set_reranker.pt",
+      "exists": true,
+      "bytes": 301035,
+      "sha256": "b47438afd334a520d1ec612f528a4a2bfcee49e847b024425cc550422d621db0"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/fast_rerankers/lgbm_lambdarank.meta.json",
+      "exists": true,
+      "bytes": 783,
+      "sha256": "866e249b4692a61ac92871d05f13b281a8954f70c9cc1af19f081a338a44a225"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/fast_rerankers/lgbm_lambdarank.txt",
+      "exists": true,
+      "bytes": 102302,
+      "sha256": "1c232132f9c02a5ad1aafd2d473a979072fed6a38ac1a98bdb1829e44cf95c57"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/fast_rerankers/lgbm_lambdarank_1bb.meta.json",
+      "exists": true,
+      "bytes": 783,
+      "sha256": "d1a4a80b71e797a7982e7e1c56b674977b43b49ff8d099d99a50bdb06127494f"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/fast_rerankers/lgbm_lambdarank_1bb.txt",
+      "exists": true,
+      "bytes": 128285,
+      "sha256": "018fe639f217dd0b85550a8e894e781db867fc3bc0f9176e0cddabb4909cddce"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/fast_rerankers/text_space_projector.meta.json",
+      "exists": true,
+      "bytes": 422,
+      "sha256": "a60f45ba6013f7f0b3ebc574b53365ec9e9d91cbfb45a87d7d074100d32d3494"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/fast_rerankers/text_space_projector.pt",
+      "exists": true,
+      "bytes": 29542737,
+      "sha256": "4d0ce733465103e087111374bb4d0a2520e2fa1451b6b42f4052389675793d11"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/fast_rerankers/train_clean_pools.npz",
+      "exists": true,
+      "bytes": 1787215,
+      "sha256": "da136024637df41a36d0cbfd99bdbb30e2f7d3fb5b19d7fe795db40e4aa320b5"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/fast_rerankers/train_clean_pools_1bb.npz",
+      "exists": true,
+      "bytes": 5797360,
+      "sha256": "0fb6886f4b6d7f510020469472775ce9232e3cba9fff89dec97715ea603320b4"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/fast_rerankers/train_receipt.json",
+      "exists": true,
+      "bytes": 1161,
+      "sha256": "50f9b546f2b9745f5661bee590055f8c520d6e2fafb5054928dd9ed8156b6e0a"
+    },
+    {
+      "path": "work/activitynet_videocomp_20261124/fast_rerankers/train_receipt_sig400.json",
+      "exists": true,
+      "bytes": 1012,
+      "sha256": "8e35ff4cbcbb13bde02d474c1b24bdc82c22236042c2071e284b1b8d06fcec67"
+    },
+    {
+      "path": "models/ranking/videntra_ltr.json",
+      "exists": true,
+      "bytes": 695920,
+      "sha256": "7034092de6f91833bfb8e62c67b16eddf2404b9857c2a1c23430e72c3934f1db"
+    }
+  ],
+  "model_weights_receipt_ref": "models/MODEL_WEIGHTS_RECEIPT.json",
+  "runtime_defaults": {
+    "serve_backend": "unified",
+    "default_grounder_dir": "work/activitynet_videocomp_20261124/vpg_sota_v4/rl",
+    "span2d_mode": "off",
+    "coarse_to_fine_top_k": 5,
+    "lean_vpg_cascade": true,
+    "grounder_vpg_alpha": 0.25,
+    "grounder_vpg_rerank_weight": 0.35,
+    "grounder_calibrate_overlength": false,
+    "seeds": [
+      42,
+      102,
+      202
+    ],
+    "resolved_serve_runtime": {
+      "preload_all": true,
+      "llm_quant": "auto",
+      "cuda_ok": true,
+      "total_vram_gb": 5.99951171875,
+      "enable_llm": true,
+      "enable_vlm": false,
+      "fast_reranker_mode": "lgbm_lambdarank",
+      "translator_backend": "qwen_llm",
+      "rules_only": false,
+      "text_enc_device": "cuda",
+      "sig400_device": "cuda"
+    },
+    "runtime_flags_env_example": ".env.example"
+  },
+  "verification_checks_pre_cleanup": {
+    "doctor_strict": {
+      "exit_code": 0,
+      "ready_for_serving": true,
+      "missing_required": []
+    },
+    "dataset_verify": {
+      "exit_code": 2,
+      "ok": false,
+      "error": "No datasets registered (missing data/datasets.json) [Blocker B-01]"
+    },
+    "pytest_full": {
+      "exit_code": 0,
+      "passed": 788,
+      "failed": 0,
+      "warnings": 4,
+      "duration_sec": 129.42
+    }
+  },
+  "fresh_baseline_tune200": {
+    "receipt_json": "work/experiments/phase0_baseline_20261206/tune200_v4rl_baseline.json",
+    "receipt_md": "work/experiments/phase0_baseline_20261206/tune200_v4rl_baseline.md",
+    "command": ".\\.venv\\Scripts\\python.exe -B scripts/benchmark_local_unified.py --skip-llm-chunking --rules-only-eval --grounder-dir work/activitynet_videocomp_20261124/vpg_sota_v4/rl --multibackbone-features-dir work/activitynet_videocomp_20261124/features/tune --multibackbone-dense128-dir work/activitynet_videocomp_20261124/features/tune_dense128 --lean-vpg-cascade --coarse-to-fine-top-k 5 --span2d-mode off --grounder-vpg-alpha 0.25 --grounder-vpg-rerank-weight 0.35 --run-vlm-slice 0",
+    "conditions": {
+      "split": "Tune (200 ActivityNet Captions queries / 869 events)",
+      "gallery_videos": 220,
+      "query_mode": "rules-only-eval (fallback parser, cached/store 3-BB embeddings)",
+      "vlm_rerank": false
+    },
+    "metrics": {
+      "video_hit_at_1": 0.9,
+      "video_hit_at_1_ci95": [
+        0.855,
+        0.94
+      ],
+      "video_hit_at_5": 0.99,
+      "video_recall_at_20": 0.995,
+      "mrr_at_20": 0.9394,
+      "ndcg_at_10": 0.9534,
+      "full_chain_hit_at_1": 0.285,
+      "full_chain_hit_at_1_count": 57,
+      "full_chain_hit_at_5": 0.315,
+      "given_video_full_chain_hit_at_1": 0.32,
+      "per_event_tiou_05_rate": 0.55351,
+      "by_chain_length": {
+        "2": {
+          "queries": 1,
+          "full_chain_hit_at_1": 0.0,
+          "events": 2,
+          "per_event_tiou_05_rate": 0.0
+        },
+        "3": {
+          "queries": 86,
+          "full_chain_hit_at_1": 0.488372,
+          "events": 258,
+          "per_event_tiou_05_rate": 0.686047
+        },
+        ">=4": {
+          "queries": 113,
+          "full_chain_hit_at_1": 0.132743,
+          "events": 609,
+          "per_event_tiou_05_rate": 0.499179
+        }
+      },
+      "latency_ms": {
+        "count": 200,
+        "mean_ms": 404.69,
+        "std_ms": 57.01,
+        "median_ms": 400.24,
+        "iqr_ms": 22.24,
+        "p95_ms": 442.03,
+        "p99_ms": 474.49
+      },
+      "resources": {
+        "peak_ram_rss_mb": 6620.9,
+        "peak_vram_allocated_mb": 1048.81,
+        "peak_vram_reserved_mb": 1278.0
+      }
+    }
+  },
+  "historical_references_audit": [
+    {
+      "metric": "Video Hit@1 (92.50%)",
+      "source_receipt": "benchmark/e2e_latency_accuracy_tiou_20261205.json",
+      "status": "VERIFIED_HISTORICAL_RECEIPT_DIFFERS_FROM_FRESH_90_00",
+      "note": "Recorded 2026-12-05 on Tune 200q (pre-06/12 fixes). Fresh 2026-12-06 rules-only baseline on HEAD 567c77e is 90.00% (matching 06/12 PROGRESS.md non-regression)."
+    },
+    {
+      "metric": "Full-Chain Hit@1 (29.00%)",
+      "source_receipt": "benchmark/e2e_latency_accuracy_tiou_20261205.json",
+      "status": "VERIFIED_HISTORICAL_RECEIPT_DIFFERS_FROM_FRESH_28_50",
+      "note": "Recorded 2026-12-05 (58/200). Fresh 2026-12-06 rules-only baseline on HEAD 567c77e is 28.50% (57/200)."
+    },
+    {
+      "metric": "Per-Event tIoU >= 0.5 (56.73%)",
+      "source_receipt": "benchmark/e2e_latency_accuracy_tiou_20261205.json",
+      "status": "VERIFIED_HISTORICAL_RECEIPT_DIFFERS_FROM_FRESH_55_35",
+      "note": "Recorded 2026-12-05. Fresh 2026-12-06 rules-only baseline is 55.35%."
+    },
+    {
+      "metric": "E2E mIoU (52.66%)",
+      "source_receipt": "benchmark/e2e_latency_accuracy_tiou_20261205.json",
+      "status": "VERIFIED_HISTORICAL_RECEIPT_NOT_IN_BENCHMARK_LOCAL_UNIFIED",
+      "note": "Recorded 2026-12-05 via full mIoU script; benchmark_local_unified.py does not emit mean_tiou."
+    },
+    {
+      "metric": "Full 1,199-query retrieval on 2,674 videos (R@1 = 79.65%)",
+      "source_receipt": "benchmark/full_groundtruth_and_sota_comparison_20261205.json",
+      "status": "VERIFIED_HISTORICAL_RECEIPT_INCLUDES_EXPOSED_TEST_SPLIT",
+      "note": "Read-only 3-split merge (Tune+ValidConfirm+Test) on 2026-12-05; note test_manifest.json was read twice (25/11 & 05/12)."
+    },
+    {
+      "metric": "Live unseen-query Video Hit@1 (80.00%)",
+      "source_receipt": "UNRECEIPTED_PROSE_ONLY (docs/PROGRESS.md L14 & README.md L255)",
+      "status": "UNVERIFIED_MISSING_RECEIPT [Blocker B-02]",
+      "note": "No saved JSON receipt or reproducible 20-query script exists in repo."
+    },
+    {
+      "metric": "Live unseen-query Full-Chain Hit@1 (20.00%)",
+      "source_receipt": "UNRECEIPTED_PROSE_ONLY (docs/PROGRESS.md L14 & README.md L255)",
+      "status": "UNVERIFIED_MISSING_RECEIPT [Blocker B-02]",
+      "note": "No saved JSON receipt or reproducible 20-query script exists in repo."
+    },
+    {
+      "metric": "Live API median latency (1,866 ms)",
+      "source_receipt": "UNRECEIPTED_PROSE_ONLY (docs/PROGRESS.md L14 & README.md L255)",
+      "status": "UNVERIFIED_MISSING_RECEIPT [Blocker B-02]",
+      "note": "Contradicts README.md line 7 '< 1.5s' general claim."
+    },
+    {
+      "metric": "Live API peak VRAM (3,505 MiB)",
+      "source_receipt": "UNRECEIPTED_PROSE_ONLY (docs/PROGRESS.md L14 & README.md L255)",
+      "status": "UNVERIFIED_MISSING_RECEIPT [Blocker B-02]",
+      "note": "Consistent with co-resident serving preload footprint (~3.3-3.5 GiB), but lacks JSON receipt."
+    }
+  ]
+}

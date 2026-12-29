@@ -1,5 +1,11 @@
 # Tiến độ triển khai VIDENTRA
 
+## 30/12/2026 — Kiểm tra sau P0–P6 và CI cho nhánh của chủ repo
+
+- Kiểm tra AST trên 164 file Python thư viện và 143 file script/runner. Không thấy vòng import tĩnh hoặc import ngược từ thư viện sang runner. Bốn runner đã chuyển sang dùng trực tiếp `evaluation.moment_selection`, còn 67 quan hệ import giữa runner. Sáu module stage vẫn nhận `pipeline: Any`, 34 script gốc chưa tách. Xem [danh sách](../scripts/README.md).
+- Bản sao không kèm dữ liệu riêng ban đầu có 12 lỗi. Sau khi thêm fixture, dùng fingerprint công khai của script VPRG và lấy evaluator TVR đúng commit với SHA-256 đã kiểm tra, `python -m videntra doctor` trả mã 0, `python -m pytest -q` đạt 1.530 passed, 6 skipped, 4 warnings trên Windows CPU. Bản sao không có corpus và model để phục vụ. Không chạy benchmark niêm phong.
+- [VIDENTRA CI](../.github/workflows/ci.yml) tạo hoặc dùng lại PR vào main trên push nhánh của chủ repo. Job merge kiểm tra kết quả test, tài khoản, nhánh và SHA. Xem [hướng dẫn](../CONTRIBUTING.md) để tái hiện kiểm thử.
+
 ## 30/12/2026 — Tái cấu trúc kiến trúc & khả năng bảo trì VIDENTRA (P0–P6)
 
 - **Phạm vi & An toàn:** Thực hiện đầy đủ P0–P6 theo [prompt refactor](plans/antigravity_maintainability_refactor.md) và Mục 6 [AGENTS.md](../AGENTS.md). Bảo toàn 100% thuật toán, scoring, Champion `vpg_sota_v4/rl`, Zero Leakage, `data/`, `models/`, `work/` và mọi thay đổi có sẵn của chủ repo (không commit các file `M`/`D`/`??` có trước).

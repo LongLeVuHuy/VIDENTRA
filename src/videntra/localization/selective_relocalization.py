@@ -520,6 +520,7 @@ def generate_event_span_candidates(
     mode: str = "full_selective",
     max_peaks: int = 5,
     min_dur_sec: float = 1.5,
+    ot_telemetry_out: dict[str, Any] | None = None,
 ) -> list[tuple[float, float]]:
     """Generate candidate `(start_sec, end_sec)` spans using decoded PTS & Voronoi edges (candidate 0 = original)."""
     dur = max(1e-3, float(duration_sec))
@@ -546,11 +547,13 @@ def generate_event_span_candidates(
     z_multi = 0.55 * z_s3 + 0.45 * z_s7
     jumps = compute_frame_change_points(frame_embeddings[:m] if frame_embeddings is not None else None, m)
 
-    def _add(cand_s: float, cand_e: float) -> None:
+    def _add(cand_s: float, cand_e: float) -> bool:
         cs = round(max(0.0, min(dur - min_dur_sec, cand_s)), 4)
         ce = round(min(dur, max(cs + min_dur_sec, cand_e)), 4)
         if all(_tiou_1d(cs, ce, os, oe) < 0.92 for os, oe in candidates):
             candidates.append((cs, ce))
+            return True
+        return False
 
     if mode == "duration_only":
         c0 = 0.5 * (s0 + e0)
@@ -652,8 +655,32 @@ def generate_event_span_candidates(
                     _add(cs_t, ce_t)
 
         # 4. Optimal Transport span hypothesis if provided
-        if ot_span is not None and ot_span[1] > ot_span[0]:
-            _add(float(ot_span[0]), float(ot_span[1]))
+        ot_received = bool(ot_span is not None and len(ot_span) >= 2 and ot_span[1] > ot_span[0])
+        ot_added = False
+        ot_cand_span: tuple[float, float] | None = None
+        if ot_received:
+            ot_added = _add(float(ot_span[0]), float(ot_span[1]))
+            if ot_added:
+                ot_cand_span = candidates[-1]
+        if ot_telemetry_out is not None:
+            ot_telemetry_out.update({
+                "ot_span_received": ot_received,
+                "ot_proposal_added": ot_added,
+                "ot_candidate_span": ot_cand_span,
+            })
+    elif ot_telemetry_out is not None:
+        ot_received = bool(ot_span is not None and len(ot_span) >= 2 and ot_span[1] > ot_span[0])
+        ot_added = False
+        ot_cand_span = None
+        if ot_received and mode == "full_selective":
+            ot_added = _add(float(ot_span[0]), float(ot_span[1]))
+            if ot_added:
+                ot_cand_span = candidates[-1]
+        ot_telemetry_out.update({
+            "ot_span_received": ot_received,
+            "ot_proposal_added": ot_added,
+            "ot_candidate_span": ot_cand_span,
+        })
 
     # Also include asymmetric refinement from current VPG center
     c0_idx = int(np.argmin(np.abs(ts - 0.5 * (s0 + e0))))
@@ -1129,6 +1156,7 @@ def selective_relocalize_chain(
     uncertainty_mass_target: float = 1.5,
     strict_overlap_penalty: float = 0.0,
     use_ot_candidates: bool = False,
+    use_ot_features: bool | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Run Uncertainty-Guided Selective Temporal Re-localization on one predicted event chain."""
     spans = np.asarray(base_spans, dtype=np.float64).copy()
@@ -1146,6 +1174,9 @@ def selective_relocalize_chain(
 
     u_est = uncertainty_estimator or EventUncertaintyEstimator(mode="standardized_z")
     c_scorer = candidate_scorer or CandidateSpanQualityScorer(mode="training_free")
+    eff_use_ot_candidates = bool(use_ot_candidates)
+    use_debiased = getattr(c_scorer, "feature_schema", "legacy") == "debiased"
+    eff_use_ot_features = bool(use_debiased) if use_ot_features is None else bool(use_ot_features)
 
     u_feats = extract_event_uncertainty_features(
         base_spans=spans,
@@ -1179,18 +1210,29 @@ def selective_relocalize_chain(
             "boundary_clipped_count": 0,
             "uncertainties": [round(float(x), 4) for x in unc.tolist()],
             "uncertainty_telemetry": dict(getattr(u_est, "last_telemetry", {})),
+            "ot_telemetry": {
+                "use_ot_candidates": eff_use_ot_candidates,
+                "use_ot_features": eff_use_ot_features,
+                "ot_generator_calls": 0,
+                "ot_unique_proposals_added": 0,
+                "ot_proposals_selected": 0,
+                "prediction_changed": False,
+                "ot_prediction_changed": False,
+            },
         }
 
     jumps = compute_frame_change_points(frame_embeddings[:m] if frame_embeddings is not None else None, m)
     ot_plan, ot_spans = (
         compute_event_frame_ot_alignment(curves[:, :m], ts[:m], duration_sec=dur)
-        if (use_ot_candidates or getattr(c_scorer, "feature_schema", "legacy") == "debiased")
+        if (eff_use_ot_candidates or eff_use_ot_features)
         else (None, [])
     )
     cands_all: list[list[tuple[float, float]]] = []
     quals_all: list[list[float]] = []
+    ot_generator_calls = 0
+    ot_unique_added = 0
+    ot_added_span_by_ev: dict[int, tuple[float, float]] = {}
 
-    use_debiased = getattr(c_scorer, "feature_schema", "legacy") == "debiased"
     for k in range(k_ev):
         s0 = max(0.0, float(spans[k, 0]))
         e0 = min(dur, max(s0 + 0.5, float(spans[k, 1])))
@@ -1201,6 +1243,7 @@ def selective_relocalize_chain(
         ot_sp = ot_spans[k] if k < len(ot_spans) else None
         ot_r = ot_plan[k, :m] if (ot_plan is not None and k < len(ot_plan)) else None
         if k in selected_indices:
+            gen_ot_tel: dict[str, Any] = {}
             cands_k = generate_event_span_candidates(
                 event_idx=k,
                 base_spans=spans,
@@ -1212,9 +1255,15 @@ def selective_relocalize_chain(
                 p_end_row=pe_row,
                 seed_spans_event=seed_ev,
                 inside_prob_row=ip_row,
-                ot_span=ot_sp if use_ot_candidates else None,
+                ot_span=ot_sp if eff_use_ot_candidates else None,
                 mode=mode,
+                ot_telemetry_out=gen_ot_tel,
             )
+            if eff_use_ot_candidates and gen_ot_tel.get("ot_span_received"):
+                ot_generator_calls += 1
+            if gen_ot_tel.get("ot_proposal_added") and gen_ot_tel.get("ot_candidate_span") is not None:
+                ot_unique_added += 1
+                ot_added_span_by_ev[k] = gen_ot_tel["ot_candidate_span"]
         else:
             cands_k = [(round(s0, 4), round(e0, 4))]
 
@@ -1233,7 +1282,7 @@ def selective_relocalize_chain(
                     p_start_row=ps_row,
                     p_end_row=pe_row,
                     inside_prob_row=ip_row,
-                    ot_row=ot_r,
+                    ot_row=ot_r if eff_use_ot_features else None,
                 )
                 for c_span in cands_k
             ], axis=0)
@@ -1290,6 +1339,12 @@ def selective_relocalize_chain(
         if n_reloc > 0 and mode not in ("duration_only", "center_reloc"):
             out = enforce_monotonic_start_order(out, dur, relations_to_prev=relations_to_prev)
 
+    ot_selected_count = 0
+    for k_idx, ot_cand in ot_added_span_by_ev.items():
+        if abs(float(out[k_idx, 0]) - float(ot_cand[0])) <= 1e-3 and abs(float(out[k_idx, 1]) - float(ot_cand[1])) <= 1e-3:
+            ot_selected_count += 1
+    pred_changed = bool(n_reloc > 0 and np.any(np.abs(out - spans) > 1e-4))
+
     out_meta: dict[str, Any] = {
         "applied": n_reloc > 0,
         "n_relocated": n_reloc,
@@ -1298,6 +1353,15 @@ def selective_relocalize_chain(
         "uncertainties": [round(float(x), 4) for x in unc.tolist()],
         "uncertainty_telemetry": dict(getattr(u_est, "last_telemetry", {})),
         "scorer_telemetry": dict(getattr(c_scorer, "last_telemetry", {})),
+        "ot_telemetry": {
+            "use_ot_candidates": eff_use_ot_candidates,
+            "use_ot_features": eff_use_ot_features,
+            "ot_generator_calls": int(ot_generator_calls),
+            "ot_unique_proposals_added": int(ot_unique_added),
+            "ot_proposals_selected": int(ot_selected_count),
+            "prediction_changed": pred_changed,
+            "ot_prediction_changed": bool(ot_selected_count > 0 and pred_changed),
+        },
     }
     if return_candidates:
         out_meta["cands_all"] = cands_all

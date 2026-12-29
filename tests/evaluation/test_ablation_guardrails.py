@@ -7,10 +7,12 @@ from pathlib import Path
 from videntra.evaluation.multievent_evaluator import evaluate_activitynet_full_chain
 from videntra.evaluation.provenance import (
     aggregate_k_ge_4,
+    atomic_write_json,
     can_resume_run,
     compute_run_fingerprint,
     evaluate_promotion_guardrails,
     hash_predictions,
+    mark_run_completed,
 )
 
 
@@ -94,7 +96,19 @@ def test_p0_08_run_fingerprint_prevents_stale_resume_and_detects_duplicates(tmp_
     # Missing fingerprint.json -> must NOT resume
     assert can_resume_run(run_dir, fp1["fingerprint_sha256"]) is False
 
+    # Empty {} preds/eval without completion marker must NOT resume even with matching fingerprint
     (run_dir / "fingerprint.json").write_text(json.dumps(fp1), encoding="utf-8")
+    assert can_resume_run(run_dir, fp1["fingerprint_sha256"]) is False
+
+    valid_preds = {
+        "q1": {"ranked_video_ids": ["v1"], "top_k_results": [{"video_id": "v1", "event_spans": [{"clause_id": "e0", "start_sec": 1.0, "end_sec": 4.0}]}]}
+    }
+    atomic_write_json(run_dir / "preds.json", {"preds": valid_preds, "gallery": ["v1"]})
+    atomic_write_json(
+        run_dir / "eval.json",
+        {"metrics": {"full_chain_hit_at_1": 1.0}, "receipt": {"fingerprint_sha256": fp1["fingerprint_sha256"]}},
+    )
+    mark_run_completed(run_dir, fp1["fingerprint_sha256"], n_queries=1, preds_sha256=hash_predictions(valid_preds))
     assert can_resume_run(run_dir, fp1["fingerprint_sha256"]) is True
 
     # Modifying config or model invalidates resume

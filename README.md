@@ -125,6 +125,8 @@ pip install --no-build-isolation --no-deps -e .
 
 ### Preflight Verification & Tests
 
+For a clean clone without model weights or a local corpus, follow the [CI setup and pinned TVR evaluator instructions](CONTRIBUTING.md#2-development--test-driven-workflow). The strict checks below require local assets.
+
 ```powershell
 .\.venv\Scripts\python.exe -B -m videntra doctor --strict
 .\.venv\Scripts\python.exe -B -m videntra dataset verify

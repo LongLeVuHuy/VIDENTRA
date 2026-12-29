@@ -19,10 +19,11 @@ import argparse
 from collections import defaultdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 from time import perf_counter
-from typing import Any
+from typing import Any, Mapping
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
@@ -36,7 +37,7 @@ import psutil
 from scipy.optimize import minimize
 import torch
 
-from scripts.benchmark_local_unified import select_representative_moments_by_video
+from videntra.evaluation.moment_selection import select_representative_moments_by_video
 from scripts.run_corrected_relocalization_ablation import (
     _load_calibrator,
     _score_and_decompose,
@@ -50,9 +51,12 @@ from videntra.evaluation.multievent_evaluator import (
 )
 from videntra.evaluation.provenance import (
     aggregate_k_ge_4,
+    atomic_write_json,
+    can_resume_run,
     compute_run_fingerprint,
     evaluate_promotion_guardrails,
     hash_predictions,
+    mark_run_completed,
 )
 from videntra.localization.selective_relocalization import (
     DEBIASED_CANDIDATE_FEATURE_NAMES,
@@ -69,7 +73,10 @@ from videntra.localization.selective_relocalization import (
     uncertainty_feature_schema_sha256,
 )
 from videntra.localization.vpg_transformer import JointVPGTransformerGrounder
-from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
+from videntra.retrieval.unified_pipeline import (
+    UnifiedMultimodalSearchPipeline,
+    canonicalize_captured_frame_ledger,
+)
 
 ROOT = Path("work/activitynet_videocomp_20261124")
 TRAIN_MANIFEST = ROOT / "splits/train_clean_manifest.json"
@@ -109,8 +116,30 @@ def _train_debiased_ranker_on_train_clean(seed: int = SEED) -> tuple[Path, dict[
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     ranker_path = MODELS_DIR / "candidate_ranker_lgbm.txt"
     summary_path = MODELS_DIR / "ranker_training_summary.json"
+    ranker_fp = compute_run_fingerprint(
+        {
+            "stage": "train_debiased_ranker",
+            "seed": seed,
+            "grounder_dir": str(GROUNDER_DIR),
+            "schema_version": FEATURE_SCHEMA_VERSION,
+            "debiased_features": list(DEBIASED_CANDIDATE_FEATURE_NAMES),
+            "uncertainty_features": list(UNCERTAINTY_FEATURE_NAMES),
+        },
+        file_paths={
+            "train_manifest": TRAIN_MANIFEST,
+            **{f"ckpt_{p.name}": p for p in sorted(GROUNDER_DIR.glob("*.pt"))},
+        },
+    )["fingerprint_sha256"]
     if ranker_path.is_file() and summary_path.is_file():
-        return ranker_path, json.loads(summary_path.read_text(encoding="utf-8"))
+        try:
+            existing_sum = json.loads(summary_path.read_text(encoding="utf-8"))
+            if (
+                existing_sum.get("input_fingerprint_sha256") == ranker_fp
+                and existing_sum.get("ranker_sha256") == compute_run_fingerprint({}, {"ranker": ranker_path})["components"]["files"]["ranker"]
+            ):
+                return ranker_path, existing_sum
+        except Exception:
+            pass
 
     t0 = perf_counter()
     data_cache = MODELS_DIR / "train_clean_debiased_cache.npz"
@@ -405,9 +434,14 @@ def _train_debiased_ranker_on_train_clean(seed: int = SEED) -> tuple[Path, dict[
 
     ds_r_full = lgb.Dataset(X_c, label=y_rel, group=c_group_sizes)
     ranker_full = lgb.train(r_params, ds_r_full, num_boost_round=260)
-    ranker_full.save_model(str(ranker_path))
+    tmp_ranker = ranker_path.with_name(f".{ranker_path.name}.tmp.{os.getpid()}")
+    ranker_full.save_model(str(tmp_ranker))
+    os.replace(tmp_ranker, ranker_path)
+    ranker_sha = compute_run_fingerprint({}, {"ranker": ranker_path})["components"]["files"]["ranker"]
 
     summary = {
+        "input_fingerprint_sha256": ranker_fp,
+        "ranker_sha256": ranker_sha,
         "schema_version": FEATURE_SCHEMA_VERSION,
         "debiased_candidate_schema_sha256": hashlib.sha256(
             json.dumps({"version": FEATURE_SCHEMA_VERSION, "features": list(DEBIASED_CANDIDATE_FEATURE_NAMES)}, sort_keys=True).encode("utf-8")
@@ -424,9 +458,42 @@ def _train_debiased_ranker_on_train_clean(seed: int = SEED) -> tuple[Path, dict[
         "oof_top1_tiou05_lambdarank": round(float(np.mean(np.asarray(oof_rank_tiou) >= 0.5)), 4),
         "elapsed_sec": round(perf_counter() - t0, 2),
     }
-    summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_json(summary_path, summary)
     print(f"[train_debiased] saved {ranker_path} | summary={summary}", flush=True)
     return ranker_path, summary
+
+
+def canonicalize_captured_signals(
+    captured: Mapping[str, Mapping[str, Mapping[str, Any]]],
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Apply explicit valid-frame mask & decoded presentation-order ledger mapping to all captures."""
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for qid, q_map in captured.items():
+        q_out: dict[str, dict[str, Any]] = {}
+        for vid, entry in q_map.items():
+            q_out[str(vid)] = canonicalize_captured_frame_ledger(entry)
+        out[str(qid)] = q_out
+    return out
+
+
+def _captured_signals_valid(captured: Any, expected_qids: list[str]) -> bool:
+    if not isinstance(captured, dict) or set(captured.keys()) != set(expected_qids):
+        return False
+    req_keys = ("seed_spans", "p_start_global", "p_end_global", "inside_probs")
+    for qid in expected_qids:
+        q_map = captured.get(qid)
+        if not isinstance(q_map, dict) or not q_map:
+            return False
+        for entry in q_map.values():
+            if not isinstance(entry, dict) or any(entry.get(k) is None for k in req_keys):
+                return False
+            ts = np.asarray(entry["timestamps_sec"])
+            ps = np.asarray(entry["p_start_global"])
+            pe = np.asarray(entry["p_end_global"])
+            ip = np.asarray(entry["inside_probs"])
+            if ps.ndim != 2 or pe.shape != ps.shape or ip.shape != ps.shape or ps.shape[1] != ts.shape[0]:
+                return False
+    return True
 
 
 def _get_tune_baseline_and_captures(
@@ -435,20 +502,32 @@ def _get_tune_baseline_and_captures(
     force_recapture: bool = False,
 ) -> tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]], dict[str, float], dict[str, float], float]:
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    expected_qids = [str(q["query_id"]) for q in queries]
     manifest_fp = compute_run_fingerprint(
-        {"grounder": str(GROUNDER_DIR), "seed": SEED, "workload": "tune_200q"},
+        {
+            "grounder": str(GROUNDER_DIR),
+            "seed": SEED,
+            "workload": "tune_200q",
+            "query_ids": expected_qids,
+            "capture_vpg_signals": True,
+        },
         file_paths={
             "tune_manifest": MANIFEST,
-            "vpg_s42": GROUNDER_DIR / "vpg_transformer_s42.pt",
+            "db_path": resolve_env_db_path(),
+            "faiss_path": resolve_env_faiss_path(),
+            **{f"ckpt_{p.name}": p for p in sorted(GROUNDER_DIR.glob("*.pt"))},
         },
     )["fingerprint_sha256"]
     if (not force_recapture) and CAPTURE_CACHE.is_file():
         cached = torch.load(CAPTURE_CACHE, weights_only=False)
-        if cached.get("fingerprint_sha256") == manifest_fp:
+        if (
+            cached.get("fingerprint_sha256") == manifest_fp
+            and _captured_signals_valid(cached.get("captured"), expected_qids)
+        ):
             print(f"[capture] reusing verified R0 capture cache ({CAPTURE_CACHE})", flush=True)
             return (
                 cached["r0_preds"],
-                cached["captured"],
+                canonicalize_captured_signals(cached["captured"]),
                 cached["r0_telemetry"],
                 cached["peak_mib"],
                 float(cached["peak_ram_mib"]),
@@ -478,6 +557,7 @@ def _get_tune_baseline_and_captures(
             disable_mb_text_store_lookup=False,
             fast_reranker_mode="lgbm_lambdarank",
             selective_reloc_config=None,
+            capture_vpg_signals=True,
         ) as pipe:
             pipe._capture_reloc_inputs = True
             proc = psutil.Process()
@@ -508,7 +588,7 @@ def _get_tune_baseline_and_captures(
                     ],
                 }
                 r0_tel[qid] = {"ms": round(ms, 3)}
-                captured[qid] = dict(getattr(pipe, "_last_captured_reloc_inputs", {}) or {})
+                captured[qid] = canonicalize_captured_signals({qid: dict(getattr(pipe, "_last_captured_reloc_inputs", {}) or {})})[qid]
                 if i == 1 or i % 50 == 0:
                     print(f"[R0 capture] {i}/200 ms={ms:.1f}", flush=True)
 
@@ -520,6 +600,7 @@ def _get_tune_baseline_and_captures(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    tmp_cache = CAPTURE_CACHE.with_name(f".{CAPTURE_CACHE.name}.tmp.{os.getpid()}")
     torch.save(
         {
             "fingerprint_sha256": manifest_fp,
@@ -529,8 +610,9 @@ def _get_tune_baseline_and_captures(
             "peak_mib": peak_mib,
             "peak_ram_mib": round(peak_ram, 2),
         },
-        CAPTURE_CACHE,
+        tmp_cache,
     )
+    os.replace(tmp_cache, CAPTURE_CACHE)
     return r0_preds, captured, r0_tel, peak_mib, round(peak_ram, 2)
 
 
@@ -551,10 +633,40 @@ def _run_protocol_a_cfg(
 ) -> dict[str, Any]:
     out_dir = OUT_ROOT / "protocol_a" / cfg_id
     out_dir.mkdir(parents=True, exist_ok=True)
+    expected_qids = [str(q["query_id"]) for q in queries]
+    fp_info = compute_run_fingerprint(
+        {
+            "protocol": "A_adaptive",
+            "cfg_id": cfg_id,
+            "seed": SEED,
+            "query_ids": expected_qids,
+            "reloc_kwargs": str(reloc_kwargs),
+        },
+        file_paths={
+            "tune_manifest": MANIFEST,
+            "ranker_summary": MODELS_DIR / "ranker_training_summary.json",
+            "ranker": MODELS_DIR / "candidate_ranker_lgbm.txt",
+        },
+    )
+    if can_resume_run(out_dir, fp_info["fingerprint_sha256"], expected_query_ids=expected_qids):
+        return json.loads((out_dir / "eval.json").read_text(encoding="utf-8"))
+    completed_marker = out_dir / "completed.json"
+    if completed_marker.exists():
+        completed_marker.unlink()
+    atomic_write_json(out_dir / "fingerprint.json", fp_info)
     preds: dict[str, Any] = {}
     tel: dict[str, dict[str, float]] = {}
     reloc_meta_by_q: dict[str, dict[str, Any]] = {}
 
+    if eval_p := (out_dir / "eval.json"):
+        pass
+    ot_agg = {
+        "ot_generator_calls": 0,
+        "ot_unique_proposals_added": 0,
+        "ot_proposals_selected": 0,
+        "prediction_changed": 0,
+        "ot_prediction_changed": 0,
+    }
     for q in queries:
         qid = str(q["query_id"])
         r0_q = r0_preds[qid]
@@ -592,6 +704,14 @@ def _run_protocol_a_cfg(
             )
             if vid == top1_vid:
                 reloc_meta_by_q[qid] = meta
+            ot_t = meta.get("ot_telemetry") or {}
+            ot_agg["ot_generator_calls"] += int(ot_t.get("ot_generator_calls", 0))
+            ot_agg["ot_unique_proposals_added"] += int(ot_t.get("ot_unique_proposals_added", 0))
+            ot_agg["ot_proposals_selected"] += int(ot_t.get("ot_proposals_selected", 0))
+            if ot_t.get("prediction_changed"):
+                ot_agg["prediction_changed"] += 1
+            if ot_t.get("ot_prediction_changed"):
+                ot_agg["ot_prediction_changed"] += 1
             if meta.get("applied"):
                 updated = []
                 for k, sp in enumerate(old_spans):
@@ -612,29 +732,102 @@ def _run_protocol_a_cfg(
         "hypothesis": hypothesis,
         "independent_variable": independent_var,
         "seed": SEED,
+        "fingerprint_sha256": fp_info["fingerprint_sha256"],
+        "ot_telemetry": ot_agg,
         "hardware": _hardware_info(),
     }
-    (out_dir / "preds.json").write_text(json.dumps({"preds": preds, "gallery": sorted(gallery), "telemetry": tel}, ensure_ascii=False), encoding="utf-8")
+    atomic_write_json(out_dir / "preds.json", {"preds": preds, "gallery": sorted(gallery), "telemetry": tel}, indent=None)
     ev = _score_and_decompose(
         preds, queries, gallery, tel, peak_mib, peak_ram, receipt,
         base_preds=r0_preds, reloc_meta_by_q=reloc_meta_by_q if reloc_kwargs is not None else None,
     )
-    (out_dir / "eval.json").write_text(json.dumps(ev, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_json(out_dir / "eval.json", ev)
+    mark_run_completed(out_dir, fp_info["fingerprint_sha256"], n_queries=len(preds), preds_sha256=hash_predictions(preds))
     return ev
 
 
+def _verify_captured_signals_summary(captured: dict[str, dict[str, dict[str, Any]]]) -> dict[str, Any]:
+    total_records = 0
+    with_all_signals = 0
+    shape_pts_valid = 0
+    masked_duplicate_records = 0
+    duplicate_pts_pairs_masked = 0
+    grid_lengths: dict[str, int] = {}
+    raw_grid_lengths: dict[str, int] = {}
+    req_keys = ("seed_spans", "p_start_global", "p_end_global", "inside_probs")
+    for q_map in captured.values():
+        for entry in q_map.values():
+            total_records += 1
+            if all(entry.get(k) is not None for k in req_keys):
+                with_all_signals += 1
+                ts = np.asarray(entry["timestamps_sec"])
+                dc = np.asarray(entry["dense_curve"])
+                ps = np.asarray(entry["p_start_global"])
+                pe = np.asarray(entry["p_end_global"])
+                ip = np.asarray(entry["inside_probs"])
+                ss = np.asarray(entry["seed_spans"])
+                m_len = int(ts.shape[0])
+                grid_lengths[str(m_len)] = grid_lengths.get(str(m_len), 0) + 1
+                raw_len = int(entry.get("raw_grid_len", m_len))
+                raw_grid_lengths[str(raw_len)] = raw_grid_lengths.get(str(raw_len), 0) + 1
+                dup_removed = int(entry.get("duplicate_pts_pairs_masked", max(0, raw_len - m_len)))
+                if dup_removed > 0:
+                    masked_duplicate_records += 1
+                    duplicate_pts_pairs_masked += dup_removed
+                mask_ok = True
+                if "valid_frame_mask" in entry and entry["valid_frame_mask"] is not None:
+                    vm = np.asarray(entry["valid_frame_mask"], dtype=bool)
+                    mask_ok = (vm.ndim == 1) and (vm.shape[0] == raw_len) and (int(np.sum(vm)) == m_len)
+                if (
+                    mask_ok
+                    and ps.ndim == 2
+                    and dc.shape == ps.shape
+                    and pe.shape == ps.shape
+                    and ip.shape == ps.shape
+                    and ps.shape[1] == m_len
+                    and ss.ndim == 3
+                    and ss.shape[1] == ps.shape[0]
+                    and ss.shape[2] == 2
+                    and bool(np.all(np.diff(ts) > 0))
+                ):
+                    shape_pts_valid += 1
+    return {
+        "total_records": total_records,
+        "records_with_all_signals": with_all_signals,
+        "shape_pts_valid": shape_pts_valid,
+        "masked_duplicate_records": masked_duplicate_records,
+        "duplicate_pts_pairs_masked": duplicate_pts_pairs_masked,
+        "grid_lengths": grid_lengths,
+        "raw_grid_lengths": raw_grid_lengths,
+    }
+
+
 def main() -> None:
+    global OUT_ROOT, MODELS_DIR, CAPTURE_CACHE
     parser = argparse.ArgumentParser(description="Run Phase 6 Adaptive Grounding & Multi-Hypothesis Protocol A Ablation.")
     parser.add_argument("--force-recapture", action="store_true")
     parser.add_argument("--summarize-only", action="store_true")
+    parser.add_argument("--out-dir", type=Path, default=OUT_ROOT)
+    parser.add_argument("--ranker-path", type=Path, default=None)
+    parser.add_argument("--ot-4way-only", action="store_true")
     args = parser.parse_args()
 
-    ranker_path, train_summary = _train_debiased_ranker_on_train_clean()
+    OUT_ROOT = args.out_dir
+    MODELS_DIR = OUT_ROOT / "models"
+    CAPTURE_CACHE = OUT_ROOT / "tune200_vpg4_capture.pt"
+    if args.ranker_path is not None and args.ranker_path.is_file():
+        ranker_path = args.ranker_path
+        sum_p = ranker_path.parent / "ranker_training_summary.json"
+        train_summary = json.loads(sum_p.read_text(encoding="utf-8")) if sum_p.is_file() else {"external_ranker": str(ranker_path)}
+    else:
+        ranker_path, train_summary = _train_debiased_ranker_on_train_clean()
     queries, texts = _load_tune200_workload()
     gallery = {str(q["video_id"]) for q in queries} | {f"yc2_{i:02d}" for i in range(1, 21)}
     r0_preds, captured, r0_tel, peak_mib, peak_ram = _get_tune_baseline_and_captures(
         queries, texts, force_recapture=bool(args.force_recapture)
     )
+    capture_summary = _verify_captured_signals_summary(captured)
+    print(f"[capture_verify] {capture_summary}", flush=True)
 
     p2_cal = _load_calibrator(PHASE2_MODELS_DIR)
     p2_u_est = EventUncertaintyEstimator(
@@ -675,6 +868,16 @@ def main() -> None:
         ("G4_strict_05", "VPG Đa giả thuyết + OT + DP Phạt Chồng lấn Vừa (0.5)", "Pareto check strict_overlap_penalty=0.5.", "strict_overlap_penalty=0.5", dict(uncertainty_estimator=p2_u_est, candidate_scorer=debiased_ranker, mode="vpg_multihyp", budget_strategy="uncertainty_mass", uncertainty_mass_target=2.0, max_events_to_refine=6, uncertainty_thresh=0.20, delta_accept=0.02, anchor_weight=0.05, use_chain_dp=True, use_ot_candidates=True, strict_overlap_penalty=0.5)),
         ("G4_strict_10", "VPG Đa giả thuyết + OT + DP Phạt Chồng lấn Mạnh (1.0)", "Pareto check strict_overlap_penalty=1.0.", "strict_overlap_penalty=1.0", dict(uncertainty_estimator=p2_u_est, candidate_scorer=debiased_ranker, mode="vpg_multihyp", budget_strategy="uncertainty_mass", uncertainty_mass_target=2.0, max_events_to_refine=6, uncertainty_thresh=0.20, delta_accept=0.02, anchor_weight=0.05, use_chain_dp=True, use_ot_candidates=True, strict_overlap_penalty=1.0)),
     ]
+    if args.ot_4way_only:
+        # 4-way controlled OT ablation on the SAME set of refined events (mass_20 uncertainty budget)
+        base_ot_kw = dict(uncertainty_estimator=p2_u_est, candidate_scorer=debiased_ranker, mode="vpg_multihyp", budget_strategy="uncertainty_mass", uncertainty_mass_target=2.0, max_events_to_refine=6, uncertainty_thresh=0.20, delta_accept=0.02, anchor_weight=0.05, use_chain_dp=True)
+        specs = [
+            ("G0", "VPG 3-Backbone Chuẩn (Baseline Đông Cứng)", "Frozen baseline.", "None", None),
+            ("OT_00_base", "Tái định vị Đa giả thuyết Không OT (use_ot_features=False, use_ot_candidates=False)", "No OT features or proposals.", "use_ot_features=False, use_ot_candidates=False", dict(**base_ot_kw, use_ot_candidates=False, use_ot_features=False)),
+            ("OT_10_feat_only", "Tái định vị Đa giả thuyết Chỉ dùng OT Features (use_ot_features=True, use_ot_candidates=False)", "OT features only.", "use_ot_features=True, use_ot_candidates=False", dict(**base_ot_kw, use_ot_candidates=False, use_ot_features=True)),
+            ("OT_11_feat_prop", "Tái định vị Đa giả thuyết OT Features + OT Proposals (use_ot_features=True, use_ot_candidates=True)", "Both OT features and proposals.", "use_ot_features=True, use_ot_candidates=True", dict(**base_ot_kw, use_ot_candidates=True, use_ot_features=True)),
+            ("OT_01_prop_only", "Tái định vị Đa giả thuyết Chỉ dùng OT Proposals (use_ot_features=False, use_ot_candidates=True)", "OT proposals only.", "use_ot_features=False, use_ot_candidates=True", dict(**base_ot_kw, use_ot_candidates=True, use_ot_features=False)),
+        ]
 
     evals: dict[str, dict[str, Any]] = {}
     groups = [q["source_group_id"] for q in queries]
@@ -746,6 +949,7 @@ def main() -> None:
         )
 
     out_summary = {
+        "capture_verification": capture_summary,
         "train_debiased_summary": train_summary,
         "comparisons_vs_G0": comparisons,
         "configs": {k: {kk: vv for kk, vv in v.items() if not kk.startswith("per_")} for k, v in evals.items()},

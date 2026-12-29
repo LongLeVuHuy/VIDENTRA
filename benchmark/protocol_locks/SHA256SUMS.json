@@ -1,0 +1,102 @@
+{
+  "generated_at": "2026-12-14",
+  "protocol_locks": {
+    "track1_vprg_activitynet_val2.lock.json": {
+      "path": "benchmark/protocol_locks/track1_vprg_activitynet_val2.lock.json",
+      "size_bytes": 2803,
+      "sha256": "8dd32ed38bfb46a7521bc479aa7132bb58ccef817d555e294671c896fca85ddb"
+    },
+    "track2_vcmr_tvr_val.lock.json": {
+      "path": "benchmark/protocol_locks/track2_vcmr_tvr_val.lock.json",
+      "size_bytes": 2448,
+      "sha256": "6f6220eb3aaf638bde9aae2c902854b902d167f3155fd6b077dcc00404e05ab8"
+    }
+  },
+  "track1_annotations": {
+    "val_2.json": {
+      "path": "data/datasets/activitynet/annotations/val_2.json",
+      "size_bytes": 1727037,
+      "sha256": "08fe56568bc92dd02a6150fe1094457a5f2ac72975b8778a922bc9a65aa7f0e9"
+    },
+    "val_1.json": {
+      "path": "data/datasets/activitynet/annotations/val_1.json",
+      "size_bytes": 1910790,
+      "sha256": "466aaccb9ebe45c6db4c98488a4ddbeb5b22faffe62e1bbce81222c14fc29e1c"
+    },
+    "train.json": {
+      "path": "data/datasets/activitynet/annotations/train.json",
+      "size_bytes": 4041288,
+      "sha256": "704536b2779011c1a729c927ae30e39ea9c90c38557836bbe969499917243d69"
+    },
+    "train_clean_manifest.json": {
+      "path": "work/activitynet_videocomp_20261124/splits/train_clean_manifest.json",
+      "size_bytes": 3814411,
+      "sha256": "ad265f9dc457a199cbad64daf4edf3994c76d38d9f2fdf4b77d6093bac173d65"
+    },
+    "train_clean_ext_manifest.json": {
+      "path": "work/activitynet_videocomp_20261124/splits/train_clean_ext_manifest.json",
+      "size_bytes": 10797528,
+      "sha256": "7fae53ae0c9fd8b71ccd2a624451e6a4ee46c0060d92d1350f5ed22b8f2f3440"
+    },
+    "tune_manifest.json": {
+      "path": "work/activitynet_videocomp_20261124/splits/tune_manifest.json",
+      "size_bytes": 2776138,
+      "sha256": "092cd3176e653652a0463116735bdc7e7be563392d4a17f8d8e601a3a4f462eb"
+    }
+  },
+  "track2_tvr_annotations": {
+    "tvr_train_release.jsonl": {
+      "path": "data/datasets/tvr/annotations/tvr_train_release.jsonl",
+      "size_bytes": 16786927,
+      "sha256": "5e9003b983c0aef4bc5fd6de2f9308287f3928253a27ed0e7d7b2b39c225dee4",
+      "queries": 87175,
+      "videos": 17435
+    },
+    "tvr_val_release.jsonl": {
+      "path": "data/datasets/tvr/annotations/tvr_val_release.jsonl",
+      "size_bytes": 2099150,
+      "sha256": "3316b8daf79cf8a4b5846b6091211ef8870ae3602903ad8e04b5a59ea2058014",
+      "queries": 10895,
+      "videos": 2179
+    },
+    "tvr_test_public_release.jsonl": {
+      "path": "data/datasets/tvr/annotations/tvr_test_public_release.jsonl",
+      "size_bytes": 536724,
+      "sha256": "b700be6c2beb354191df67f844283e08e1635ad7c57eb0712431377de7d9c895",
+      "queries": 5445,
+      "videos": 1089
+    },
+    "tvr_video2dur_idx.json": {
+      "path": "data/datasets/tvr/annotations/tvr_video2dur_idx.json",
+      "size_bytes": 990120,
+      "sha256": "b2ce724dbd0e6be11226ec1e97ad358ce79e1df94856569cff4e65125f063ae5"
+    },
+    "tvqa_preprocessed_subtitles.jsonl": {
+      "path": "data/datasets/tvr/annotations/tvqa_preprocessed_subtitles.jsonl",
+      "size_bytes": 45509183,
+      "sha256": "03ab4ba8598fdec4fe518c2de905f482c3d22b52d88642ebf912e8b0d7fc98e3"
+    }
+  },
+  "upstream_pinned_files": {
+    "TVRetrieval/standalone_eval/eval.py": {
+      "path": "work/external_benchmarks/upstream/TVRetrieval/standalone_eval/eval.py",
+      "size_bytes": 14992,
+      "sha256": "1e284b9b3eb6d330b7fc733d7ea3b0866cc0e693a7707c2b96c7a4f5afc4212b"
+    },
+    "TCSVT26-DeMUL/standalone_eval/eval.py": {
+      "path": "work/external_benchmarks/upstream/TCSVT26-DeMUL/standalone_eval/eval.py",
+      "size_bytes": 15049,
+      "sha256": "0169e8c101f711a3d0421b42bb32e565bc8c9c8bfe7616fd93370d436ac444dd"
+    },
+    "TCSVT26-DeMUL/checkpoints/demul_tvr/model.ckpt": {
+      "path": "work/external_benchmarks/upstream/TCSVT26-DeMUL/checkpoints/demul_tvr/model.ckpt",
+      "size_bytes": 67117718,
+      "sha256": "723636f3342c5177248a54d7112d4731aaba669133404cf87975875e21615f39"
+    },
+    "DMR-JRG/lib/core/eval.py": {
+      "path": "work/external_benchmarks/upstream/DMR-JRG/lib/core/eval.py",
+      "size_bytes": 6214,
+      "sha256": "f2a4afeb6c13dca2efdcec6984e8f2c521564e9a2d82fafa2842d2c6d8ec85d9"
+    }
+  }
+}

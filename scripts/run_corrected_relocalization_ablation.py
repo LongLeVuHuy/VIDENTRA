@@ -28,7 +28,7 @@ import numpy as np
 import psutil
 import torch
 
-from scripts.benchmark_local_unified import select_representative_moments_by_video
+from videntra.evaluation.moment_selection import select_representative_moments_by_video
 from scripts.run_phase9_ablations import _hardware_info, _load_tune200_workload
 from videntra.config.paths import resolve_env_db_path, resolve_env_faiss_path
 from videntra.encoders.multibackbone_text import OnlineMultiBackboneTextEncoder
@@ -39,10 +39,12 @@ from videntra.evaluation.multievent_evaluator import (
 )
 from videntra.evaluation.provenance import (
     aggregate_k_ge_4,
+    atomic_write_json,
     can_resume_run,
     compute_run_fingerprint,
     evaluate_promotion_guardrails,
     hash_predictions,
+    mark_run_completed,
 )
 from videntra.localization.selective_relocalization import (
     CandidateSpanQualityScorer,
@@ -528,7 +530,8 @@ def _run_e2e_config(
             **{f"ckpt_{p.name}": p for p in sorted(GROUNDER_DIR.glob("*.pt"))},
         },
     )
-    if (not capture_inputs) and can_resume_run(out_dir, fp_info["fingerprint_sha256"]):
+    expected_qids = [str(q["query_id"]) for q in queries]
+    if (not capture_inputs) and can_resume_run(out_dir, fp_info["fingerprint_sha256"], expected_query_ids=expected_qids):
         print(f"[{cfg_id}] Resuming verified fingerprint at {out_dir}", flush=True)
         return (
             json.loads((out_dir / "eval.json").read_text(encoding="utf-8")),
@@ -537,7 +540,10 @@ def _run_e2e_config(
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "fingerprint.json").write_text(json.dumps(fp_info, indent=2), encoding="utf-8")
+    completed_marker = out_dir / "completed.json"
+    if completed_marker.exists():
+        completed_marker.unlink()
+    atomic_write_json(out_dir / "fingerprint.json", fp_info)
 
     random.seed(SEED)
     torch.manual_seed(SEED)
@@ -571,6 +577,7 @@ def _run_e2e_config(
         disable_mb_text_store_lookup=online_only,
         fast_reranker_mode="lgbm_lambdarank",
         selective_reloc_config=reloc_cfg,
+        capture_vpg_signals=bool(capture_inputs),
     ) as pipe:
         if capture_inputs:
             pipe._capture_reloc_inputs = True
@@ -621,9 +628,10 @@ def _run_e2e_config(
         "hardware": _hardware_info(),
         **fp_info["components"]["git"],
     }
-    (out_dir / "preds.json").write_text(json.dumps({"preds": preds, "gallery": sorted(gallery), "telemetry": telemetry}, ensure_ascii=False), encoding="utf-8")
+    atomic_write_json(out_dir / "preds.json", {"preds": preds, "gallery": sorted(gallery), "telemetry": telemetry}, indent=None)
     ev = _score_and_decompose(preds, queries, gallery, telemetry, peak_mib, round(peak_ram, 2), receipt)
-    (out_dir / "eval.json").write_text(json.dumps(ev, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_json(out_dir / "eval.json", ev)
+    mark_run_completed(out_dir, fp_info["fingerprint_sha256"], n_queries=len(preds), preds_sha256=hash_predictions(preds))
     return ev, preds, captured
 
 

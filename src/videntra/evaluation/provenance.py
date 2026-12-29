@@ -817,16 +817,107 @@ def compute_run_fingerprint(
     return {"fingerprint_sha256": fp, "components": components}
 
 
-def can_resume_run(run_dir: Path, expected_fingerprint: str) -> bool:
-    """Allow resume ONLY when preds, eval, and exact matching fingerprint.json all exist."""
+def atomic_write_json(path: Path, payload: Any, *, indent: int | None = 2) -> None:
+    """Write JSON atomically via temp file + fsync + os.replace so partial writes never corrupt state."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    text = json.dumps(payload, indent=indent, ensure_ascii=False)
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+
+
+def mark_run_completed(
+    run_dir: Path,
+    fingerprint_sha256: str,
+    *,
+    n_queries: int,
+    preds_sha256: str,
+) -> Path:
+    """Atomically write completion marker ONLY after preds.json and eval.json are safely persisted."""
+    marker_path = run_dir / "completed.json"
+    atomic_write_json(
+        marker_path,
+        {
+            "status": "completed",
+            "fingerprint_sha256": str(fingerprint_sha256),
+            "n_queries": int(n_queries),
+            "preds_sha256": str(preds_sha256),
+        },
+    )
+    return marker_path
+
+
+def _validate_preds_payload(preds_obj: Any, expected_query_ids: Sequence[str] | None = None) -> tuple[bool, int]:
+    if not isinstance(preds_obj, Mapping):
+        return False, 0
+    preds_map = preds_obj.get("preds")
+    if not isinstance(preds_map, Mapping) or len(preds_map) == 0:
+        return False, 0
+    for qid, entry in preds_map.items():
+        if not str(qid).strip() or not isinstance(entry, Mapping):
+            return False, 0
+        if not isinstance(entry.get("ranked_video_ids"), list) or not isinstance(entry.get("top_k_results"), list):
+            return False, 0
+        for item in entry["top_k_results"]:
+            if not isinstance(item, Mapping) or "video_id" not in item or not isinstance(item.get("event_spans"), list):
+                return False, 0
+    if expected_query_ids is not None:
+        exp_set = {str(q) for q in expected_query_ids}
+        if len(preds_map) != len(exp_set) or set(str(k) for k in preds_map.keys()) != exp_set:
+            return False, 0
+    return True, len(preds_map)
+
+
+def can_resume_run(
+    run_dir: Path,
+    expected_fingerprint: str,
+    *,
+    expected_query_ids: Sequence[str] | None = None,
+) -> bool:
+    """Allow resume ONLY when fingerprint, valid preds/eval schemas, and completion marker all match."""
     fp_path = run_dir / "fingerprint.json"
     preds_path = run_dir / "preds.json"
     eval_path = run_dir / "eval.json"
-    if not (fp_path.is_file() and preds_path.is_file() and eval_path.is_file()):
+    marker_path = run_dir / "completed.json"
+    if not (fp_path.is_file() and preds_path.is_file() and eval_path.is_file() and marker_path.is_file()):
         return False
     try:
         stored = json.loads(fp_path.read_text(encoding="utf-8"))
-        return str(stored.get("fingerprint_sha256") or "") == str(expected_fingerprint)
+        if not isinstance(stored, Mapping):
+            return False
+        if str(stored.get("fingerprint_sha256") or "") != str(expected_fingerprint):
+            return False
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        if not isinstance(marker, Mapping) or marker.get("status") != "completed":
+            return False
+        if str(marker.get("fingerprint_sha256") or "") != str(expected_fingerprint):
+            return False
+
+        preds_obj = json.loads(preds_path.read_text(encoding="utf-8"))
+        fp_qids = (stored.get("components") or {}).get("config", {}).get("query_ids")
+        eff_qids = expected_query_ids if expected_query_ids is not None else fp_qids
+        preds_ok, n_preds = _validate_preds_payload(preds_obj, expected_query_ids=eff_qids)
+        if not preds_ok:
+            return False
+        if int(marker.get("n_queries", -1)) != n_preds:
+            return False
+        if marker.get("preds_sha256") and str(marker["preds_sha256"]) != hash_predictions(preds_obj["preds"]):
+            return False
+
+        eval_obj = json.loads(eval_path.read_text(encoding="utf-8"))
+        if not isinstance(eval_obj, Mapping) or not eval_obj:
+            return False
+        if not isinstance(eval_obj.get("metrics"), Mapping) or not eval_obj["metrics"]:
+            return False
+        receipt = eval_obj.get("receipt")
+        if not isinstance(receipt, Mapping) or not receipt:
+            return False
+        if "fingerprint_sha256" in receipt and str(receipt["fingerprint_sha256"]) != str(expected_fingerprint):
+            return False
+        return True
     except Exception:
         return False
 

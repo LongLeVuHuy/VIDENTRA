@@ -16,10 +16,11 @@ Writes outputs strictly to `work/experiments/phase8_evidence_20261214/` and
 """
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
@@ -31,7 +32,7 @@ import lightgbm as lgb
 import numpy as np
 from scipy.optimize import minimize
 
-from scripts.benchmark_local_unified import select_representative_moments_by_video
+from videntra.evaluation.moment_selection import select_representative_moments_by_video
 from scripts.run_corrected_relocalization_ablation import _load_calibrator
 from scripts.run_phase9_ablations import _load_tune200_workload
 from videntra.config.paths import resolve_env_db_path, resolve_env_faiss_path
@@ -42,7 +43,12 @@ from videntra.localization.selective_relocalization import (
 )
 from videntra.query.rules import RuleBasedQueryParser
 from videntra.query.translator import VietnameseToEnglishTranslator
-from videntra.ranking.evidence_reliability import extract_required_literals
+from videntra.ranking.evidence_reliability import (
+    compute_evidence_ood_features,
+    extract_required_literal_specs,
+    extract_required_literals,
+    score_evidence_calibrator,
+)
 from videntra.retrieval.lexical_evidence import verify_literal_evidence
 from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
 
@@ -162,17 +168,12 @@ def _extract_records(
         diag = pipe.last_diagnostics or {}
         pool_raw = [float(x) for x in (diag.get("evidence_pool_raw_visual_scores") or diag.get("raw_visual_scores") or [0.0])]
         pool_sc = [float(x) for x in (diag.get("evidence_pool_scores") or [0.0])]
-        raw_top1 = pool_raw[0] if pool_raw else 0.0
-        raw_top2 = pool_raw[1] if len(pool_raw) >= 2 else raw_top1
-        raw_mean = float(np.mean(pool_raw)) if pool_raw else 0.0
-        raw_std = max(1e-6, float(np.std(pool_raw))) if len(pool_raw) >= 2 else 1.0
-        raw_z = (raw_top1 - raw_mean) / raw_std
-        margin = raw_top1 - raw_top2
-        # Energy score on top-5 raw scores (Liu et al. NeurIPS 2020)
-        top5 = np.asarray(pool_raw[:5], dtype=np.float64)
-        temp_e = 0.05
-        m_e = float(np.max(top5)) if top5.size else 0.0
-        energy = float(temp_e * (m_e / temp_e + np.log(np.sum(np.exp(np.clip((top5 - m_e) / temp_e, -30.0, 0.0)))))) if top5.size else 0.0
+        # Shared canonical OOD + uncertainty features (exact parity with API serving)
+        feats = compute_evidence_ood_features(pool_raw, mean_event_uncertainty=0.5)
+        raw_top1 = feats["raw_top1"]
+        raw_z = feats["raw_z"]
+        margin = feats["margin"]
+        energy = feats["energy"]
 
         # Calibrated event uncertainty on top-1 retrieved video via Stage-1 OOF calibrator
         mean_unc = 0.5
@@ -202,6 +203,7 @@ def _extract_records(
         if isinstance(getattr(pipe, "last_translation_info", None), dict) and pipe.last_translation_info.get("applied"):
             en_txt = str(pipe.last_translation_info.get("translated_text") or "")
         qg_dict = parser.parse(en_txt or q_txt).to_dict()
+        req_specs = extract_required_literal_specs(q_txt, qg_dict)
         req_lits, lit_mod = extract_required_literals(q_txt, qg_dict)
         has_req_lit = bool(req_lits)
         lit_matched = False
@@ -214,12 +216,14 @@ def _extract_records(
                 start_ms=float(top_m.moment_start_seconds) * 1000.0,
                 end_ms=float(top_m.moment_end_seconds) * 1000.0,
                 modality=lit_mod,
+                literal_specs=req_specs,
             )
             lit_matched = bool(lit_res.get("verified_all") and lit_res.get("matched_in_scope"))
 
         recs.append({
             "id": str(item.get("id") or item.get("query_id")),
             "split": str(item.get("split", "tune")),
+            "query": q_txt,
             "answerable": int(is_answerable),
             "has_required_literal": has_req_lit,
             "literal_verified": lit_matched,
@@ -232,6 +236,239 @@ def _extract_records(
             "max_unc": max_unc,
         })
     return recs
+
+
+_HARD_NEG_ENTITY_SWAPS: tuple[tuple[str, str], ...] = (
+    ("kitchen", "lighthouse"),
+    ("refrigerator", "telescope"),
+    ("milk", "mercury"),
+    ("track", "glacier"),
+    ("finish line", "submarine"),
+    ("dough", "obsidian"),
+    ("table", "catwalk"),
+    ("oven", "aquarium"),
+    ("helmet", "accordion"),
+    ("park", "volcano"),
+    ("trail", "runway"),
+    ("man", "astronaut"),
+    ("woman", "conductor"),
+    ("athletes", "divers"),
+    ("baker", "sculptor"),
+    ("cyclist", "violinist"),
+    ("guitar", "anvil"),
+    ("ball", "lantern"),
+    ("dog", "penguin"),
+    ("car", "kayak"),
+)
+
+
+def build_matched_hard_negatives(
+    pos_items: Sequence[dict[str, Any]],
+    *,
+    seed: int = SEED,
+) -> list[dict[str, Any]]:
+    """Construct near-semantic hard negatives matched on language, sentence/period count, and word length."""
+    import random
+    import re
+
+    rng = random.Random(seed)
+    fallback_pool = ["meteorite", "submarine", "accordion", "chandelier", "trampoline", "kaleidoscope", "escalator"]
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(pos_items):
+        q = str(item.get("query", "")).strip()
+        new_q = q
+        replaced = 0
+        for src, dst in _HARD_NEG_ENTITY_SWAPS:
+            pat = re.compile(rf"\b{re.escape(src)}\b", flags=re.IGNORECASE)
+            if pat.search(new_q):
+                new_q = pat.sub(dst, new_q)
+                replaced += 1
+                if replaced >= 2:
+                    break
+        if new_q == q:
+            words = q.split()
+            if len(words) >= 4:
+                rep_idx = max(1, min(len(words) - 2, len(words) // 2))
+                w_old = words[rep_idx]
+                trailing = "." if w_old.endswith(".") else ("," if w_old.endswith(",") else "")
+                words[rep_idx] = f"{fallback_pool[(idx + rng.randrange(len(fallback_pool))) % len(fallback_pool)]}{trailing}"
+                new_q = " ".join(words)
+            else:
+                new_q = f"{fallback_pool[idx % len(fallback_pool)]} {q}"
+        out.append({
+            "id": f"hn_{item.get('id', idx)}",
+            "parent_query_id": str(item.get("id", idx)),
+            "split": "hard_negative_matched",
+            "query": new_q,
+        })
+    return out
+
+
+def compute_length_punctuation_baselines(
+    pos_queries: Sequence[str],
+    neg_queries: Sequence[str],
+) -> dict[str, float]:
+    """Compute naive surface-feature baselines (word count & punctuation count) to expose dataset leakage."""
+    y = np.array([1.0] * len(pos_queries) + [0.0] * len(neg_queries), dtype=np.float64)
+    all_q = list(pos_queries) + list(neg_queries)
+    wc = np.array([float(len(q.split())) for q in all_q], dtype=np.float64)
+    pc = np.array([float(q.count(".")) for q in all_q], dtype=np.float64)
+    punct = np.array([float(sum(q.count(c) for c in ".,;!?")) for q in all_q], dtype=np.float64)
+    return {
+        "word_count_auroc": round(_auroc(y, wc), 5),
+        "period_count_auroc": round(_auroc(y, pc), 5),
+        "total_punct_auroc": round(_auroc(y, punct), 5),
+    }
+
+
+def _recs_to_feature_matrix(recs: Sequence[Mapping[str, Any]]) -> np.ndarray:
+    if not recs:
+        return np.zeros((0, 5), dtype=np.float64)
+    return np.array(
+        [[r["raw_top1"], r["raw_z"], r["margin"], r["energy"], -r["mean_unc"]] for r in recs],
+        dtype=np.float64,
+    )
+
+
+def evaluate_grouped_oof_with_hard_negatives(
+    ans_recs: Sequence[Mapping[str, Any]],
+    vis_na_recs: Sequence[Mapping[str, Any]],
+    hn_recs: Sequence[Mapping[str, Any]],
+    *,
+    n_folds: int = 5,
+    seed: int = SEED,
+) -> dict[str, Any]:
+    """Grouped K-fold OOF evaluation where each original query and its matched hard negative share a fold.
+
+    Fits each fold's standardized Platt calibrator strictly on `(ans_tr, vis_na_tr)` (`fold != f`)
+    and scores `(ans_va, hn_va)` (`fold == f`), guaranteeing zero reuse of fitted positives.
+    """
+    ans_id_to_group: dict[str, str] = {}
+    for r in ans_recs:
+        rid = str(r["id"])
+        ans_id_to_group[rid] = str(r.get("source_group_id") or rid)
+
+    def _group_of_vis_na(r: Mapping[str, Any]) -> str:
+        return f"na_grp::{r.get('source_group_id') or r['id']}"
+
+    def _group_of_hn(r: Mapping[str, Any]) -> str:
+        pid = str(r.get("parent_query_id") or "")
+        if not pid:
+            rid = str(r["id"])
+            pid = rid[3:] if rid.startswith("hn_") else rid
+        return ans_id_to_group.get(pid, pid)
+
+    pos_groups = sorted(set(ans_id_to_group.values()))
+    na_groups = sorted({_group_of_vis_na(r) for r in vis_na_recs})
+    rng = np.random.default_rng(seed)
+    rng.shuffle(pos_groups)
+    rng.shuffle(na_groups)
+
+    eff_folds = max(2, min(int(n_folds), max(2, len(pos_groups))))
+    group_to_fold: dict[str, int] = {}
+    for idx_g, g in enumerate(pos_groups):
+        group_to_fold[g] = idx_g % eff_folds
+    for idx_g, g in enumerate(na_groups):
+        group_to_fold[g] = idx_g % eff_folds
+    for r in hn_recs:
+        g_hn = _group_of_hn(r)
+        if g_hn not in group_to_fold:
+            group_to_fold[g_hn] = abs(hash(g_hn)) % eff_folds
+
+    matched_checks = []
+    for r in hn_recs:
+        pid = str(r.get("parent_query_id") or "")
+        if not pid:
+            rid = str(r["id"])
+            pid = rid[3:] if rid.startswith("hn_") else rid
+        if pid in ans_id_to_group:
+            matched_checks.append(group_to_fold[_group_of_hn(r)] == group_to_fold[ans_id_to_group[pid]])
+    same_fold_rate = float(np.mean(matched_checks)) if matched_checks else 1.0
+
+    oof_recs: list[Mapping[str, Any]] = []
+    oof_scores_list: list[float] = []
+    fold_diagnostics: list[dict[str, int]] = []
+    max_group_overlap = 0
+
+    for f in range(eff_folds):
+        tr_pos = [r for r in ans_recs if group_to_fold[ans_id_to_group[str(r["id"])]] != f]
+        tr_na = [r for r in vis_na_recs if group_to_fold[_group_of_vis_na(r)] != f]
+        tr_recs = tr_pos + tr_na
+
+        va_pos = [r for r in ans_recs if group_to_fold[ans_id_to_group[str(r["id"])]] == f]
+        va_hn = [r for r in hn_recs if group_to_fold[_group_of_hn(r)] == f]
+        va_recs = va_pos + va_hn
+
+        tr_groups = {ans_id_to_group[str(r["id"])] for r in tr_pos} | {_group_of_vis_na(r) for r in tr_na}
+        va_groups = {ans_id_to_group[str(r["id"])] for r in va_pos} | {_group_of_hn(r) for r in va_hn}
+        grp_overlap = len(tr_groups & va_groups)
+        max_group_overlap = max(max_group_overlap, grp_overlap)
+        val_pos_in_train = len({str(r["id"]) for r in tr_pos} & {str(r["id"]) for r in va_pos})
+        assert grp_overlap == 0 and val_pos_in_train == 0, "Leakage detected between train and OOF validation fold"
+
+        X_tr = _recs_to_feature_matrix(tr_recs)
+        y_tr = np.array([int(r["answerable"]) for r in tr_recs], dtype=np.float64)
+        mu_f, sd_f, w_f, b_f = _fit_logistic_standardized(X_tr, y_tr, l2=2.0)
+        cal_fold = {
+            "schema": "phase8_standardized_platt",
+            "name": f"phase8_platt_std_unc_oof_f{f}",
+            "version": "2026.12.15",
+            "feature_names": ["raw_top1", "raw_z", "margin", "energy", "neg_mean_unc"],
+            "mean": mu_f.tolist(),
+            "std": sd_f.tolist(),
+            "weights": w_f.tolist(),
+            "intercept": float(b_f),
+            "unknown_thresh": 0.50,
+        }
+        for r in va_recs:
+            sc = float(
+                score_evidence_calibrator(
+                    cal_fold,
+                    {
+                        "raw_top1": float(r["raw_top1"]),
+                        "raw_z": float(r["raw_z"]),
+                        "margin": float(r["margin"]),
+                        "energy": float(r["energy"]),
+                        "neg_mean_unc": -float(r["mean_unc"]),
+                    },
+                )
+                or 0.0
+            )
+            oof_recs.append(r)
+            oof_scores_list.append(sc)
+        fold_diagnostics.append(
+            {
+                "fold": f,
+                "train_pos": len(tr_pos),
+                "train_vis_na": len(tr_na),
+                "val_pos": len(va_pos),
+                "val_hard_neg": len(va_hn),
+                "train_val_group_overlap": grp_overlap,
+                "val_pos_in_train": val_pos_in_train,
+            }
+        )
+
+    X_oof = _recs_to_feature_matrix(oof_recs)
+    y_oof = np.array([int(r["answerable"]) for r in oof_recs], dtype=np.float64)
+    oof_scores = np.array(oof_scores_list, dtype=np.float64)
+    return {
+        "evaluation_protocol": "grouped_oof_zero_positive_reuse",
+        "used_fitted_positives_in_eval": False,
+        "n_folds": eff_folds,
+        "n_pos": len(ans_recs),
+        "n_hard_neg": len(hn_recs),
+        "max_train_val_group_overlap": max_group_overlap,
+        "matched_pair_same_fold_rate": round(same_fold_rate, 4),
+        "fold_diagnostics": fold_diagnostics,
+        "surface_baselines": compute_length_punctuation_baselines(
+            [str(r["query"]) for r in ans_recs],
+            [str(r["query"]) for r in hn_recs],
+        ),
+        "raw_top1_auroc": round(_auroc(y_oof, X_oof[:, 0]), 4),
+        "standardized_platt_unc_eval": _eval_calibrator_scores(
+            y_oof, oof_scores, "Platt chuẩn hóa Z OOF theo nhóm (Matched Hard Negatives)"
+        ),
+    }
 
 
 def _eval_calibrator_scores(y: np.ndarray, probs: np.ndarray, name: str) -> dict[str, Any]:
@@ -286,7 +523,13 @@ def _eval_calibrator_scores(y: np.ndarray, probs: np.ndarray, name: str) -> dict
 
 
 def main() -> None:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser(description="Phase 8 Evidence Reliability & Hard-Negative Evaluation.")
+    parser.add_argument("--out-dir", type=Path, default=OUT_DIR)
+    parser.add_argument("--device", default="cuda")
+    args = parser.parse_args()
+    out_dir = args.out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    is_custom_out = out_dir.resolve() != OUT_DIR.resolve()
     p2_cal = _load_calibrator(PHASE2_MODELS_DIR)
     u_est = EventUncertaintyEstimator(
         mode="learned_lgbm_calibrated",
@@ -315,7 +558,7 @@ def main() -> None:
         with UnifiedMultimodalSearchPipeline(
             db_path=resolve_env_db_path(),
             faiss_path=resolve_env_faiss_path(),
-            device="cuda",
+            device=args.device,
             text_encoder_device="cpu",
             use_disk_cache=False,
             rules_only=True,
@@ -391,7 +634,12 @@ def main() -> None:
 
     results = {
         "seed": SEED,
+        "track": "api_evidence_reliability_auxiliary_track",
         "dataset": {"tune_answerable_n": len(ans_recs), "no_answer_total_n": len(na_recs), "no_answer_literal_n": len(lit_na), "no_answer_visual_ood_n": int(np.sum(y_all == 0))},
+        "surface_baselines_ov320": compute_length_punctuation_baselines(
+            [r["query"] for r in vis_recs if r["answerable"] == 1],
+            [r["query"] for r in vis_recs if r["answerable"] == 0],
+        ),
         "stage1_literal_gate": {"total_literal_no_answer": len(lit_na), "exact_missing_detected": lit_na_caught, "recall": round(lit_na_caught / max(1, len(lit_na)), 4)},
         "stage2_oof_visual_ood_methods": {
             "raw_top1_minmax": _eval_calibrator_scores(y_all, oof_raw, "Điểm cosine thô ban đầu (Baseline)"),
@@ -402,7 +650,72 @@ def main() -> None:
         },
         "historical_phase6_reference": {"raw_top1_auroc": 0.8411, "unstandardized_calibrated_auroc": 0.7146, "false_abstention_cal": 0.4833},
     }
-    (OUT_DIR / "evidence_reliability.json").write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+    # Fit canonical full calibrator artifact for exact API parity (Phase 8 standardized Platt)
+    mu_full, sd_full, w_full, b_full = _fit_logistic_standardized(X_all, y_all, l2=2.0)
+    cal_artifact = {
+        "schema": "phase8_standardized_platt",
+        "name": "phase8_platt_std_unc",
+        "version": "2026.12.14",
+        "feature_names": ["raw_top1", "raw_z", "margin", "energy", "neg_mean_unc"],
+        "mean": [round(float(v), 8) for v in mu_full.tolist()],
+        "std": [round(float(v), 8) for v in sd_full.tolist()],
+        "weights": [round(float(v), 8) for v in w_full.tolist()],
+        "intercept": round(float(b_full), 8),
+        "unknown_thresh": 0.50,
+    }
+    (out_dir / "evidence_calibrator.json").write_text(json.dumps(cal_artifact, indent=2), encoding="utf-8")
+    # Parity check on sample 0
+    if len(vis_recs) > 0:
+        sample_f = {
+            "raw_top1": vis_recs[0]["raw_top1"],
+            "raw_z": vis_recs[0]["raw_z"],
+            "margin": vis_recs[0]["margin"],
+            "energy": vis_recs[0]["energy"],
+            "neg_mean_unc": -vis_recs[0]["mean_unc"],
+        }
+        expected_p = float(_sigmoid(((X_all[0] - mu_full) / sd_full) @ w_full + b_full))
+        served_p = float(score_evidence_calibrator(cal_artifact, sample_f) or 0.0)
+        results["calibrator_parity_check"] = {
+            "offline_score": round(expected_p, 4),
+            "serving_score": round(served_p, 4),
+            "abs_diff": round(abs(expected_p - served_p), 6),
+        }
+
+    # Matched hard-negative track (prevents word/period-count shortcut)
+    hn_items = build_matched_hard_negatives(ans_items, seed=SEED)
+    with UnifiedMultimodalSearchPipeline(
+        db_path=resolve_env_db_path(),
+        faiss_path=resolve_env_faiss_path(),
+        device=args.device,
+        text_encoder_device="cpu",
+        use_disk_cache=False,
+        rules_only=True,
+        vlm_rerank_enabled=False,
+        enable_grounder_v2=True,
+        grounder_v2_grid_m=128,
+        grounder_v2_dir=GROUNDER_DIR,
+        span2d_mode="off",
+        multibackbone_features_dir=ROOT / "features/tune",
+        multibackbone_dense128_dir=ROOT / "features/tune_dense128",
+        lean_vpg_cascade=True,
+        coarse_to_fine_top_k=5,
+        online_mb_text_encoder=encoder,
+        translator=translator,
+        selective_reloc_config=reloc_cfg,
+    ) as pipe_hn:
+        hn_recs = _extract_records(hn_items, is_answerable=0, pipe=pipe_hn, u_est=u_est)
+    vis_na_recs = [r for r in vis_recs if int(r["answerable"]) == 0]
+    results["api_hard_negative_track"] = evaluate_grouped_oof_with_hard_negatives(
+        ans_recs,
+        vis_na_recs,
+        hn_recs,
+        n_folds=5,
+        seed=SEED,
+    )
+    (out_dir / "evidence_reliability.json").write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+    if is_custom_out:
+        print(f"[phase8] Saved {out_dir / 'evidence_reliability.json'}", flush=True)
+        return
 
     md = [
         "# Kết quả Hiệu chuẩn Độ tin cậy Bằng chứng & Từ chối Truy vấn Không đáp án (Phase 8)\n",

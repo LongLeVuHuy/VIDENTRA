@@ -92,7 +92,7 @@ _CONSEC_REPEAT_RE = re.compile(r"\b([A-Za-z]+)(?:\s+\1\b)+", flags=re.IGNORECASE
 _TRANS_QUOTED_RE = re.compile(r'("[^"\n]+"|“[^”\n]+”|„[^“”\n]+“|«[^»\n]+»|(?<!\w)\'[^\'\n]+\'(?!\w))')
 _REL_CONNECTOR_MAP: dict[str, str] = {
     "before": ", then ",
-    "after": ", then ",
+    "after": ", after ",
     "simultaneous": ", while ",
     "unknown": "; ",
 }
@@ -118,15 +118,21 @@ def _mask_literals_for_translation(text: str) -> tuple[str, dict[str, str]]:
 
 
 def _unmask_literals_from_translation(text: str, mapping: dict[str, str]) -> str:
-    """Restore masked quoted literals verbatim from quoted/unquoted numeric sentinels."""
+    """Restore masked quoted literals verbatim from quoted/unquoted numeric sentinels without stray quotes."""
     if not mapping or not text:
         return text
     out = text
     for num_code, literal in mapping.items():
-        # Match sentinel even if translator kept/dropped quotes around the numeric token
-        q_pat = re.compile(rf'["\'“«]?\s*(?<!\d){re.escape(num_code)}(?!\d)\s*["\'”»]?')
+        # Match sentinel including optional doubled quotes and American-style trailing punctuation inside quotes
+        q_pat = re.compile(
+            rf'(?:["\'“”‘’«»]\s*)*(?<!\d){re.escape(num_code)}(?!\d)(?P<punct>\s*[.,;!?])?(?:\s*["\'“”‘’«»])*'
+        )
         if q_pat.search(out):
-            out = q_pat.sub(lambda _m, lit=literal: f" {lit} ", out)
+            def _restore(m: re.Match[str], lit: str = literal) -> str:
+                punct = (m.group("punct") or "").strip()
+                return f" {lit}{punct} "
+
+            out = q_pat.sub(_restore, out)
             out = re.sub(r"\s+", " ", out).strip()
             out = re.sub(r"\s+([.,;!?])", r"\1", out)
     return out
@@ -462,7 +468,9 @@ class VietnameseToEnglishTranslator:
         rels: list[str] = []
         for ec in chain:
             c_raw = str(ec.text or "").strip()
-            t_c = str(translate_clause_fn(c_raw) or "").strip().rstrip(".,;!? ").strip()
+            t_c = str(translate_clause_fn(c_raw) or "").strip()
+            # Strip trailing punctuation outside or just inside a closing quote (e.g., `"99100."` -> `"99100"`)
+            t_c = re.sub(r'([.,;!?]+)(?=["\'”»]?\s*$)', "", t_c).rstrip(".,;!? ").strip()
             if not t_c:
                 t_c = c_raw.rstrip(".,;!? ").strip()
             if len(t_c.split()) == 1 and t_c.isalpha():

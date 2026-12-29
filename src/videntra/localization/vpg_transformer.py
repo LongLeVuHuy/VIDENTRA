@@ -975,30 +975,66 @@ def compute_strict_disjoint_order_loss(
     *,
     rel_ids: torch.Tensor | None = None,
     margin: float = 0.0,
+    tolerance_sec: float = 1e-6,
+    duration_sec: torch.Tensor | float | None = None,
 ) -> torch.Tensor:
-    """Penalize `pred[k-1].end > pred[k].start` strictly when GT is disjoint and relation is non-simultaneous."""
+    """Penalize chronological overlap when GT is strictly disjoint (matching multievent_evaluator tolerance).
+
+    `RELATION_TO_ID`: 0=`start`, 1=`before` (e_{k-1} before e_k), 2=`after` (e_k before e_{k-1}),
+    3=`simultaneous` (concurrent allowed), -1=`unknown` (not constrained).
+    """
     k_ev = int(pred_spans.shape[1])
     if k_ev < 2:
         return pred_spans.new_zeros(())
 
+    ps_prev = pred_spans[:, :-1, 0]
     pe_prev = pred_spans[:, :-1, 1]
     ps_curr = pred_spans[:, 1:, 0]
+    pe_curr = pred_spans[:, 1:, 1]
+    gs_prev = gt_spans[:, :-1, 0]
     ge_prev = gt_spans[:, :-1, 1]
     gs_curr = gt_spans[:, 1:, 0]
+    ge_curr = gt_spans[:, 1:, 1]
 
-    disjoint_gt = (ge_prev <= gs_curr + 0.01) & (gs_curr >= ge_prev - 0.01)
-    if rel_ids is not None:
-        # rel_id == 2 represents simultaneous; 3 represents after; keep 0/1 sequential disjoint
-        non_sim = (rel_ids[:, 1:] != 2) & (rel_ids[:, 1:] != 3)
-        valid_mask = disjoint_gt & non_sim
+    if duration_sec is None:
+        tol_norm: torch.Tensor | float = float(max(0.0, tolerance_sec))
+    elif isinstance(duration_sec, torch.Tensor):
+        dur_t = torch.clamp(duration_sec.to(device=pred_spans.device, dtype=pred_spans.dtype), min=1e-3)
+        while dur_t.ndim < gs_prev.ndim:
+            dur_t = dur_t.unsqueeze(-1)
+        tol_norm = float(max(0.0, tolerance_sec)) / dur_t
     else:
-        valid_mask = disjoint_gt
+        tol_norm = float(max(0.0, tolerance_sec)) / max(1e-3, float(duration_sec))
 
-    overlap = F.relu(pe_prev - ps_curr + float(margin))
+    # Match multievent_evaluator._extract_gt_strict_order_pairs tolerance & start/end ordering
+    disjoint_fwd = (ge_prev <= gs_curr + tol_norm) & (
+        (gs_prev < gs_curr - tol_norm) | (ge_prev < ge_curr - tol_norm)
+    )
+    disjoint_rev = (ge_curr <= gs_prev + tol_norm) & (
+        (gs_curr < gs_prev - tol_norm) | (ge_curr < ge_prev - tol_norm)
+    )
+
+    if rel_ids is not None:
+        r_next = rel_ids[:, 1:]
+        # 0 (`start`) / 1 (`before`): forward disjoint order; 2 (`after`): reverse disjoint order;
+        # 3 (`simultaneous`) and -1 (`unknown`): unconstrained
+        fwd_mask = disjoint_fwd & ((r_next == 0) | (r_next == 1))
+        rev_mask = disjoint_rev & (r_next == 2)
+    else:
+        fwd_mask = disjoint_fwd
+        rev_mask = torch.zeros_like(disjoint_fwd, dtype=torch.bool)
+
+    allowed_fwd = torch.clamp(ge_prev - gs_curr, min=0.0)
+    allowed_rev = torch.clamp(ge_curr - gs_prev, min=0.0)
+    ov_fwd = F.relu((pe_prev - ps_curr) - allowed_fwd + float(margin))
+    ov_rev = F.relu((pe_curr - ps_prev) - allowed_rev + float(margin))
+
+    valid_mask = fwd_mask | rev_mask
     denom = valid_mask.float().sum()
     if float(denom.item()) < 0.5:
         return pred_spans.new_zeros(())
-    return (overlap * valid_mask.float()).sum() / denom
+    total_ov = ov_fwd * fwd_mask.float() + ov_rev * rev_mask.float()
+    return total_ov.sum() / denom
 
 
 def compute_boundary_focal_distribution_loss(

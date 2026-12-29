@@ -1,0 +1,66 @@
+{
+  "schema_version": "1.0.0",
+  "track_id": "track1_vprg_activitynet_val2",
+  "locked_date": "2026-12-14",
+  "benchmark_name": "ActivityNet Captions VPRG (DMR-JRG Protocol)",
+  "dataset": {
+    "name": "ActivityNet Captions",
+    "eval_split": "val_2",
+    "annotation_path": "data/datasets/activitynet/annotations/val_2.json",
+    "annotation_sha256": "08fe56568bc92dd02a6150fe1094457a5f2ac72975b8778a922bc9a65aa7f0e9",
+    "expected_videos": 4885,
+    "expected_paragraphs": 4885,
+    "expected_sentences": 17031,
+    "allowed_train_splits": ["train_clean", "train_clean_ext"],
+    "allowed_dev_split": "tune",
+    "sealed_internal_splits_overlap_with_val2": {
+      "test": 199,
+      "fresh_test": 199,
+      "rule": "STRICT_SINGLE_EVAL_ONLY_NO_TUNING_OR_ERROR_ANALYSIS_ON_VAL2"
+    },
+    "zero_leakage_verified_train_overlap_with_val2": 0
+  },
+  "upstream_reference": {
+    "paper": "Wang et al., Dual-Task Mutual Reinforcing Embedded Joint Video Paragraph Retrieval and Grounding, IEEE TMM 2025 / arXiv:2411.17481v1",
+    "repo_url": "https://github.com/X7J92/DMR-JRG",
+    "commit_sha": "b9223edd329ca3e9123d344c8061ab09efb23194",
+    "published_targets_percent": {
+      "R@10_IoU0.3": 16.19,
+      "R@100_IoU0.3": 55.54,
+      "R@10_IoU0.5": 14.05,
+      "R@100_IoU0.5": 48.04,
+      "R@10_IoU0.7": 8.65,
+      "R@100_IoU0.7": 29.22
+    },
+    "upstream_regime": {
+      "supervision": "weakly_supervised",
+      "features": "C3D_500d + Word2Vec_300d_BiLSTM",
+      "repo_audit_discrepancies": [
+        "acnet.yaml sets TEST.RECALL=10 (top-10 proposals/sentence after NMS 0.5)",
+        "dense_train.py L438 computes video@text.T (V2T) instead of T2V",
+        "dense_train.py L440 references undefined sims_g; best_test.py missing"
+      ]
+    }
+  },
+  "evaluation_contract": {
+    "primary_mode": "strict_1p_t2v",
+    "ranking_direction": "text_paragraph_to_video",
+    "denominator": "total_sentences (17031)",
+    "video_rank_expansion": "all sentences in paragraph i inherit paragraph_i video rank",
+    "proposals_per_sentence_per_video": 1,
+    "iou_comparison_operator": "strict_greater_than (>)",
+    "iou_thresholds": [0.3, 0.5, 0.7],
+    "recall_cutoffs": [1, 5, 10, 100],
+    "reported_official_cutoffs": [10, 100],
+    "primary_development_metric": "R@10_IoU0.5",
+    "tie_breaking": "deterministic_lexicographic_video_id_ascending",
+    "timestamp_source": "decoded_pts_times_time_base_only_no_fps_multiplication",
+    "win_criterion": "beat_all_6_columns_and_declare_supervision_feature_tier_explicitly"
+  },
+  "statistical_protocol": {
+    "paired_bootstrap_resamples": 10000,
+    "resample_unit": "video_id (source_group_id)",
+    "confidence_level": 0.95,
+    "mandatory_sanity_checks": ["id_row_permutation_invariance", "random_query_baseline", "golden_edge_cases"]
+  }
+}

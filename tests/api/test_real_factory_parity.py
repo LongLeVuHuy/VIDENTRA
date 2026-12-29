@@ -45,7 +45,11 @@ def _seed_synthetic_corpus_dir(tmp_path: Path) -> tuple[Path, Path, Path]:
     return db, idx_p, model_dir
 
 
-def test_cli_search_and_serve_parsers_resolve_identical_factory_config():
+def test_cli_search_and_serve_parsers_resolve_identical_factory_config(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    base = tmp_path / "work/activitynet_videocomp_20261124"
+    (base / "vpg_sota_v4/rl").mkdir(parents=True)
+    (base / "features/tune").mkdir(parents=True)
     parser = build_parser()
     args_search = parser.parse_args([
         "search", "--backend", "unified", "--query", "a man runs", "--rules-only", "--translator", "off",

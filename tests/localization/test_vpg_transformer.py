@@ -1323,8 +1323,8 @@ def test_strict_disjoint_order_loss_and_boundary_focal_loss() -> None:
     assert pred_ov.grad is not None and torch.isfinite(pred_ov.grad).all()
     assert float(pred_ov.grad.abs().sum().item()) > 0.0
 
-    # Simultaneous rel_ids == 2 must NEVER be penalized for overlapping
-    rel_sim = torch.tensor([[0, 2, 0]], dtype=torch.long)
+    # Simultaneous rel_ids == 3 must NEVER be penalized for overlapping
+    rel_sim = torch.tensor([[0, 3, 0]], dtype=torch.long)
     gt_sim = torch.tensor([[[0.10, 0.50], [0.20, 0.60], [0.65, 0.90]]], dtype=torch.float32)
     pred_sim_ov = torch.tensor([[[0.10, 0.45], [0.25, 0.60], [0.65, 0.90]]], dtype=torch.float32)
     assert pytest.approx(float(compute_strict_disjoint_order_loss(pred_sim_ov, gt_sim, rel_ids=rel_sim).item()), abs=1e-6) == 0.0

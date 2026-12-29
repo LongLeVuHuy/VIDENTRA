@@ -1,9 +1,10 @@
 """Lexical evidence lookup and schema-safe SQLite interval evidence collection."""
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 from videntra.evidence.normalize import contains_text_phrase
 from videntra.indexing.text_store import ALL_STOPWORDS, GENERIC_VISUAL_WORDS
@@ -310,16 +311,31 @@ def verify_literal_evidence(
     start_ms: float | None = None,
     end_ms: float | None = None,
     modality: str = "ocr_or_asr",
+    literal_specs: Sequence[Mapping[str, Any]] | None = None,
     scope_tolerance_ms: float = 1500.0,
     moment_evidence: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
     expected_speaker: str | None = None,
 ) -> dict[str, Any]:
-    """Verify exact normalized literal phrases on `video_id`, `modality`, and temporal scope."""
+    """Verify exact normalized literal phrases on `video_id`, per-literal `modality`, and temporal scope."""
     lits = [str(x).strip() for x in required_literals if str(x).strip()]
     mod = str(modality or "ocr_or_asr").strip().lower()
     if mod not in ("ocr", "asr", "ocr_or_asr"):
         mod = "ocr_or_asr"
-    if not lits or not video_id:
+    spec_pairs: list[tuple[str, str]] = []
+    if literal_specs:
+        for sp in literal_specs:
+            lit_s = str(sp.get("literal") or "").strip()
+            if not lit_s:
+                continue
+            m_s = str(sp.get("modality") or mod).strip().lower()
+            if m_s not in ("ocr", "asr", "ocr_or_asr"):
+                m_s = mod
+            spec_pairs.append((lit_s, m_s))
+    else:
+        spec_pairs = [(lit, mod) for lit in lits]
+    if not lits and spec_pairs:
+        lits = [lit for lit, _ in spec_pairs]
+    if not spec_pairs or not video_id:
         return {
             "required_literals": lits,
             "modality": mod,
@@ -327,15 +343,28 @@ def verify_literal_evidence(
             "matched_in_video": False,
             "matched_in_scope": False,
             "speaker_mismatch": False,
+            "speaker_missing": False,
             "missing_literals": lits,
             "matched_records": [],
         }
+
+    need_ocr = any(m in ("ocr", "ocr_or_asr") for _, m in spec_pairs)
+    need_asr = any(m in ("asr", "ocr_or_asr") for _, m in spec_pairs)
+
+    def _finite_float_or_none(val: Any) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            return None
+        return fval if math.isfinite(fval) else None
 
     records: list[dict[str, Any]] = []
     if db_conn is not None:
         try:
             cur = db_conn.cursor()
-            if mod in ("ocr", "ocr_or_asr"):
+            if need_ocr:
                 ocr_cols = table_columns(cur, "OCRObservations")
                 if ocr_cols:
                     sel = ["observation_id", "raw_text", "timestamp_ms"]
@@ -344,7 +373,7 @@ def verify_literal_evidence(
                         sel.append("normalized_text")
                     sql = f"SELECT {', '.join(sel)} FROM OCRObservations WHERE video_id=?"
                     for row in cur.execute(sql, (str(video_id),)):
-                        ts_val = float(row[2]) if row[2] is not None else 0.0
+                        ts_val = _finite_float_or_none(row[2])
                         records.append({
                             "kind": "ocr_observation",
                             "evidence_id": row[0],
@@ -353,7 +382,7 @@ def verify_literal_evidence(
                             "start_ms": ts_val,
                             "end_ms": ts_val,
                         })
-            if mod in ("asr", "ocr_or_asr"):
+            if need_asr:
                 asr_cols = table_columns(cur, "ASRSegments")
                 if asr_cols:
                     sel = ["segment_id", "raw_text", "start_ms", "end_ms"]
@@ -365,8 +394,10 @@ def verify_literal_evidence(
                         sel.append("speaker")
                     sql = f"SELECT {', '.join(sel)} FROM ASRSegments WHERE video_id=?"
                     for row in cur.execute(sql, (str(video_id),)):
-                        s_val = float(row[2]) if row[2] is not None else 0.0
-                        e_val = float(row[3]) if row[3] is not None else s_val
+                        s_val = _finite_float_or_none(row[2])
+                        e_val = _finite_float_or_none(row[3])
+                        if e_val is None and s_val is not None:
+                            e_val = s_val
                         idx_next = 4
                         norm_val = ""
                         if has_norm:
@@ -388,9 +419,15 @@ def verify_literal_evidence(
     for item in moment_evidence or ():
         if not isinstance(item, dict):
             continue
+        item_vid = item.get("video_id")
+        if item_vid is not None and str(item_vid).strip() and str(item_vid).strip() != str(video_id):
+            continue
         k_str = str(item.get("kind", "")).lower()
-        if k_str == "ocr_observation" and mod in ("ocr", "ocr_or_asr"):
-            ts_val = float(item.get("timestamp_ms", float(item.get("timestamp_seconds", 0.0)) * 1000.0))
+        if k_str == "ocr_observation" and need_ocr:
+            ts_val = _finite_float_or_none(item.get("timestamp_ms"))
+            if ts_val is None:
+                ts_sec = _finite_float_or_none(item.get("timestamp_seconds"))
+                ts_val = ts_sec * 1000.0 if ts_sec is not None else None
             records.append({
                 "kind": "ocr_observation",
                 "evidence_id": item.get("evidence_id"),
@@ -399,14 +436,21 @@ def verify_literal_evidence(
                 "start_ms": ts_val,
                 "end_ms": ts_val,
             })
-        elif k_str == "asr_segment" and mod in ("asr", "ocr_or_asr"):
-            s_val = float(item.get("start_ms", float(item.get("start_seconds", 0.0)) * 1000.0))
-            e_val = float(item.get("end_ms", float(item.get("end_seconds", s_val / 1000.0)) * 1000.0))
+        elif k_str == "asr_segment" and need_asr:
+            s_val = _finite_float_or_none(item.get("start_ms"))
+            if s_val is None:
+                s_sec = _finite_float_or_none(item.get("start_seconds"))
+                s_val = s_sec * 1000.0 if s_sec is not None else None
+            e_val = _finite_float_or_none(item.get("end_ms"))
+            if e_val is None:
+                e_sec = _finite_float_or_none(item.get("end_seconds"))
+                e_val = e_sec * 1000.0 if e_sec is not None else s_val
             records.append({
                 "kind": "asr_segment",
                 "evidence_id": item.get("evidence_id"),
                 "raw_text": str(item.get("text") or item.get("raw_text") or ""),
                 "normalized_text": str(item.get("normalized_text") or ""),
+                "speaker": str(item.get("speaker") or ""),
                 "start_ms": s_val,
                 "end_ms": e_val,
             })
@@ -422,15 +466,31 @@ def verify_literal_evidence(
 
     exp_spk = str(expected_speaker or "").strip().casefold()
     speaker_mismatch = False
-    for lit in lits:
+    speaker_missing = False
+    for lit, lit_mod in spec_pairs:
         lit_video_hits: list[dict[str, Any]] = []
         lit_scope_hits: list[dict[str, Any]] = []
         for rec in records:
+            if lit_mod == "ocr" and rec["kind"] != "ocr_observation":
+                continue
+            if lit_mod == "asr" and rec["kind"] != "asr_segment":
+                continue
             if contains_text_phrase(rec["raw_text"], lit) or (
                 rec["normalized_text"] and contains_text_phrase(rec["normalized_text"], lit)
             ):
                 lit_video_hits.append(rec)
-                if not has_scope or (rec["end_ms"] >= lo_ms and rec["start_ms"] <= hi_ms):
+                r_s = rec.get("start_ms")
+                r_e = rec.get("end_ms")
+                if not has_scope:
+                    lit_scope_hits.append(rec)
+                elif (
+                    r_s is not None
+                    and r_e is not None
+                    and math.isfinite(float(r_s))
+                    and math.isfinite(float(r_e))
+                    and float(r_e) >= float(lo_ms)
+                    and float(r_s) <= float(hi_ms)
+                ):
                     lit_scope_hits.append(rec)
         if not lit_video_hits:
             all_in_video = False
@@ -443,15 +503,19 @@ def verify_literal_evidence(
             if exp_spk:
                 spk_matched = [r for r in lit_scope_hits if str(r.get("speaker", "")).strip().casefold() == exp_spk]
                 spk_known = [r for r in lit_scope_hits if str(r.get("speaker", "")).strip()]
-                if spk_known and not spk_matched:
-                    speaker_mismatch = True
+                if not spk_matched:
+                    if spk_known:
+                        speaker_mismatch = True
+                    else:
+                        speaker_missing = True
                     missing.append(lit)
                     continue
-                best_rec = spk_matched[0] if spk_matched else lit_scope_hits[0]
+                best_rec = spk_matched[0]
             else:
                 best_rec = lit_scope_hits[0]
             matched_records.append({
                 "literal": lit,
+                "modality": lit_mod,
                 "kind": best_rec["kind"],
                 "evidence_id": best_rec.get("evidence_id"),
                 "start_ms": best_rec["start_ms"],
@@ -462,10 +526,14 @@ def verify_literal_evidence(
     return {
         "required_literals": lits,
         "modality": mod,
-        "verified_all": bool(all_in_video and all_in_scope and not missing and not speaker_mismatch),
+        "literal_specs": [{"literal": lit, "modality": m} for lit, m in spec_pairs],
+        "verified_all": bool(
+            all_in_video and all_in_scope and not missing and not speaker_mismatch and not speaker_missing
+        ),
         "matched_in_video": bool(all_in_video),
         "matched_in_scope": bool(all_in_scope),
         "speaker_mismatch": bool(speaker_mismatch),
+        "speaker_missing": bool(speaker_missing),
         "missing_literals": missing,
         "matched_records": matched_records,
     }

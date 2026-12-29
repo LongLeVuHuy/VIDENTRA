@@ -6,7 +6,7 @@
 #   1) pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
 #   2) pip install -r requirements.txt
 #   3) pip install --no-build-isolation --no-deps -e .
-# Note: Dark Slate Web Workstation (`IBM Plex Sans`, `JetBrains Mono`, SVG/HTML5) and
+# Note: Minimalist White VBS Web Workstation (`IBM Plex Sans`, `JetBrains Mono`, SVG/HTML5) and
 # Lean 3-Stage VPG Cascade run with the pinned FastAPI/Uvicorn/PyTorch/NumPy stack below;
 # no extra server UI/frontend build tools (Node/npm) or external Python deps required.
 #
@@ -63,6 +63,9 @@ pydantic==2.14.3
 
 # --- Testing, Profiling & Verification ---
 pytest==8.4.2
+lmdb==3.0.0
+msgpack==1.2.4
+msgpack-numpy==0.4.8
 psutil==7.2.2
 
 # --- Kaggle / Modal GPU Orchestration & Multi-Backbone Extraction ---

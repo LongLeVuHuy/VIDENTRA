@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from videntra.localization.span_grounder import (
@@ -86,6 +87,7 @@ def test_grounder_backend_telemetry_and_clean_fallback(tmp_path: Path) -> None:
         lazy_load=True,
         rules_only=True,
         enable_grounder_v2=True,
+        grounder_v2_dir=tmp_path,
         multibackbone_features_dir=None,
     )
     rng = np.random.default_rng(42)
@@ -203,8 +205,15 @@ def test_text_cache_key_isolates_encoder_revision(tmp_path: Path) -> None:
     assert reloaded1.normalize_key("person opens a door", namespace="revA") != reloaded1.normalize_key("person opens a door", namespace="revB")
 
 
-def test_default_grounder_selection_separates_1bb_and_3bb(tmp_path: Path) -> None:
+def test_default_grounder_selection_separates_1bb_and_3bb(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
+
+    monkeypatch.chdir(tmp_path)
+    assert UnifiedMultimodalSearchPipeline(lazy_load=True, rules_only=True).grounder_v2_dir is None
+    for name in ("grounder_v4_3bb_rank", "grounder_v3"):
+        folder = tmp_path / "work" / "activitynet_videocomp_20261124" / name
+        folder.mkdir(parents=True)
+        (folder / "cross_event_span_net.pt").touch()
 
     pipe_local = UnifiedMultimodalSearchPipeline(lazy_load=True, rules_only=True)
     assert pipe_local.grounder_v2_grid_m == 128

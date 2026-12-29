@@ -466,7 +466,7 @@ def _split_forward_tokens(text: str, initial_rel: str) -> list[tuple[str, str]]:
 def split_event_clauses_with_relations(
     query: str,
     *,
-    max_clauses: int = 24,
+    max_clauses: int = 32,
 ) -> tuple[list[EventClause], list[tuple[int, int, str, str]]]:
     """Decompose query into chronological `EventClause` steps and directed `(src, dst, op, span)` edges."""
     raw = query.strip()
@@ -601,7 +601,7 @@ def split_event_clauses_with_relations(
 
 def decompose_query_event_chain(query: str) -> list[EventClause]:
     """Decompose multi-sentence or multi-clause descriptions into ordered `EventClause` steps (>=4 supported)."""
-    chain, _ = split_event_clauses_with_relations(query, max_clauses=24)
+    chain, _ = split_event_clauses_with_relations(query, max_clauses=32)
     return chain
 
 
