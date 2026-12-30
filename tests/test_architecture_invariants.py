@@ -356,6 +356,23 @@ def test_modal_worker_and_app_functions_are_acyclic() -> None:
                     raise AssertionError(f"modal_videntra_worker.py still imports modal_app_functions at line {node.lineno}")
 
 
+def test_pipelines_and_fusion_do_not_accept_full_pipeline_object() -> None:
+    """P9 invariant: stages receive narrow config/deps/callbacks, never full pipeline."""
+    offenders: list[tuple[str, int, str, str]] = []
+    for pkg in ("pipelines", "fusion"):
+        pkg_dir = _SRC_ROOT / pkg
+        for p in sorted(pkg_dir.rglob("*.py")):
+            tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    all_args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+                    for arg in all_args:
+                        ann = ast.unparse(arg.annotation) if arg.annotation is not None else ""
+                        if arg.arg == "pipeline" or "UnifiedMultimodalSearchPipeline" in ann:
+                            offenders.append((str(p.relative_to(_REPO_ROOT)), node.lineno, node.name, f"{arg.arg}: {ann}"))
+    assert offenders == [], f"Stages still coupled to full pipeline object: {offenders}"
+
+
 # ---------------------------------------------------------------------------
 # Unit fixture tests proving AST scanner invariants (P7)
 # ---------------------------------------------------------------------------

@@ -431,3 +431,46 @@ def test_characterization_lazy_768_encoding_invocation_count():
     )
     assert len(out_w["moments"]) == 2
     assert calls_weak["count"] == 1
+
+
+def test_characterization_consecutive_requests_isolate_state():
+    p = _make_char_pipeline()
+    first = p.search_with_metadata(
+        snapshot_id="s_iso_1",
+        query="a man runs",
+        top_k=2,
+        mode="accurate",
+        ranking_mode="diverse_video",
+    )
+    first_vids = [m.video_id for m in first["moments"]]
+    first_diag_q = first["diagnostics"]["original_query"]
+    assert first_vids == ["v0", "v1"]
+    assert first_diag_q == "a man runs"
+
+    second = p.search_with_metadata(
+        snapshot_id="s_iso_2",
+        query="a dog jumps",
+        top_k=1,
+        mode="fast",
+        ranking_mode="diverse_video",
+        filters={"video_ids": ["v2"]},
+    )
+    assert [m.video_id for m in second["moments"]] == ["v2"]
+    assert second["evidence_pool"]["original_query"] == "a dog jumps"
+    assert second["timings"]["t_fts5_ms"] == 0.0
+    assert second["timings"]["t_fusion_ms"] == 0.0
+    # Verify first snapshot's returned dicts were not mutated by second call
+    assert [m.video_id for m in first["moments"]] == first_vids
+    assert first["diagnostics"]["original_query"] == first_diag_q
+
+    third = p.search_with_metadata(
+        snapshot_id="s_iso_3",
+        query="a cat sleeps",
+        top_k=2,
+        mode="accurate",
+        ranking_mode="diverse_video",
+    )
+    assert [m.video_id for m in third["moments"]] == ["v0", "v1"]
+    assert third["diagnostics"]["original_query"] == "a cat sleeps"
+    assert third["snapshot_id"] == "s_iso_3"
+

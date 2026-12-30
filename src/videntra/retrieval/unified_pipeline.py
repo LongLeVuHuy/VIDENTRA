@@ -2343,6 +2343,7 @@ class UnifiedMultimodalSearchPipeline:
                     )
                     vpg_signals[cvid] = (vpg_signals[cvid][0], float(sa_new))
         self._last_selective_reloc_stats = reloc_stats
+        return reloc_stats
 
     def _ensure_hubcal_arrays_for_cache(
         self,
@@ -2795,8 +2796,59 @@ class UnifiedMultimodalSearchPipeline:
         ground_full_top_k: bool | None = None,
     ) -> list[RankedMoment] | None:
         """Delegate lean 3-stage VPG cascade to ``videntra.pipelines.lean_cascade``."""
-        return run_lean_vpg_cascade(
-            self,
+        from videntra.pipelines.context import LeanCascadeConfig, LeanCascadeDeps
+
+        cfg = LeanCascadeConfig(
+            enable_grounder_v2=self.enable_grounder_v2,
+            multibackbone_features_dir=self.multibackbone_features_dir,
+            defer_768_encode_mode=self.defer_768_encode_mode,
+            coarse_to_fine_top_k=self.coarse_to_fine_top_k,
+            c2f_multiscale_fusion=self.c2f_multiscale_fusion,
+            c2f_base_fine_weight=self.c2f_base_fine_weight,
+            c2f_fusion_temp=self.c2f_fusion_temp,
+            c2f_k4_fine_bonus=self.c2f_k4_fine_bonus,
+            fast_reranker_mode=self.fast_reranker_mode,
+            fast_reranker_dir=self.fast_reranker_dir,
+            grounder_vpg_alpha=self.grounder_vpg_alpha,
+            grounder_vpg_rerank_weight=self.grounder_vpg_rerank_weight,
+            grounder_calibrate_overlength=self.grounder_calibrate_overlength,
+            vprg_ground_top_k=self.vprg_ground_top_k,
+            p85_coverage_mode=self.p85_coverage_mode,
+            capture_vpg_signals=self.capture_vpg_signals,
+            capture_reloc_inputs=bool(getattr(self, "_capture_reloc_inputs", False)),
+            selective_reloc_config=self.selective_reloc_config,
+            db_path=self.db_path,
+            original_query=getattr(self, "_last_original_query", query),
+            last_translation_info=self.last_translation_info,
+            vlm_rerank_enabled=bool(self.vlm_reranker is not None and self.vlm_reranker.enabled),
+        )
+        deps = LeanCascadeDeps(
+            db_conn=self.db_conn,
+            aug_index=self.aug_index,
+            keyframe_map=self.keyframe_map,
+            video_durations=self.video_durations,
+            video_keyframes=self.video_keyframes,
+            video_kf_matrix=self.video_kf_matrix,
+            query_decomposer=self.query_decomposer,
+            ensure_mb_store_fn=self._ensure_multibackbone_store,
+            ensure_mb_dense128_store_fn=self._ensure_multibackbone_dense128_store,
+            ensure_mb_packed_and_hubness_fn=self._ensure_mb_packed_and_hubness,
+            ensure_grounder_v2_fn=self._ensure_grounder_v2,
+            ensure_fast_reranker_fn=self._ensure_fast_reranker,
+            resolve_or_encode_mb_clauses_fn=self._resolve_or_encode_mb_clauses,
+            shortlist_3bb_candidates_fn=self._shortlist_3bb_candidates,
+            query_lexical_candidates_fn=self._query_lexical_candidates_for_lean,
+            batch_localize_grounder_v2_fn=self._batch_localize_with_grounder_v2,
+            apply_selective_relocalization_fn=self._apply_selective_relocalization_to_chains,
+            select_matching_frame_data_fn=self._select_matching_frame_data,
+            build_reloc_payload_fn=self._build_reloc_payload_from_frame_data,
+            apply_vlm_reranker_fn=self._apply_vlm_reranker,
+            build_degraded_diagnostics_fn=self._build_degraded_diagnostics,
+            video_passes_filters_fn=self._video_passes_filters,
+        )
+        lean_res = run_lean_vpg_cascade(
+            cfg,
+            deps,
             query=query,
             top_k=top_k,
             ranking_mode=ranking_mode,
@@ -2819,6 +2871,17 @@ class UnifiedMultimodalSearchPipeline:
             lazy_864_fn=lazy_864_fn,
             ground_full_top_k=ground_full_top_k,
         )
+        if lean_res is None:
+            return None
+        self.last_timings = lean_res.timings
+        self.last_diagnostics = lean_res.diagnostics
+        if lean_res.rf_state is not None:
+            self._last_rf_state = lean_res.rf_state
+        if lean_res.captured_reloc_inputs is not None:
+            self._last_captured_reloc_inputs = lean_res.captured_reloc_inputs
+        if lean_res.selective_reloc_stats is not None:
+            self._last_selective_reloc_stats = lean_res.selective_reloc_stats
+        return lean_res.moments
 
     def _localize_with_grounder_v2(
         self,
@@ -4413,13 +4476,27 @@ class UnifiedMultimodalSearchPipeline:
         # =========================================================================
         # Stage 1: Query Analysis & Vector Construction (864d with B5, B6, C1)
         # =========================================================================
+        from videntra.pipelines.context import (
+            FinalizeStageConfig,
+            FinalizeStageDeps,
+            LexicalStageDeps,
+            Stage6CandidateDeps,
+            Stage6RerankDeps,
+            VisualStageCallbacks,
+            VisualStageConfig,
+            VisualStageIndexView,
+        )
+
         qa = analyze_query_stage(
-            self,
+            query_decomposer=self.query_decomposer,
+            extract_event_chain_fn=self._extract_event_chain_from_plan,
+            prepare_fts5_fn=self.prepare_fts5_query_and_tokens,
             original_query=original_query,
             query=query,
             mode=mode,
             ablation_config=ablation_config,
         )
+        self.last_routing_plan = qa.routing_plan
         routing_plan = qa.routing_plan
         active_event_chain = qa.active_event_chain
         temporal_edges = qa.temporal_edges
@@ -4471,8 +4548,12 @@ class UnifiedMultimodalSearchPipeline:
 
         # Fast mode exit: visual vector search only
         if mode == "fast":
-            return execute_fast_search(
-                self,
+            fast_out = execute_fast_search(
+                aug_index=self.aug_index,
+                keyframe_map=self.keyframe_map,
+                video_durations=self.video_durations,
+                search_depth=self.search_depth,
+                video_passes_filters_fn=self._video_passes_filters,
                 original_query=original_query,
                 primary_q_864_mat=primary_q_864_mat,
                 top_k=top_k,
@@ -4482,6 +4563,9 @@ class UnifiedMultimodalSearchPipeline:
                 t_parse_end=t_parse_end,
                 t_encode_end=t_encode_end,
             )
+            self._last_evidence_pool = fast_out.evidence_pool
+            self.last_timings = fast_out.timings
+            return fast_out.moments
 
         lean_fallback_reasons: list[str] = []
         if should_try_lean:
@@ -4520,8 +4604,52 @@ class UnifiedMultimodalSearchPipeline:
         stage2_fallback_reason = lean_fallback_reasons[0] if lean_fallback_reasons else None
 
         # Stages 2 & 2b: Visual FAISS / multi-clause alignment + parallel VideoPrism
+        vis_cfg = VisualStageConfig(
+            search_depth=self.search_depth,
+            enable_grounder_v2=self.enable_grounder_v2,
+            enable_grounder_trace=self.enable_grounder_trace,
+            grounder_v2_top_k_videos=self.grounder_v2_top_k_videos,
+            multibackbone_features_dir=self.multibackbone_features_dir,
+            video_proposal_mode=self.video_proposal_mode,
+            stage2_selection_mode=self.stage2_selection_mode,
+            enable_videoprism=self.enable_videoprism,
+            videoprism_top_n=self.videoprism_top_n,
+        )
+        vis_idx = VisualStageIndexView(
+            aug_index=self.aug_index,
+            index=self.index,
+            augmented_embeddings=self.augmented_embeddings,
+            all_embeddings=self.all_embeddings,
+            coco_idf_map=self.coco_idf_map,
+            keyframe_map=self.keyframe_map,
+            video_keyframes=self.video_keyframes,
+            video_kf_fids=self.video_kf_fids,
+            video_kf_pts=self.video_kf_pts,
+            video_kf_matrix=self.video_kf_matrix,
+            video_durations=self.video_durations,
+            detector_covered_videos=self.detector_covered_videos,
+            keyframe_obj_summary=self.keyframe_obj_summary,
+            keyframe_obj_window=self.keyframe_obj_window,
+            video_objects=self.video_objects,
+            video_obj_pts=self.video_obj_pts,
+            videoprism_retriever=self.videoprism_retriever,
+        )
+        vis_cbs = VisualStageCallbacks(
+            compute_768_and_864_sims_fn=self._compute_768_and_864_sims,
+            build_stage2_valid_mask_fn=self._build_stage2_valid_mask,
+            select_topk_valid_frames_fn=self._select_topk_valid_frames,
+            build_video_level_visual_proposals_fn=self._build_video_level_visual_proposals,
+            deduplicate_burst_visual_hits_fn=self._deduplicate_burst_visual_hits,
+            batch_localize_grounder_v2_fn=self._batch_localize_with_grounder_v2,
+            localize_grounder_v2_fn=self._localize_with_grounder_v2,
+            build_clause_multimodal_curves_fn=self._build_clause_multimodal_curves,
+            video_passes_filters_fn=self._video_passes_filters,
+        )
+        self._active_query_sims = None
         vis_out, video_seq_scores = run_visual_and_videoprism_stage(
-            self,
+            vis_cfg,
+            vis_idx,
+            vis_cbs,
             query=query,
             ablation_config=ablation_config,
             filters=filters,
@@ -4535,10 +4663,25 @@ class UnifiedMultimodalSearchPipeline:
             primary_q_864=primary_q_864,
             primary_q_864_mat=primary_q_864_mat,
         )
+        self._active_query_sims = vis_out.active_query_sims
 
         # Stage 3: Specificity-sorted FTS5 (OCR/ASR), dense E5, and caption recall
+        lex_deps = LexicalStageDeps(
+            db_conn=self.db_conn,
+            e5_text_index=self.e5_text_index,
+            e5_caption_index=self.e5_caption_index,
+            has_vlm_caption_fts=self.has_vlm_caption_fts,
+            is_vlm_caption_dense_enabled_fn=self._is_vlm_caption_dense_enabled,
+            is_vlm_caption_lexical_enabled_fn=self._is_vlm_caption_lexical_enabled,
+            compute_lexical_quality_fn=self._compute_lexical_quality,
+            encode_e5_query_fn=self.encode_e5_query,
+            search_e5_text_index_fn=self._search_e5_text_index,
+            search_e5_caption_index_fn=self._search_e5_caption_index,
+            lookup_true_visual_sim_fn=self.lookup_true_visual_sim,
+            video_passes_filters_fn=self._video_passes_filters,
+        )
         lex_out = run_lexical_stage(
-            self,
+            lex_deps,
             query=query,
             ablation_config=ablation_config,
             filters=filters,
@@ -4555,7 +4698,9 @@ class UnifiedMultimodalSearchPipeline:
 
         # Stage 4: Multimodal temporal clustering & order-invariant RRF
         clustering = cluster_multimodal_candidates(
-            self,
+            videoprism_union_k=self.videoprism_union_k,
+            video_keyframes=self.video_keyframes,
+            lookup_true_visual_sim_fn=self.lookup_true_visual_sim,
             visual_candidates=vis_out.visual_candidates,
             ocr_candidates=lex_out.ocr_candidates,
             asr_candidates=lex_out.asr_candidates,
@@ -4581,8 +4726,30 @@ class UnifiedMultimodalSearchPipeline:
         )
 
         # Stage 6: Candidate feature assembly & multi-signal reranking
+        s6_cand_deps = Stage6CandidateDeps(
+            all_embeddings=self.all_embeddings,
+            all_embeddings_unit_norm=self._all_embeddings_unit_norm,
+            augmented_embeddings=self.augmented_embeddings,
+            temporal_context_768=self.temporal_context_768,
+            spatial_patches=self.spatial_patches,
+            video_keyframes=self.video_keyframes,
+            video_kf_pts=self.video_kf_pts,
+            video_kf_fids_arr=self._video_kf_fids_arr,
+            video_durations=self.video_durations,
+            dedup_video_objects=self._dedup_video_objects,
+            dedup_video_obj_pts=self._dedup_video_obj_pts,
+            detector_covered_videos=self.detector_covered_videos,
+            videoprism_retriever=self.videoprism_retriever,
+            spatial_action_verifier=self.spatial_action_verifier,
+            stage5_seq_blend_weight=self.stage5_seq_blend_weight,
+            is_spatial_patches_enabled_fn=self._is_spatial_patches_enabled,
+            video_passes_filters_fn=self._video_passes_filters,
+            count_spaced_adjacent_pairs_fn=self._count_spaced_adjacent_pairs,
+            video_top2_visual_scores_fn=self._video_top2_visual_scores,
+            score_late_interaction_window_fn=self._score_late_interaction_window,
+        )
         s6_cands = build_stage6_candidates(
-            self,
+            s6_cand_deps,
             query=query,
             ablation_config=ablation_config,
             filters=filters,
@@ -4602,8 +4769,32 @@ class UnifiedMultimodalSearchPipeline:
             primary_q_768=primary_q_768,
             primary_q_864=primary_q_864,
         )
+        s6_rerank_deps = Stage6RerankDeps(
+            enable_videoprism=self.enable_videoprism,
+            videoprism_retriever=self.videoprism_retriever,
+            videoprism_rerank_top_k=self.videoprism_rerank_top_k,
+            videoprism_rerank_weight=self.videoprism_rerank_weight,
+            ltr_ranker=self.ltr_ranker,
+            ltr_blend_weight=self.ltr_blend_weight,
+            skip_ltr_on_multievent=self.skip_ltr_on_multievent,
+            enable_grounder_v2=self.enable_grounder_v2,
+            enable_clip_consensus_boost=self.enable_clip_consensus_boost,
+            enable_clip_branch=self.enable_clip_branch,
+            all_embeddings_unit_norm=self._all_embeddings_unit_norm,
+            temporal_rerank_lambda=self.temporal_rerank_lambda,
+            temporal_rerank_top_k=self.temporal_rerank_top_k,
+            grounder_dp_rerank_weight=self.grounder_dp_rerank_weight,
+            grounder_vpg_rerank_weight=self.grounder_vpg_rerank_weight,
+            grounder_vpg_alpha=self.grounder_vpg_alpha,
+            grounder_vpg_beta=self.grounder_vpg_beta,
+            is_temporal_rerank_enabled_fn=self._is_temporal_rerank_enabled,
+            build_ranked_videos_fn=self._build_ranked_videos,
+            apply_clip_consensus_boost_fn=self._apply_clip_consensus_boost,
+            apply_clip_reserve_stage_fn=self._apply_clip_reserve_stage,
+            apply_temporal_rerank_fn=self._apply_temporal_rerank,
+        )
         s6_rerank = rerank_stage6_candidates(
-            self,
+            s6_rerank_deps,
             query=query,
             top_k=top_k,
             ablation_config=ablation_config,
@@ -4620,11 +4811,64 @@ class UnifiedMultimodalSearchPipeline:
             active_sims_768_all=vis_out.active_sims_768_all,
             primary_q_768=primary_q_768,
         )
+        self._last_clip_score_res = s6_rerank.clip_score_res
         t_fusion_end = time.perf_counter()
 
         # Stage 6 refinement (DP/Soft-NMS/VLM/diagnostics) & Stage 7 diversity output
-        return refine_and_finalize_moments(
-            self,
+        fin_cfg = FinalizeStageConfig(
+            enable_grounder_v2=self.enable_grounder_v2,
+            enable_grounder_trace=self.enable_grounder_trace,
+            grounder_stage6_fallback_top_k=self.grounder_stage6_fallback_top_k,
+            multibackbone_features_dir=self.multibackbone_features_dir,
+            enable_videoprism=self.enable_videoprism,
+            p85_coverage_mode=self.p85_coverage_mode,
+            stage2_selection_mode=self.stage2_selection_mode,
+            video_proposal_mode=self.video_proposal_mode,
+            video_proposal_top_n=self.video_proposal_top_n,
+            video_proposal_anchors_per_video=self.video_proposal_anchors_per_video,
+            video_proposal_min_pts_gap=self.video_proposal_min_pts_gap,
+            video_proposal_clip_reserve_ratio=self.video_proposal_clip_reserve_ratio,
+            disable_pure_visual_lexical_bonus=self.disable_pure_visual_lexical_bonus,
+            enable_spatial_patches=self.enable_spatial_patches,
+            enable_vlm_caption_lexical=self.enable_vlm_caption_lexical,
+            enable_vlm_caption_dense=self.enable_vlm_caption_dense,
+            enable_temporal_rerank=self.enable_temporal_rerank,
+            temporal_rerank_mode=self.temporal_rerank_mode,
+            temporal_rerank_lambda=self.temporal_rerank_lambda,
+            temporal_rerank_top_k=self.temporal_rerank_top_k,
+            temporal_rerank_window_sec=self.temporal_rerank_window_sec,
+            temporal_rerank_max_frames=self.temporal_rerank_max_frames,
+            temporal_rerank_tau=self.temporal_rerank_tau,
+            enable_clip_branch=self.enable_clip_branch,
+            enable_clip_consensus_boost=self.enable_clip_consensus_boost,
+            clip_reserve_k=self.clip_reserve_k,
+            clip_window_size=self.clip_window_size,
+            ltr_blend_weight=self.ltr_blend_weight,
+            fast_reranker_mode=self.fast_reranker_mode,
+            has_frame_object_runs=self._has_frame_object_runs,
+            detector_covered_videos_count=len(self.detector_covered_videos),
+            vlm_rerank_enabled=bool(self.vlm_reranker is not None and self.vlm_reranker.enabled),
+            last_translation_info=self.last_translation_info,
+        )
+        fin_deps = FinalizeStageDeps(
+            db_conn=self.db_conn,
+            video_keyframes=self.video_keyframes,
+            video_durations=self.video_durations,
+            video_kf_pts=self.video_kf_pts,
+            video_kf_fids_arr=self._video_kf_fids_arr,
+            all_embeddings=self.all_embeddings,
+            videoprism_retriever=self.videoprism_retriever,
+            query_decomposer=self.query_decomposer,
+            batch_localize_grounder_v2_fn=self._batch_localize_with_grounder_v2,
+            localize_grounder_v2_fn=self._localize_with_grounder_v2,
+            compute_video_visual_curve_fn=self._compute_video_visual_curve,
+            apply_vlm_reranker_fn=self._apply_vlm_reranker,
+            build_ranked_videos_fn=self._build_ranked_videos,
+            build_degraded_diagnostics_fn=self._build_degraded_diagnostics,
+        )
+        fin_out = refine_and_finalize_moments(
+            fin_cfg,
+            fin_deps,
             original_query=original_query,
             query=query,
             top_k=top_k,
@@ -4645,6 +4889,10 @@ class UnifiedMultimodalSearchPipeline:
             t_encode_end=t_encode_end,
             t_fusion_end=t_fusion_end,
         )
+        self._active_query_sims = fin_out.active_query_sims
+        self.last_timings = fin_out.timings
+        self.last_diagnostics = fin_out.diagnostics
+        return fin_out.moments
 
     def close(self) -> None:
         """Close SQLite persistent connection and persist any dirty disk cache."""

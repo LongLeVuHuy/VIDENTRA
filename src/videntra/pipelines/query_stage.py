@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
@@ -15,7 +15,7 @@ from videntra.query.rules import (
 from videntra.query.schemas import ModalityRoutingPlan
 from videntra.retrieval.visual import RankedMoment
 
-from .context import QueryAnalysisResult
+from .context import FastSearchOutput, QueryAnalysisResult
 
 _SUPPLEMENTAL_OBJECT_MAPPINGS: tuple[tuple[list[str], str], ...] = (
     (["cycle", "cycling", "cyclist", "bicycles", "riding a bike"], "bicycle"),
@@ -38,8 +38,10 @@ _SUPPLEMENTAL_OBJECT_MAPPINGS: tuple[tuple[list[str], str], ...] = (
 
 
 def analyze_query_stage(
-    pipeline: Any,
     *,
+    query_decomposer: Any,
+    extract_event_chain_fn: Callable[..., tuple[list[Any], list[dict[str, Any]], str]],
+    prepare_fts5_fn: Callable[[str], tuple[str, list[str], set[str], set[str], set[str]]],
     original_query: str,
     query: str,
     mode: str,
@@ -47,12 +49,11 @@ def analyze_query_stage(
 ) -> QueryAnalysisResult:
     """Decompose query into event chain, object requirements, and FTS5 lexical tokens."""
     routing_plan: ModalityRoutingPlan | None = (
-        pipeline.query_decomposer.decompose(query, mode=mode)
+        query_decomposer.decompose(query, mode=mode)
         if ablation_config not in ("A0", "A1")
         else None
     )
-    pipeline.last_routing_plan = routing_plan
-    active_event_chain, temporal_edges, event_chain_source = pipeline._extract_event_chain_from_plan(
+    active_event_chain, temporal_edges, event_chain_source = extract_event_chain_fn(
         query,
         routing_plan,
         ablation_config=ablation_config,
@@ -87,7 +88,7 @@ def analyze_query_stage(
                 req["canonical_class"] = COCO_SYNONYM_MAP.get(rc, rc)
 
     fts_query, quoted_phrases, high_spec_tokens, low_spec_tokens, proper_nouns_lower = (
-        pipeline.prepare_fts5_query_and_tokens(original_query)
+        prepare_fts5_fn(original_query)
     )
     p1 = query
     p2 = f"a video frame showing {query}"
@@ -117,8 +118,12 @@ def analyze_query_stage(
 
 
 def execute_fast_search(
-    pipeline: Any,
     *,
+    aug_index: Any,
+    keyframe_map: Mapping[int, Mapping[str, Any]],
+    video_durations: Mapping[str, float],
+    search_depth: int,
+    video_passes_filters_fn: Callable[[str, dict[str, Any] | None], bool],
     original_query: str,
     primary_q_864_mat: np.ndarray,
     top_k: int,
@@ -127,24 +132,24 @@ def execute_fast_search(
     t_start: float,
     t_parse_end: float,
     t_encode_end: float,
-) -> list[RankedMoment]:
-    """Execute visual-only fast mode search and populate request-local evidence/timings."""
-    search_depth = min(pipeline.search_depth, pipeline.aug_index.ntotal)
-    scores, fids = pipeline.aug_index.search(primary_q_864_mat, search_depth)
+) -> FastSearchOutput:
+    """Execute visual-only fast mode search and return explicit moments/evidence/timings."""
+    eff_depth = min(search_depth, aug_index.ntotal)
+    scores, fids = aug_index.search(primary_q_864_mat, eff_depth)
     fast_results: list[RankedMoment] = []
     seen_fast_vids: set[str] = set()
     for fid, sc in zip(fids[0], scores[0]):
-        if fid not in pipeline.keyframe_map:
+        if fid not in keyframe_map:
             continue
-        info = pipeline.keyframe_map[fid]
+        info = keyframe_map[fid]
         vid = info["video_id"]
-        if not pipeline._video_passes_filters(vid, filters):
+        if not video_passes_filters_fn(vid, filters):
             continue
         if ranking_mode == "diverse_video" and vid in seen_fast_vids:
             continue
         seen_fast_vids.add(vid)
         t_sec = info["pts_time"]
-        v_dur = pipeline.video_durations.get(vid, t_sec + 4.0)
+        v_dur = video_durations.get(vid, t_sec + 4.0)
         fast_results.append(RankedMoment(
             moment_id=f"{vid}_{round(t_sec, 1)}",
             video_id=vid,
@@ -161,13 +166,13 @@ def execute_fast_search(
             break
     t_fast_end = time.perf_counter()
     fast_pool = fast_results[:20]
-    pipeline._last_evidence_pool = {
+    evidence_pool = {
         "original_query": original_query,
         "evidence_pool_scores": [round(float(m.ranking_score), 5) for m in fast_pool],
         "evidence_pool_raw_visual_scores": [round(float(m.ranking_score), 5) for m in fast_pool],
         "evidence_pool_video_ids": [str(m.video_id) for m in fast_pool],
     }
-    pipeline.last_timings = {
+    timings = {
         "t_parse_ms": (t_parse_end - t_start) * 1000.0,
         "t_encode_ms": (t_encode_end - t_parse_end) * 1000.0,
         "t_faiss_ms": (t_fast_end - t_encode_end) * 1000.0,
@@ -177,7 +182,11 @@ def execute_fast_search(
         "t_non_neural_ms": (t_fast_end - t_encode_end) * 1000.0,
         "t_total_ms": (t_fast_end - t_start) * 1000.0,
     }
-    return fast_results[:top_k]
+    return FastSearchOutput(
+        moments=fast_results[:top_k],
+        evidence_pool=evidence_pool,
+        timings=timings,
+    )
 
 
 def apply_relation_rerank(

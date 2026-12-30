@@ -22,6 +22,8 @@ from videntra.retrieval.clip_branch import ClipBranchScoreResult
 from videntra.retrieval.videoprism_branch import VideoPrismRetrievalResult
 from videntra.retrieval.visual import RankedMoment
 
+from .context import Stage6CandidateDeps, Stage6RerankDeps
+
 
 @dataclass(slots=True)
 class Stage6CandidatesOutput:
@@ -50,10 +52,11 @@ class Stage6RerankOutput:
     clip_consensus_stats: dict[str, Any]
     temporal_rerank_stats: dict[str, Any]
     temporal_rerank_scored_candidates: int
+    clip_score_res: ClipBranchScoreResult | None = None
 
 
 def build_stage6_candidates(
-    pipeline: Any,
+    deps: Stage6CandidateDeps,
     *,
     query: str,
     ablation_config: str,
@@ -83,9 +86,9 @@ def build_stage6_candidates(
         if prev is None or float(cl["visual_sim"]) > float(prev["visual_sim"]):
             vid_best_cluster[vid_c] = cl
 
-    sp_enabled, _ = pipeline._is_spatial_patches_enabled(ablation_config)
+    sp_enabled, _ = deps.is_spatial_patches_enabled_fn(ablation_config)
     sa_query_ctx = (
-        pipeline.spatial_action_verifier.prepare_query_context(
+        deps.spatial_action_verifier.prepare_query_context(
             query,
             sub_clauses,
             query_graph=(routing_plan.query_graph if routing_plan is not None else None),
@@ -117,7 +120,7 @@ def build_stage6_candidates(
         }
 
     tc_score_by_vid: dict[str, float] = {}
-    tc_mat = pipeline.temporal_context_768
+    tc_mat = deps.temporal_context_768
     if tc_mat is not None and len(tc_mat) > 0 and primary_q_768 is not None and by_video_raw:
         tc_n = len(tc_mat)
         tc_vids: list[str] = []
@@ -132,8 +135,8 @@ def build_stage6_candidates(
                     if b_cl_tc is not None
                     else float(b_item_tc[3])
                 )
-                pts_tc = pipeline.video_kf_pts.get(vid_tc)
-                fids_tc = pipeline._video_kf_fids_arr.get(vid_tc)
+                pts_tc = deps.video_kf_pts.get(vid_tc)
+                fids_tc = deps.video_kf_fids_arr.get(vid_tc)
                 if pts_tc is not None and fids_tc is not None and len(pts_tc) == len(fids_tc) and len(pts_tc) > 0:
                     pos_tc = bisect_left(pts_tc, b_t_tc)
                     if pos_tc == 0:
@@ -144,7 +147,7 @@ def build_stage6_candidates(
                         n_tc = pos_tc if (pts_tc[pos_tc] - b_t_tc) < (b_t_tc - pts_tc[pos_tc - 1]) else (pos_tc - 1)
                     rf_tc = int(fids_tc[n_tc])
                 else:
-                    kf_v_tc = pipeline.video_keyframes.get(vid_tc, [])
+                    kf_v_tc = deps.video_keyframes.get(vid_tc, [])
                     if kf_v_tc:
                         nearest_tc = min(kf_v_tc, key=lambda k: abs(float(k.get("pts_time", 0.0)) - b_t_tc))
                         rf_tc = int(nearest_tc["faiss_id"])
@@ -157,13 +160,13 @@ def build_stage6_candidates(
             tc_score_by_vid = dict(zip(tc_vids, (float(x) for x in tc_dots)))
 
     for vid, vid_items in by_video_raw.items():
-        if not pipeline._video_passes_filters(vid, filters):
+        if not deps.video_passes_filters_fn(vid, filters):
             continue
         m_count = len(vid_items)
         if m_count > 1:
             vid_items.sort(key=lambda x: x[0], reverse=True)
         s_max = vid_items[0][0]
-        n_kf = len(pipeline.video_keyframes.get(vid, []))
+        n_kf = len(deps.video_keyframes.get(vid, []))
 
         if m_count == 1:
             top3_mean = s_max
@@ -174,7 +177,7 @@ def build_stage6_candidates(
             scores = [x[0] for x in vid_items]
             top3_mean = sum(scores[: min(m_count, 3)]) / min(m_count, 3)
             top5_mean = sum(scores[: min(m_count, 5)]) / min(m_count, 5)
-            adjacent_pairs = pipeline._count_spaced_adjacent_pairs(
+            adjacent_pairs = deps.count_spaced_adjacent_pairs_fn(
                 vid_items, min_spacing_sec=1.5, max_gap_sec=6.0
             )
             best_rep_tmp = vid_items[0][3]
@@ -185,7 +188,7 @@ def build_stage6_candidates(
             local_window_mean = (sum(local_window_scores) / len(local_window_scores)) if local_window_scores else s_max
 
         effective_s_max = max(0.0, s_max)
-        v_dur_norm = float(pipeline.video_durations.get(vid, max(10.0, float(n_kf) * 1.5)))
+        v_dur_norm = float(deps.video_durations.get(vid, max(10.0, float(n_kf) * 1.5)))
         eff_n_kf = min(float(n_kf), max(1.0, v_dur_norm / 2.0))
         ratio = min(1.0, adjacent_pairs / max(1.0, eff_n_kf - 1.0))
         density_bonus = (0.060 * effective_s_max) * min(adjacent_pairs, 3) + 0.015 * effective_s_max * ratio
@@ -197,7 +200,7 @@ def build_stage6_candidates(
         tail_adjustment = 0.0
         spike_drop_val = 0.0
         if ablation_config != "A0" and m_count == 1 and n_kf >= 3 and best_branch == "visual":
-            top2_vis = pipeline._video_top2_visual_scores(
+            top2_vis = deps.video_top2_visual_scores_fn(
                 vid,
                 primary_q_864=primary_q_864,
                 primary_q_768=primary_q_768,
@@ -229,8 +232,8 @@ def build_stage6_candidates(
         else:
             video_score = 0.55 * s_max + 0.15 * top3_mean + 0.30 * top5_mean + density_bonus + tail_adjustment
 
-        if pipeline.stage5_seq_blend_weight > 0.0 and len(sub_clauses) >= 2 and vid in video_seq_scores:
-            w_s5 = min(0.85, max(0.0, float(pipeline.stage5_seq_blend_weight)))
+        if deps.stage5_seq_blend_weight > 0.0 and len(sub_clauses) >= 2 and vid in video_seq_scores:
+            w_s5 = min(0.85, max(0.0, float(deps.stage5_seq_blend_weight)))
             video_score = (1.0 - w_s5) * video_score + w_s5 * float(video_seq_scores[vid])
 
         if m_count == 1 and best_branch not in ("supported", "partial", "unknown", "contradicted"):
@@ -272,26 +275,26 @@ def build_stage6_candidates(
 
         vis_ctx_coherence = tc_score_by_vid.get(vid, float(local_vis_coherence))
 
-        if vid in top_heavy_vids and sp_enabled and pipeline.spatial_patches is not None and len(pipeline.spatial_patches) > 0:
+        if vid in top_heavy_vids and sp_enabled and deps.spatial_patches is not None and len(deps.spatial_patches) > 0:
             late_interaction_scored_candidates += 1
-            late_int_sc = pipeline._score_late_interaction_window(vid, best_st - 2.0, best_et + 2.0, primary_q_768)
+            late_int_sc = deps.score_late_interaction_window_fn(vid, best_st - 2.0, best_et + 2.0, primary_q_768)
         else:
             late_int_sc = 0.0
 
         att_sc = 0.0
         if vid in top_heavy_vids and ablation_config not in ("A0", "A1"):
             use_768_att = (
-                pipeline.all_embeddings is not None
-                and len(pipeline.all_embeddings) > 0
+                deps.all_embeddings is not None
+                and len(deps.all_embeddings) > 0
                 and primary_q_768 is not None
             )
             att_q = primary_q_768.reshape(-1) if use_768_att else primary_q_864.reshape(-1)
-            att_emb_mat = pipeline.all_embeddings if use_768_att else pipeline.augmented_embeddings
+            att_emb_mat = deps.all_embeddings if use_768_att else deps.augmented_embeddings
             if att_emb_mat is not None and len(att_emb_mat) > 0:
                 n_att_mat = len(att_emb_mat)
                 valid_fids: list[int] | np.ndarray = ()
-                pts_v = pipeline.video_kf_pts.get(vid)
-                fids_arr_v = pipeline._video_kf_fids_arr.get(vid)
+                pts_v = deps.video_kf_pts.get(vid)
+                fids_arr_v = deps.video_kf_fids_arr.get(vid)
                 if (
                     pts_v is not None
                     and fids_arr_v is not None
@@ -315,7 +318,7 @@ def build_stage6_candidates(
                         picked_idxs.sort()
                         valid_fids = fids_arr_v[picked_idxs]
                 else:
-                    kf_list = pipeline.video_keyframes.get(vid, [])
+                    kf_list = deps.video_keyframes.get(vid, [])
                     if kf_list:
                         win_kfs = [
                             k for k in kf_list if (best_st - 2.0) <= float(k.get("pts_time", 0.0)) <= (best_et + 2.0)
@@ -333,7 +336,7 @@ def build_stage6_candidates(
                 if len(valid_fids) > 0:
                     pre_att_cos = (
                         active_sims_768_all[valid_fids]
-                        if (use_768_att and active_sims_768_all is not None and pipeline._all_embeddings_unit_norm)
+                        if (use_768_att and active_sims_768_all is not None and deps.all_embeddings_unit_norm)
                         else None
                     )
                     att_sc = float(
@@ -342,38 +345,38 @@ def build_stage6_candidates(
                             att_emb_mat[valid_fids],
                             tau=12.0,
                             precomputed_cos_sims=pre_att_cos,
-                            assume_unit_norm=bool(use_768_att and pipeline._all_embeddings_unit_norm),
+                            assume_unit_norm=bool(use_768_att and deps.all_embeddings_unit_norm),
                         )
                     )
 
         sa_graph_score = 0.0
         sa_spatial_score = 0.0
         sa_order_score = 0.0
-        vid_dedup_objs = pipeline._dedup_video_objects.get(vid, ())
+        vid_dedup_objs = deps.dedup_video_objects.get(vid, ())
         if vid in top_heavy_vids and sa_query_ctx is not None and (
             sa_has_order or (sa_has_obj_or_motion and bool(vid_dedup_objs))
         ):
             vid_clause_curve: np.ndarray | None = None
-            kf_fids_v = pipeline._video_kf_fids_arr.get(vid)
+            kf_fids_v = deps.video_kf_fids_arr.get(vid)
             if clause_sims_all is not None and kf_fids_v is not None and len(kf_fids_v) >= 2:
                 if int(kf_fids_v.max()) < clause_sims_all.shape[1]:
                     vid_clause_curve = clause_sims_all[:, kf_fids_v]
             elif (
-                pipeline.videoprism_retriever is not None
-                and pipeline.videoprism_retriever.available
+                deps.videoprism_retriever is not None
+                and deps.videoprism_retriever.available
                 and len(sub_clauses) >= 2
             ):
-                vp_curve = pipeline.videoprism_retriever.get_subclip_curve(vid, query, sub_clauses)
+                vp_curve = deps.videoprism_retriever.get_subclip_curve(vid, query, sub_clauses)
                 if vp_curve is not None and vp_curve[2] is not None:
                     vid_clause_curve = vp_curve[2]
-            sa_res = pipeline.spatial_action_verifier.verify_candidate(
+            sa_res = deps.spatial_action_verifier.verify_candidate(
                 query_ctx=sa_query_ctx,
                 video_id=vid,
                 window_start=best_st,
                 window_end=best_et,
                 video_objects=vid_dedup_objs,
-                video_obj_pts=pipeline._dedup_video_obj_pts.get(vid),
-                detector_ran=(vid in pipeline.detector_covered_videos),
+                video_obj_pts=deps.dedup_video_obj_pts.get(vid),
+                detector_ran=(vid in deps.detector_covered_videos),
                 clause_curve=vid_clause_curve,
                 already_deduplicated=True,
             )
@@ -474,7 +477,7 @@ def build_stage6_candidates(
 
 
 def rerank_stage6_candidates(
-    pipeline: Any,
+    deps: Stage6RerankDeps,
     *,
     query: str,
     top_k: int,
@@ -497,9 +500,9 @@ def rerank_stage6_candidates(
     pre_rerank_video_ids: list[str] = list(dict.fromkeys(m.video_id for m in pre_rerank_sorted))
 
     videoprism_stats: dict[str, Any] = {
-        "enabled": bool(pipeline.enable_videoprism),
-        "available": bool(pipeline.videoprism_retriever is not None and pipeline.videoprism_retriever.available),
-        "status": pipeline.videoprism_retriever.status if pipeline.videoprism_retriever is not None else "disabled",
+        "enabled": bool(deps.enable_videoprism),
+        "available": bool(deps.videoprism_retriever is not None and deps.videoprism_retriever.available),
+        "status": deps.videoprism_retriever.status if deps.videoprism_retriever is not None else "disabled",
         "retrieval_status": vp_retrieval_res.status if vp_retrieval_res is not None else "skipped",
         "query_source": vp_retrieval_res.query_source if vp_retrieval_res is not None else "none",
         "retrieved_count": len(vp_rank_map),
@@ -508,18 +511,18 @@ def rerank_stage6_candidates(
     }
     if (
         ablation_config == "A5"
-        and pipeline.enable_videoprism
-        and pipeline.videoprism_retriever is not None
-        and pipeline.videoprism_retriever.available
+        and deps.enable_videoprism
+        and deps.videoprism_retriever is not None
+        and deps.videoprism_retriever.available
         and pre_rerank_video_ids
     ):
         vp_union_vids = (
-            [v for v, _ in vp_retrieval_res.ranked_videos[: pipeline.videoprism_rerank_top_k] if v in cand_ltr_features]
+            [v for v, _ in vp_retrieval_res.ranked_videos[: deps.videoprism_rerank_top_k] if v in cand_ltr_features]
             if vp_retrieval_res is not None
             else []
         )
-        vp_top_k_vids = list(dict.fromkeys([*pre_rerank_video_ids[: pipeline.videoprism_rerank_top_k], *vp_union_vids]))
-        vp_rerank_sigs = pipeline.videoprism_retriever.rerank_top_candidates(
+        vp_top_k_vids = list(dict.fromkeys([*pre_rerank_video_ids[: deps.videoprism_rerank_top_k], *vp_union_vids]))
+        vp_rerank_sigs = deps.videoprism_retriever.rerank_top_candidates(
             query=query,
             clauses=sub_clauses,
             candidate_video_ids=vp_top_k_vids,
@@ -541,7 +544,7 @@ def rerank_stage6_candidates(
                     fdict["vp_z"] = float(sig.vp_z)
                     fdict["vp_csls"] = float(sig.csls_score)
                     fdict["vp_clause_order"] = float(sig.clause_order_score)
-                delta_vp = pipeline.videoprism_rerank_weight * float(np.tanh(0.75 * sig.vp_z))
+                delta_vp = deps.videoprism_rerank_weight * float(np.tanh(0.75 * sig.vp_z))
                 if per_video_exact_span.get(m.video_id, False):
                     delta_vp *= 0.35
                 vp_adjusted.append(
@@ -562,7 +565,7 @@ def rerank_stage6_candidates(
             post_vp_top1 = max(cand_moments, key=lambda x: float(x.ranking_score)).video_id
             videoprism_stats["top1_flipped"] = bool(post_vp_top1 != pre_vp_top1)
 
-    pre_ltr_videos = pipeline._build_ranked_videos(cand_moments, cand_moments, top_k=5)
+    pre_ltr_videos = deps.build_ranked_videos_fn(cand_moments, cand_moments, top_k=5)
     pre_ltr_top1 = pre_ltr_videos[0].video_id if pre_ltr_videos else None
     pre_ltr_top5 = [m.video_id for m in pre_ltr_videos]
     pre_ltr_top1_margin = (
@@ -570,22 +573,22 @@ def rerank_stage6_candidates(
         if len(pre_ltr_videos) >= 2
         else None
     )
-    eff_ltr_weight = float(pipeline.ltr_blend_weight)
+    eff_ltr_weight = float(deps.ltr_blend_weight)
     if (
         abs(eff_ltr_weight - 0.015) <= 1e-9
-        and pipeline.ltr_ranker.is_loaded
-        and pipeline.ltr_ranker.model_type == "tree_ensemble"
-        and isinstance(pipeline.ltr_ranker.metadata, dict)
-        and pipeline.ltr_ranker.metadata.get("blend_weight") is not None
+        and deps.ltr_ranker.is_loaded
+        and deps.ltr_ranker.model_type == "tree_ensemble"
+        and isinstance(deps.ltr_ranker.metadata, dict)
+        and deps.ltr_ranker.metadata.get("blend_weight") is not None
     ):
-        eff_ltr_weight = float(pipeline.ltr_ranker.metadata["blend_weight"])
+        eff_ltr_weight = float(deps.ltr_ranker.metadata["blend_weight"])
 
     ltr_stats: dict[str, Any] = {
-        "enabled": bool(pipeline.ltr_ranker.is_loaded and eff_ltr_weight > 0.0),
+        "enabled": bool(deps.ltr_ranker.is_loaded and eff_ltr_weight > 0.0),
         "applied": False,
         "reason": (
             None
-            if (pipeline.ltr_ranker.is_loaded and eff_ltr_weight > 0.0)
+            if (deps.ltr_ranker.is_loaded and eff_ltr_weight > 0.0)
             else ("disabled_by_weight" if eff_ltr_weight <= 0.0 else "ltr_not_loaded")
         ),
         "ltr_blend_weight": float(eff_ltr_weight),
@@ -602,18 +605,18 @@ def rerank_stage6_candidates(
         "pre_ltr_top1_margin": round(pre_ltr_top1_margin, 6) if pre_ltr_top1_margin is not None else None,
         "flip_base_margin": None,
     }
-    ltr_multievent_guard = bool(pipeline.skip_ltr_on_multievent and pipeline.enable_grounder_v2 and len(sub_clauses) >= 2)
-    if pipeline.ltr_ranker.is_loaded and cand_moments and eff_ltr_weight > 0.0 and not ltr_multievent_guard:
+    ltr_multievent_guard = bool(deps.skip_ltr_on_multievent and deps.enable_grounder_v2 and len(sub_clauses) >= 2)
+    if deps.ltr_ranker.is_loaded and cand_moments and eff_ltr_weight > 0.0 and not ltr_multievent_guard:
         active_ltr_names = (
             LTR_FEATURE_NAMES_V2
-            if int(getattr(pipeline.ltr_ranker, "n_features", len(LTR_FEATURE_NAMES))) == len(LTR_FEATURE_NAMES_V2)
+            if int(getattr(deps.ltr_ranker, "n_features", len(LTR_FEATURE_NAMES))) == len(LTR_FEATURE_NAMES_V2)
             else LTR_FEATURE_NAMES
         )
         ltr_matrix = np.array(
             [[float(cand_ltr_features[m.video_id].get(name, 0.0)) for name in active_ltr_names] for m in cand_moments],
             dtype=np.float32,
         )
-        ltr_scores = pipeline.ltr_ranker.score_matrix(ltr_matrix)
+        ltr_scores = deps.ltr_ranker.score_matrix(ltr_matrix)
         eligible_deltas: list[float] = []
         updated_ltr_moments: list[RankedMoment] = []
         for m, ltr_sc in zip(cand_moments, ltr_scores.tolist()):
@@ -636,7 +639,7 @@ def rerank_stage6_candidates(
                 )
             )
         cand_moments = updated_ltr_moments
-        post_ltr_videos = pipeline._build_ranked_videos(cand_moments, cand_moments, top_k=5)
+        post_ltr_videos = deps.build_ranked_videos_fn(cand_moments, cand_moments, top_k=5)
         post_ltr_top1 = post_ltr_videos[0].video_id if post_ltr_videos else None
         post_ltr_top5 = [m.video_id for m in post_ltr_videos]
         top1_flipped = bool(pre_ltr_top1 is not None and post_ltr_top1 is not None and post_ltr_top1 != pre_ltr_top1)
@@ -656,19 +659,19 @@ def rerank_stage6_candidates(
         })
 
     precomputed_clip_score_res: ClipBranchScoreResult | None = None
-    if ablation_config == "A5" and pipeline.enable_clip_consensus_boost:
-        cand_moments, precomputed_clip_score_res, clip_consensus_stats = pipeline._apply_clip_consensus_boost(
+    if ablation_config == "A5" and deps.enable_clip_consensus_boost:
+        cand_moments, precomputed_clip_score_res, clip_consensus_stats = deps.apply_clip_consensus_boost_fn(
             cand_moments,
             primary_q_768,
             filters,
-            precomputed_frame_dots=(active_sims_768_all if pipeline._all_embeddings_unit_norm else None),
+            precomputed_frame_dots=(active_sims_768_all if deps.all_embeddings_unit_norm else None),
         )
     else:
         pre_cons_top_k = [
-            m.video_id for m in pipeline._build_ranked_videos(cand_moments, cand_moments, top_k=10)
+            m.video_id for m in deps.build_ranked_videos_fn(cand_moments, cand_moments, top_k=10)
         ] if cand_moments else []
         clip_consensus_stats = {
-            "enabled": bool(pipeline.enable_clip_consensus_boost),
+            "enabled": bool(deps.enable_clip_consensus_boost),
             "applied": False,
             "reason": "disabled_by_flag" if ablation_config == "A5" else "ablation_not_a5",
             "rule": None,
@@ -685,46 +688,45 @@ def rerank_stage6_candidates(
             "boost": 0.0,
             "valid_gallery_count": 0,
         }
-    pipeline._last_clip_score_res = precomputed_clip_score_res
     cand_moments.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
 
     clip_branch_stats: dict[str, Any] = {}
-    if pipeline.enable_clip_branch:
-        cand_moments, a5_pool_ids, clip_pool_ids, clip_branch_stats = pipeline._apply_clip_reserve_stage(
+    if deps.enable_clip_branch:
+        cand_moments, a5_pool_ids, clip_pool_ids, clip_branch_stats = deps.apply_clip_reserve_stage_fn(
             cand_moments, primary_q_768, filters, precomputed_score_res=precomputed_clip_score_res
         )
     else:
-        a5_pool_ids = [m.video_id for m in pipeline._build_ranked_videos(cand_moments, cand_moments, top_k=top_k)]
+        a5_pool_ids = [m.video_id for m in deps.build_ranked_videos_fn(cand_moments, cand_moments, top_k=top_k)]
         clip_pool_ids = []
 
-    tr_enabled, _ = pipeline._is_temporal_rerank_enabled(ablation_config)
+    tr_enabled, _ = deps.is_temporal_rerank_enabled_fn(ablation_config)
     temporal_rerank_stats: dict[str, Any] = {}
     temporal_rerank_scored_candidates = 0
     if tr_enabled:
-        if pipeline.enable_clip_branch and clip_pool_ids:
+        if deps.enable_clip_branch and clip_pool_ids:
             reranker_input_ids = list(clip_pool_ids)
             rerank_k_override: int | None = len(clip_pool_ids)
         else:
-            reranker_input_ids = list(dict.fromkeys(m.video_id for m in cand_moments))[: pipeline.temporal_rerank_top_k]
+            reranker_input_ids = list(dict.fromkeys(m.video_id for m in cand_moments))[: deps.temporal_rerank_top_k]
             rerank_k_override = None
-        if float(pipeline.temporal_rerank_lambda) != 0.0 and cand_moments:
-            cand_moments, temporal_rerank_stats = pipeline._apply_temporal_rerank(
+        if float(deps.temporal_rerank_lambda) != 0.0 and cand_moments:
+            cand_moments, temporal_rerank_stats = deps.apply_temporal_rerank_fn(
                 cand_moments, primary_q_768, top_k_override=rerank_k_override
             )
             temporal_rerank_scored_candidates = int(temporal_rerank_stats.get("scored_count", 0))
             cand_moments.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
     else:
         reranker_input_ids = (
-            list(clip_pool_ids) if (pipeline.enable_clip_branch and clip_pool_ids) else list(pre_rerank_video_ids)
+            list(clip_pool_ids) if (deps.enable_clip_branch and clip_pool_ids) else list(pre_rerank_video_ids)
         )
 
-    if pipeline.grounder_dp_rerank_weight > 0.0 and len(sub_clauses) >= 2 and video_event_chains and cand_moments:
+    if deps.grounder_dp_rerank_weight > 0.0 and len(sub_clauses) >= 2 and video_event_chains and cand_moments:
         raw_dp_coh: dict[str, float] = {
             vid_dp: 0.70 * float(ch_dp.avg_score) + 0.30 * float(np.clip(ch_dp.directional_order_margin, -1.0, 1.0))
             for vid_dp, ch_dp in video_event_chains.items()
         }
         mean_dp_coh = float(sum(raw_dp_coh.values())) / float(len(raw_dp_coh))
-        w_dp = float(pipeline.grounder_dp_rerank_weight)
+        w_dp = float(deps.grounder_dp_rerank_weight)
         cand_moments = [
             RankedMoment(
                 moment_id=m_dp.moment_id,
@@ -745,7 +747,7 @@ def rerank_stage6_candidates(
         cand_moments.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
 
     if (
-        pipeline.grounder_vpg_rerank_weight > 0.0
+        deps.grounder_vpg_rerank_weight > 0.0
         and len(sub_clauses) >= 2
         and len(vpg_rerank_signals) >= 2
         and cand_moments
@@ -754,7 +756,7 @@ def rerank_stage6_candidates(
         sa_vals = [v[1] for v in vpg_rerank_signals.values()]
         mu_vm, sd_vm = float(np.mean(vm_vals)), max(1e-4, float(np.std(vm_vals)))
         mu_sa, sd_sa = float(np.mean(sa_vals)), max(1e-4, float(np.std(sa_vals)))
-        w_vpg = float(pipeline.grounder_vpg_rerank_weight)
+        w_vpg = float(deps.grounder_vpg_rerank_weight)
         vpg_reranked: list[RankedMoment] = []
         for m_vp in cand_moments:
             sigs = vpg_rerank_signals.get(m_vp.video_id)
@@ -762,8 +764,8 @@ def rerank_stage6_candidates(
                 vpg_reranked.append(m_vp)
             else:
                 z_comb = (
-                    pipeline.grounder_vpg_alpha * ((sigs[0] - mu_vm) / sd_vm)
-                    + pipeline.grounder_vpg_beta * ((sigs[1] - mu_sa) / sd_sa)
+                    deps.grounder_vpg_alpha * ((sigs[0] - mu_vm) / sd_vm)
+                    + deps.grounder_vpg_beta * ((sigs[1] - mu_sa) / sd_sa)
                 )
                 vpg_reranked.append(
                     RankedMoment(
@@ -796,4 +798,5 @@ def rerank_stage6_candidates(
         clip_consensus_stats=clip_consensus_stats,
         temporal_rerank_stats=temporal_rerank_stats,
         temporal_rerank_scored_candidates=temporal_rerank_scored_candidates,
+        clip_score_res=precomputed_clip_score_res,
     )

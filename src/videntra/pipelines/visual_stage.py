@@ -23,11 +23,48 @@ from videntra.retrieval.result_assembly import (
 from videntra.retrieval.videoprism_branch import VideoPrismRetrievalResult
 from videntra.retrieval.visual import ensemble_clause_scores
 
-from .context import VisualRetrievalStageOutput
+from .context import (
+    VisualRetrievalStageOutput,
+    VisualStageCallbacks,
+    VisualStageConfig,
+    VisualStageIndexView,
+)
+
+
+def compute_density_search_depth(base_depth: int, ntotal_aug: int, num_videos: int) -> int:
+    """Scale FAISS/exact top-K search depth gently with average keyframes per video."""
+    avg_kf_per_vid = float(ntotal_aug) / max(1.0, float(num_videos))
+    density_scale = min(2.5, max(1.0, avg_kf_per_vid / 10.0))
+    return min(ntotal_aug, int(round(base_depth * density_scale)))
+
+
+def score_preliminary_multiclause_videos(
+    cand_vids: set[str],
+    vid_full_max: Mapping[str, float],
+    vid_clause_max: Mapping[str, Sequence[float]],
+    *,
+    num_clauses: int,
+    is_long_multievent: bool,
+) -> dict[str, float]:
+    """Pure scoring formula ordering candidate videos prior to VPG/DP alignment."""
+    scores: dict[str, float] = {}
+    for vid in cand_vids:
+        s_full = vid_full_max.get(vid, 0.0)
+        cl_vals = vid_clause_max[vid]
+        s_cl_avg = sum(cl_vals) / max(1, len(cl_vals))
+        s_cl_min = min(cl_vals) if cl_vals else 0.0
+        s_cl_maxsim = 0.75 * s_cl_avg + 0.25 * s_cl_min
+        if is_long_multievent and num_clauses >= 2:
+            scores[vid] = 0.35 * s_full + 0.65 * s_cl_maxsim
+        else:
+            scores[vid] = 0.65 * s_full + 0.35 * s_cl_avg
+    return scores
 
 
 def run_visual_and_videoprism_stage(
-    pipeline: Any,
+    config: VisualStageConfig,
+    index_view: VisualStageIndexView,
+    callbacks: VisualStageCallbacks,
     *,
     query: str,
     ablation_config: str,
@@ -43,10 +80,8 @@ def run_visual_and_videoprism_stage(
     primary_q_864_mat: np.ndarray,
 ) -> tuple[VisualRetrievalStageOutput, dict[str, float]]:
     """Execute Stage 2 (visual/multi-clause/alignment) and Stage 2b (parallel VideoPrism)."""
-    ntotal_aug = int(pipeline.aug_index.ntotal) if pipeline.aug_index is not None else len(pipeline.augmented_embeddings)
-    avg_kf_per_vid = float(ntotal_aug) / max(1.0, float(len(pipeline.video_keyframes)))
-    density_scale = min(2.5, max(1.0, avg_kf_per_vid / 10.0))
-    search_depth = min(ntotal_aug, int(round(pipeline.search_depth * density_scale)))
+    ntotal_aug = int(index_view.aug_index.ntotal) if index_view.aug_index is not None else len(index_view.augmented_embeddings)
+    search_depth = compute_density_search_depth(config.search_depth, ntotal_aug, len(index_view.video_keyframes))
     visual_candidates: list[dict[str, Any]] = []
     video_anchor_windows: dict[str, tuple[float, float]] = {}
     video_event_chains: dict[str, EventChainLocalizationResult] = {}
@@ -63,9 +98,8 @@ def run_visual_and_videoprism_stage(
     active_sims_comb_all: np.ndarray | None = None
     clause_sims_all: np.ndarray | None = None
     sub_vecs_768_mat: np.ndarray | None = None
-    pipeline._active_query_sims = None
     video_proposal_stats: dict[str, Any] = {
-        "mode": pipeline.video_proposal_mode,
+        "mode": config.video_proposal_mode,
         "selected_videos_count": 0,
         "clip_reserved_count": 0,
         "anchors_emitted": 0,
@@ -76,37 +110,37 @@ def run_visual_and_videoprism_stage(
         sub_vecs_768 = batch_vecs[2:]
         sub_vecs_768_mat = np.asarray(sub_vecs_768, dtype=np.float32)
         sub_q_864 = [
-            build_query_864d_vector(sv, sc, pipeline.coco_idf_map)
+            build_query_864d_vector(sv, sc, index_view.coco_idf_map)
             for sv, sc in zip(sub_vecs_768, sub_clauses)
         ]
         sub_q_864_mat = np.vstack([np.asarray(sv, dtype=np.float32).reshape(1, -1) for sv in sub_q_864])
         all_864_vecs = np.vstack([primary_q_864_mat, sub_q_864_mat])
         has_matched_768 = (
-            pipeline.all_embeddings is not None
-            and len(pipeline.all_embeddings) == len(pipeline.augmented_embeddings)
-            and len(pipeline.augmented_embeddings) > 0
+            index_view.all_embeddings is not None
+            and len(index_view.all_embeddings) == len(index_view.augmented_embeddings)
+            and len(index_view.augmented_embeddings) > 0
         )
         if has_matched_768:
             all_768_vecs = np.vstack([primary_q_768] + [sv.reshape(1, -1) for sv in sub_vecs_768])
-            all_sims_768, all_sims_864 = pipeline._compute_768_and_864_sims(all_768_vecs, all_864_vecs)
+            all_sims_768, all_sims_864 = callbacks.compute_768_and_864_sims_fn(all_768_vecs, all_864_vecs)
             active_sims_768_all = all_sims_768[0]
             active_sims_864_all = all_sims_864[0]
             all_sims_mat = (0.70 * all_sims_768 + 0.30 * all_sims_864).astype(np.float32)
             active_sims_comb_all = all_sims_mat[0]
         else:
-            all_sims_864 = (pipeline.augmented_embeddings @ np.ascontiguousarray(all_864_vecs.T, dtype=np.float32)).T
+            all_sims_864 = (index_view.augmented_embeddings @ np.ascontiguousarray(all_864_vecs.T, dtype=np.float32)).T
             active_sims_864_all = all_sims_864[0]
             all_sims_mat = all_sims_864
             active_sims_comb_all = active_sims_864_all
         clause_sims_all = all_sims_mat[1:] if len(all_sims_mat) > 1 else None
-        valid_mask = pipeline._build_stage2_valid_mask(all_sims_mat.shape[1], filters)
+        valid_mask = callbacks.build_stage2_valid_mask_fn(all_sims_mat.shape[1], filters)
         k_part = min(search_depth, int(np.count_nonzero(valid_mask)))
         stage2_retrieval_path = "multiclause_exact_numpy"
 
         ids_batch_list: list[np.ndarray] = []
         scores_batch_list: list[np.ndarray] = []
         for row_sims in all_sims_mat:
-            top_fids, top_scores = pipeline._select_topk_valid_frames(row_sims, valid_mask, k_part)
+            top_fids, top_scores = callbacks.select_topk_valid_frames_fn(row_sims, valid_mask, k_part)
             ids_batch_list.append(np.asarray(top_fids, dtype=np.int64))
             scores_batch_list.append(np.asarray(top_scores, dtype=np.float32))
 
@@ -122,17 +156,17 @@ def run_visual_and_videoprism_stage(
         for c_ids in ids_batch_list[1:]:
             cand_faiss_ids.update(c_ids.tolist())
         cand_vids = {
-            pipeline.keyframe_map[fid]["video_id"]
+            index_view.keyframe_map[fid]["video_id"]
             for fid in cand_faiss_ids
-            if fid in pipeline.keyframe_map
+            if fid in index_view.keyframe_map
         }
 
         vid_full_max: dict[str, float] = defaultdict(float)
         vid_clause_max: dict[str, list[float]] = defaultdict(lambda: [0.0] * len(sub_clauses))
         for fid in cand_faiss_ids:
-            if fid not in pipeline.keyframe_map:
+            if fid not in index_view.keyframe_map:
                 continue
-            vid = pipeline.keyframe_map[fid]["video_id"]
+            vid = index_view.keyframe_map[fid]["video_id"]
             if fid in full_map and full_map[fid] > vid_full_max[vid]:
                 vid_full_max[vid] = float(full_map[fid])
             for i, cm in enumerate(clause_maps):
@@ -140,43 +174,39 @@ def run_visual_and_videoprism_stage(
                     vid_clause_max[vid][i] = float(cm[fid])
 
         is_long_multievent = len(sub_clauses) >= 3 or len(query.split()) > 30
-        vid_prelim_scores: dict[str, float] = {}
-        for vid in cand_vids:
-            s_full = vid_full_max.get(vid, 0.0)
-            cl_vals = vid_clause_max[vid]
-            s_cl_avg = sum(cl_vals) / max(1, len(cl_vals))
-            s_cl_min = min(cl_vals) if cl_vals else 0.0
-            s_cl_maxsim = 0.75 * s_cl_avg + 0.25 * s_cl_min
-            if is_long_multievent and len(sub_clauses) >= 2:
-                vid_prelim_scores[vid] = 0.35 * s_full + 0.65 * s_cl_maxsim
-            else:
-                vid_prelim_scores[vid] = 0.65 * s_full + 0.35 * s_cl_avg
+        vid_prelim_scores = score_preliminary_multiclause_videos(
+            cand_vids,
+            vid_full_max,
+            vid_clause_max,
+            num_clauses=len(sub_clauses),
+            is_long_multievent=is_long_multievent,
+        )
 
         top_aligned_vids = sorted(cand_vids, key=lambda v: (-vid_prelim_scores.get(v, 0.0), v))[:35]
         vpg_batch_active = False
-        if pipeline.enable_grounder_v2 and len(sub_clauses) >= 2 and pipeline.multibackbone_features_dir is not None:
-            vpg_top_vids = top_aligned_vids[: pipeline.grounder_v2_top_k_videos]
-            prefetched_vpg = pipeline._batch_localize_with_grounder_v2(
+        if config.enable_grounder_v2 and len(sub_clauses) >= 2 and config.multibackbone_features_dir is not None:
+            vpg_top_vids = top_aligned_vids[: config.grounder_v2_top_k_videos]
+            prefetched_vpg = callbacks.batch_localize_grounder_v2_fn(
                 vpg_top_vids,
                 sub_clause_ids,
                 sub_clauses,
                 sub_clause_rels,
                 vpg_signals_out=vpg_rerank_signals,
                 telemetry_list_out=grounder_backend_telemetry,
-                grounder_traces_out=(grounder_traces if pipeline.enable_grounder_trace else None),
+                grounder_traces_out=(grounder_traces if config.enable_grounder_trace else None),
                 rank_hints={v: r for r, v in enumerate(vpg_top_vids)},
                 stage_tag="stage2",
             )
             vpg_batch_active = bool(prefetched_vpg)
 
         for cvid_rank, cvid in enumerate(top_aligned_vids):
-            kf_list = pipeline.video_keyframes.get(cvid, [])
+            kf_list = index_view.video_keyframes.get(cvid, [])
             if len(kf_list) >= 2:
-                cand_ts = pipeline.video_kf_pts.get(cvid) or [kf["pts_time"] for kf in kf_list]
-                cand_mat = pipeline.video_kf_matrix.get(cvid)
+                cand_ts = index_view.video_kf_pts.get(cvid) or [kf["pts_time"] for kf in kf_list]
+                cand_mat = index_view.video_kf_matrix.get(cvid)
                 if cand_mat is None:
                     kf_fids = [int(kf["faiss_id"]) for kf in kf_list]
-                    cand_mat = pipeline.augmented_embeddings[kf_fids]
+                    cand_mat = index_view.augmented_embeddings[kf_fids]
                 use_se_viterbi = (
                     routing_plan is not None
                     and (
@@ -191,7 +221,7 @@ def run_visual_and_videoprism_stage(
                     )
                 )
                 clause_frame_sims: np.ndarray | None = None
-                cvid_fids = pipeline.video_kf_fids.get(cvid) or [int(kf["faiss_id"]) for kf in kf_list]
+                cvid_fids = index_view.video_kf_fids.get(cvid) or [int(kf["faiss_id"]) for kf in kf_list]
                 if has_matched_768:
                     if len(cvid_fids) == len(cand_ts) and all(0 <= fid < all_sims_mat.shape[1] for fid in cvid_fids):
                         clause_frame_sims = all_sims_mat[1:, cvid_fids]
@@ -201,7 +231,7 @@ def run_visual_and_videoprism_stage(
                 mv_set_sim = 0.65 * float(np.mean(per_clause_max)) + 0.35 * float(np.min(per_clause_max))
                 video_min_clause_sim[cvid] = float(np.min(per_clause_max))
 
-                if vpg_batch_active and cvid_rank >= pipeline.grounder_v2_top_k_videos and cvid not in prefetched_vpg:
+                if vpg_batch_active and cvid_rank >= config.grounder_v2_top_k_videos and cvid not in prefetched_vpg:
                     video_seq_scores[cvid] = mv_set_sim
                     continue
 
@@ -212,12 +242,12 @@ def run_visual_and_videoprism_stage(
                 if (
                     has_matched_768
                     and len(cvid_fids) == len(cand_ts)
-                    and pipeline.all_embeddings is not None
-                    and len(pipeline.all_embeddings) > 0
+                    and index_view.all_embeddings is not None
+                    and len(index_view.all_embeddings) > 0
                 ):
                     kf_fids_np = np.asarray(cvid_fids, dtype=np.int64)
-                    if int(kf_fids_np.max()) < len(pipeline.all_embeddings):
-                        frame_embs_768 = pipeline.all_embeddings[kf_fids_np]
+                    if int(kf_fids_np.max()) < len(index_view.all_embeddings):
+                        frame_embs_768 = index_view.all_embeddings[kf_fids_np]
 
                 if cvid in prefetched_vpg:
                     gv2_res = prefetched_vpg[cvid]
@@ -235,13 +265,13 @@ def run_visual_and_videoprism_stage(
                     dom_bonus = 0.05 * float(np.clip(gv2_res.directional_order_margin, -2.0, 2.0))
                     seq_score = float(np.mean(span_sims)) + dom_bonus
                 elif (
-                    pipeline.enable_grounder_v2
+                    config.enable_grounder_v2
                     and len(sub_clauses) >= 2
-                    and cvid_rank < pipeline.grounder_v2_top_k_videos
+                    and cvid_rank < config.grounder_v2_top_k_videos
                 ):
-                    tr_s2: dict[str, Any] | None = {} if pipeline.enable_grounder_trace else None
+                    tr_s2: dict[str, Any] | None = {} if config.enable_grounder_trace else None
                     tel_s2: dict[str, Any] = {"stage": "stage2", "rank_hint": int(cvid_rank)}
-                    gv2_res = pipeline._localize_with_grounder_v2(
+                    gv2_res = callbacks.localize_grounder_v2_fn(
                         cvid,
                         cand_ts,
                         cand_ords,
@@ -280,7 +310,7 @@ def run_visual_and_videoprism_stage(
                 if use_se_viterbi and cvid not in video_event_chains:
                     w_ocr_v = 0.7 if routing_plan.has_explicit_ocr_intent else 0.4
                     w_asr_v = 0.7 if routing_plan.has_explicit_asr_intent else 0.4
-                    ocr_curves, asr_curves, modal_avail = pipeline._build_clause_multimodal_curves(
+                    ocr_curves, asr_curves, modal_avail = callbacks.build_clause_multimodal_curves_fn(
                         cvid,
                         cand_ts,
                         sub_clauses,
@@ -298,7 +328,7 @@ def run_visual_and_videoprism_stage(
                         event_asr_curves=asr_curves,
                         event_weights=[(1.0, w_ocr_v, w_asr_v)] * len(sub_q_864),
                         frame_ordinals=cand_ords,
-                        v_dur_sec=pipeline.video_durations.get(cvid),
+                        v_dur_sec=index_view.video_durations.get(cvid),
                         max_gap_sec=35.0,
                     )
                     if chain_res is not None:
@@ -321,7 +351,7 @@ def run_visual_and_videoprism_stage(
                             clause_texts=sub_clauses,
                             relations_to_prev=sub_clause_rels,
                             frame_ordinals=cand_ords,
-                            v_dur_sec=pipeline.video_durations.get(cvid),
+                            v_dur_sec=index_view.video_durations.get(cvid),
                             max_gap_sec=45.0,
                         )
                         if chain_res_vis is not None:
@@ -346,18 +376,18 @@ def run_visual_and_videoprism_stage(
             seq_weight = 0.35
         scored_visual: list[tuple[int, float]] = []
         for fid in cand_faiss_ids:
-            if fid not in pipeline.keyframe_map:
+            if fid not in index_view.keyframe_map:
                 continue
             if fid in full_map:
                 s_full = float(full_map[fid])
             else:
-                s_full_864 = float(np.dot(pipeline.augmented_embeddings[fid], primary_q_864.flatten()))
+                s_full_864 = float(np.dot(index_view.augmented_embeddings[fid], primary_q_864.flatten()))
                 if has_matched_768:
-                    s_full_768 = float(np.dot(pipeline.all_embeddings[fid], primary_q_768.flatten()))
+                    s_full_768 = float(np.dot(index_view.all_embeddings[fid], primary_q_768.flatten()))
                     s_full = 0.70 * s_full_768 + 0.30 * s_full_864
                 else:
                     s_full = s_full_864
-            vid = pipeline.keyframe_map[fid]["video_id"]
+            vid = index_view.keyframe_map[fid]["video_id"]
             if vid in video_seq_scores:
                 s_comb = (1.0 - seq_weight) * s_full + seq_weight * video_seq_scores[vid]
             else:
@@ -366,42 +396,42 @@ def run_visual_and_videoprism_stage(
             scored_visual.append((int(fid), float(s_comb)))
 
         scored_visual.sort(key=lambda x: (-x[1], x[0]))
-        if pipeline.video_proposal_mode != "frame_topk":
-            vis_hits, video_proposal_stats = pipeline._build_video_level_visual_proposals(
+        if config.video_proposal_mode != "frame_topk":
+            vis_hits, video_proposal_stats = callbacks.build_video_level_visual_proposals_fn(
                 scored_visual, None, primary_q_768, filters
             )
         else:
             vis_hits = scored_visual[:search_depth]
     elif ablation_config == "A0":
-        if pipeline.all_embeddings is not None and len(pipeline.all_embeddings) > 0:
-            sims_768_all = (pipeline.all_embeddings @ primary_q_768.reshape(-1)).astype(np.float32)
+        if index_view.all_embeddings is not None and len(index_view.all_embeddings) > 0:
+            sims_768_all = (index_view.all_embeddings @ primary_q_768.reshape(-1)).astype(np.float32)
             active_sims_768_all = sims_768_all
-            valid_mask = pipeline._build_stage2_valid_mask(len(sims_768_all), filters)
+            valid_mask = callbacks.build_stage2_valid_mask_fn(len(sims_768_all), filters)
             stage2_retrieval_path = "a0_exact_numpy"
-            if pipeline.video_proposal_mode != "frame_topk":
-                vis_hits, video_proposal_stats = pipeline._build_video_level_visual_proposals(
+            if config.video_proposal_mode != "frame_topk":
+                vis_hits, video_proposal_stats = callbacks.build_video_level_visual_proposals_fn(
                     sims_768_all, valid_mask, primary_q_768, filters
                 )
             else:
-                top_fids, top_scores = pipeline._select_topk_valid_frames(sims_768_all, valid_mask, search_depth)
+                top_fids, top_scores = callbacks.select_topk_valid_frames_fn(sims_768_all, valid_mask, search_depth)
                 vis_hits = list(zip(top_fids, top_scores))
-        elif pipeline.index is not None and pipeline.index.ntotal > 0:
+        elif index_view.index is not None and index_view.index.ntotal > 0:
             stage2_retrieval_path = "a0_faiss_fallback"
             fetch_k = (
-                min(int(pipeline.index.ntotal), max(search_depth * 4, search_depth + 256))
+                min(int(index_view.index.ntotal), max(search_depth * 4, search_depth + 256))
                 if filters
-                else min(int(pipeline.index.ntotal), search_depth)
+                else min(int(index_view.index.ntotal), search_depth)
             )
-            sc_768, id_768 = pipeline.index.search(primary_q_768, fetch_k)
+            sc_768, id_768 = index_view.index.search(primary_q_768, fetch_k)
             scored_a0 = [
                 (int(fid), float(sc))
                 for fid, sc in zip(id_768[0], sc_768[0])
-                if int(fid) in pipeline.keyframe_map
-                and pipeline._video_passes_filters(pipeline.keyframe_map[int(fid)]["video_id"], filters)
+                if int(fid) in index_view.keyframe_map
+                and callbacks.video_passes_filters_fn(index_view.keyframe_map[int(fid)]["video_id"], filters)
             ]
             scored_a0.sort(key=lambda x: (-x[1], x[0]))
-            if pipeline.video_proposal_mode != "frame_topk":
-                vis_hits, video_proposal_stats = pipeline._build_video_level_visual_proposals(
+            if config.video_proposal_mode != "frame_topk":
+                vis_hits, video_proposal_stats = callbacks.build_video_level_visual_proposals_fn(
                     scored_a0, None, primary_q_768, filters
                 )
             else:
@@ -412,34 +442,34 @@ def run_visual_and_videoprism_stage(
     else:
         w_768, w_864 = 0.70, 0.30
         has_matched_768_single = (
-            pipeline.all_embeddings is not None
-            and pipeline.augmented_embeddings is not None
-            and len(pipeline.all_embeddings) == len(pipeline.augmented_embeddings)
-            and len(pipeline.augmented_embeddings) > 0
+            index_view.all_embeddings is not None
+            and index_view.augmented_embeddings is not None
+            and len(index_view.all_embeddings) == len(index_view.augmented_embeddings)
+            and len(index_view.augmented_embeddings) > 0
         )
         if has_matched_768_single:
-            sims_768_all, sims_864_all = pipeline._compute_768_and_864_sims(
+            sims_768_all, sims_864_all = callbacks.compute_768_and_864_sims_fn(
                 primary_q_768.reshape(-1),
                 primary_q_864_mat.reshape(-1),
             )
             active_sims_768_all = sims_768_all
             active_sims_864_all = sims_864_all
-            valid_mask = pipeline._build_stage2_valid_mask(len(sims_864_all), filters)
-            if pipeline.stage2_selection_mode == "exact":
+            valid_mask = callbacks.build_stage2_valid_mask_fn(len(sims_864_all), filters)
+            if config.stage2_selection_mode == "exact":
                 stage2_retrieval_path = "exact_blended_numpy"
                 sims_comb_all = (w_768 * sims_768_all + w_864 * sims_864_all).astype(np.float32)
                 active_sims_comb_all = sims_comb_all
-                if pipeline.video_proposal_mode != "frame_topk":
-                    vis_hits, video_proposal_stats = pipeline._build_video_level_visual_proposals(
+                if config.video_proposal_mode != "frame_topk":
+                    vis_hits, video_proposal_stats = callbacks.build_video_level_visual_proposals_fn(
                         sims_comb_all, valid_mask, primary_q_768, filters
                     )
                 else:
-                    top_fids, top_scores = pipeline._select_topk_valid_frames(sims_comb_all, valid_mask, search_depth)
+                    top_fids, top_scores = callbacks.select_topk_valid_frames_fn(sims_comb_all, valid_mask, search_depth)
                     vis_hits = list(zip(top_fids, top_scores))
             else:
                 stage2_retrieval_path = "legacy_union_numpy"
-                top768_fids, _ = pipeline._select_topk_valid_frames(sims_768_all, valid_mask, search_depth)
-                top864_fids, _ = pipeline._select_topk_valid_frames(sims_864_all, valid_mask, search_depth)
+                top768_fids, _ = callbacks.select_topk_valid_frames_fn(sims_768_all, valid_mask, search_depth)
+                top864_fids, _ = callbacks.select_topk_valid_frames_fn(sims_864_all, valid_mask, search_depth)
                 cand_fids_arr = np.unique(np.asarray(top768_fids + top864_fids, dtype=np.int64))
                 if cand_fids_arr.size == 0:
                     vis_hits = []
@@ -447,34 +477,34 @@ def run_visual_and_videoprism_stage(
                     sims_comb = (w_768 * sims_768_all[cand_fids_arr] + w_864 * sims_864_all[cand_fids_arr]).astype(np.float32)
                     scored_union = [(int(cand_fids_arr[i]), float(sims_comb[i])) for i in range(cand_fids_arr.size)]
                     scored_union.sort(key=lambda x: (-x[1], x[0]))
-                    if pipeline.video_proposal_mode != "frame_topk":
-                        vis_hits, video_proposal_stats = pipeline._build_video_level_visual_proposals(
+                    if config.video_proposal_mode != "frame_topk":
+                        vis_hits, video_proposal_stats = callbacks.build_video_level_visual_proposals_fn(
                             scored_union, None, primary_q_768, filters
                         )
                     else:
                         vis_hits = scored_union[:search_depth]
         else:
             stage2_retrieval_path = "faiss_fallback"
-            if pipeline.aug_index is not None and pipeline.aug_index.ntotal > 0:
+            if index_view.aug_index is not None and index_view.aug_index.ntotal > 0:
                 fetch_k = (
-                    min(int(pipeline.aug_index.ntotal), max(search_depth * 4, search_depth + 256))
+                    min(int(index_view.aug_index.ntotal), max(search_depth * 4, search_depth + 256))
                     if filters
-                    else min(int(pipeline.aug_index.ntotal), search_depth)
+                    else min(int(index_view.aug_index.ntotal), search_depth)
                 )
-                _, id_864 = pipeline.aug_index.search(primary_q_864_mat, fetch_k)
+                _, id_864 = index_view.aug_index.search(primary_q_864_mat, fetch_k)
                 raw_ids_864 = [int(x) for x in id_864[0].tolist()]
             else:
-                sims_864_all = (pipeline.augmented_embeddings @ primary_q_864_mat.reshape(-1)).astype(np.float32)
-                valid_mask_864 = pipeline._build_stage2_valid_mask(len(sims_864_all), filters)
-                raw_ids_864, _ = pipeline._select_topk_valid_frames(sims_864_all, valid_mask_864, search_depth)
+                sims_864_all = (index_view.augmented_embeddings @ primary_q_864_mat.reshape(-1)).astype(np.float32)
+                valid_mask_864 = callbacks.build_stage2_valid_mask_fn(len(sims_864_all), filters)
+                raw_ids_864, _ = callbacks.select_topk_valid_frames_fn(sims_864_all, valid_mask_864, search_depth)
 
-            if pipeline.index is not None and pipeline.index.ntotal > 0:
+            if index_view.index is not None and index_view.index.ntotal > 0:
                 fetch_768 = (
-                    min(int(pipeline.index.ntotal), max(search_depth * 4, search_depth + 256))
+                    min(int(index_view.index.ntotal), max(search_depth * 4, search_depth + 256))
                     if filters
-                    else min(int(pipeline.index.ntotal), search_depth)
+                    else min(int(index_view.index.ntotal), search_depth)
                 )
-                _, id_768 = pipeline.index.search(primary_q_768, fetch_768)
+                _, id_768 = index_view.index.search(primary_q_768, fetch_768)
                 raw_ids_768 = [int(x) for x in id_768[0].tolist()]
             else:
                 raw_ids_768 = []
@@ -482,53 +512,53 @@ def run_visual_and_videoprism_stage(
             cand_fids = [
                 fid
                 for fid in dict.fromkeys(raw_ids_768 + raw_ids_864)
-                if fid in pipeline.keyframe_map
-                and pipeline._video_passes_filters(pipeline.keyframe_map[fid]["video_id"], filters)
+                if fid in index_view.keyframe_map
+                and callbacks.video_passes_filters_fn(index_view.keyframe_map[fid]["video_id"], filters)
             ]
             if not cand_fids:
                 vis_hits = []
             else:
-                if pipeline.all_embeddings is not None and len(pipeline.all_embeddings) > max(cand_fids, default=-1):
-                    cand_mat_768 = pipeline.all_embeddings[cand_fids]
-                elif pipeline.augmented_embeddings is not None and len(pipeline.augmented_embeddings) > max(cand_fids, default=-1):
-                    cand_mat_768 = pipeline.augmented_embeddings[cand_fids, :768]
+                if index_view.all_embeddings is not None and len(index_view.all_embeddings) > max(cand_fids, default=-1):
+                    cand_mat_768 = index_view.all_embeddings[cand_fids]
+                elif index_view.augmented_embeddings is not None and len(index_view.augmented_embeddings) > max(cand_fids, default=-1):
+                    cand_mat_768 = index_view.augmented_embeddings[cand_fids, :768]
                 else:
                     cand_mat_768 = np.zeros((len(cand_fids), 768), dtype=np.float32)
-                cand_mat_864 = pipeline.augmented_embeddings[cand_fids]
+                cand_mat_864 = index_view.augmented_embeddings[cand_fids]
                 sims_768 = (cand_mat_768 @ primary_q_768.T).flatten()
                 sims_864 = (cand_mat_864 @ primary_q_864_mat.T).flatten()
                 sims_comb = w_768 * sims_768 + w_864 * sims_864
                 scored_visual = [(int(cand_fids[i]), float(sims_comb[i])) for i in range(len(cand_fids))]
                 scored_visual.sort(key=lambda x: (-x[1], x[0]))
-                if pipeline.video_proposal_mode != "frame_topk":
-                    vis_hits, video_proposal_stats = pipeline._build_video_level_visual_proposals(
+                if config.video_proposal_mode != "frame_topk":
+                    vis_hits, video_proposal_stats = callbacks.build_video_level_visual_proposals_fn(
                         scored_visual, None, primary_q_768, filters
                     )
                 else:
                     vis_hits = scored_visual[:search_depth]
 
-    if pipeline.video_proposal_mode == "frame_topk" and len(vis_hits) > pipeline.search_depth:
-        vis_hits = pipeline._deduplicate_burst_visual_hits(
-            vis_hits, pipeline.keyframe_map, pipeline.search_depth, min_pts_gap=0.55
+    if config.video_proposal_mode == "frame_topk" and len(vis_hits) > config.search_depth:
+        vis_hits = callbacks.deduplicate_burst_visual_hits_fn(
+            vis_hits, index_view.keyframe_map, config.search_depth, min_pts_gap=0.55
         )
 
     for fid, raw_score in vis_hits:
-        info = pipeline.keyframe_map[fid]
+        info = index_view.keyframe_map[fid]
         vid = info["video_id"]
         t_sec = info["pts_time"]
         final_score = raw_score
         obj_boost = 0.0
         if obj_reqs and ablation_config != "A0":
-            detector_ran = vid in pipeline.detector_covered_videos
-            obj_summary = pipeline.keyframe_obj_summary.get(fid)
+            detector_ran = vid in index_view.detector_covered_videos
+            obj_summary = index_view.keyframe_obj_summary.get(fid)
             if obj_summary is not None:
                 obj_boost = _fast_object_boost_from_summary(obj_reqs, obj_summary, detector_ran=detector_ran)
             else:
-                nearby_objs = pipeline.keyframe_obj_window.get(fid)
+                nearby_objs = index_view.keyframe_obj_window.get(fid)
                 if nearby_objs is None:
-                    v_objs = pipeline.video_objects.get(vid, [])
+                    v_objs = index_view.video_objects.get(vid, [])
                     if v_objs:
-                        pts_arr = pipeline.video_obj_pts.get(vid)
+                        pts_arr = index_view.video_obj_pts.get(vid)
                         if pts_arr is not None:
                             lo_idx = bisect_left(pts_arr, t_sec - 3.5)
                             hi_idx = bisect_right(pts_arr, t_sec + 3.5)
@@ -550,7 +580,7 @@ def run_visual_and_videoprism_stage(
             "obj_boost": float(obj_boost),
         })
 
-    pipeline._active_query_sims = {
+    active_query_sims = {
         "q_864": primary_q_864,
         "q_768": primary_q_768,
         "sims_768_all": active_sims_768_all,
@@ -563,20 +593,20 @@ def run_visual_and_videoprism_stage(
     vp_retrieval_res: VideoPrismRetrievalResult | None = None
     vp_rank_map: dict[str, int] = {}
     if (
-        pipeline.enable_videoprism
-        and pipeline.videoprism_retriever is not None
-        and pipeline.videoprism_retriever.available
+        config.enable_videoprism
+        and index_view.videoprism_retriever is not None
+        and index_view.videoprism_retriever.available
         and ablation_config == "A5"
     ):
         allowed_vids_vp: set[str] | None = None
         if filters:
             allowed_vids_vp = {
-                v for v in pipeline.videoprism_retriever.video_ids if pipeline._video_passes_filters(v, filters)
+                v for v in index_view.videoprism_retriever.video_ids if callbacks.video_passes_filters_fn(v, filters)
             }
-        vp_retrieval_res = pipeline.videoprism_retriever.retrieve_parallel(
+        vp_retrieval_res = index_view.videoprism_retriever.retrieve_parallel(
             query=query,
             clauses=sub_clauses,
-            top_n=pipeline.videoprism_top_n,
+            top_n=config.videoprism_top_n,
             allowed_video_ids=allowed_vids_vp,
         )
         if vp_retrieval_res.status == "ok":
@@ -602,6 +632,7 @@ def run_visual_and_videoprism_stage(
             grounder_traces=grounder_traces,
             grounder_backend_telemetry=grounder_backend_telemetry,
             viterbi_availability=viterbi_availability,
+            active_query_sims=active_query_sims,
             t_faiss_end=t_faiss_end,
         ),
         video_seq_scores,
