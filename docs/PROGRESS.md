@@ -1,5 +1,11 @@
 # Tiến độ triển khai VIDENTRA
 
+## 30/12/2026 — Tách các phụ thuộc còn lại của ActivityNet, TVR và Modal
+
+- Chuyển phần trích xuất và đánh giá vào [thư viện](../PROJECT.md). Subprocess TVR gọi trực tiếp API đánh giá. Hai import Modal cũ chuyển tiếp vào `videntra.ops`. Giữ nguyên nội dung hai file VPRG khóa SHA-256.
+- Số cặp phụ thuộc giữa runner sau khi phân giải shim giảm từ 16 xuống 6. Sáu caller dùng chung `scripts.eval_vprg_benchmark`. Không phát hiện vòng import tĩnh hoặc import ngược từ thư viện. Hiện có 79 shim và 5 script triển khai ở gốc. Bổ sung kiểu tài nguyên cho stage, kiểm tra import trong chuỗi Python của subprocess TVR và test tương thích đường dẫn cũ.
+- Windows CPU, bản sạch từ Git index kèm evaluator TVR đúng hash. `python -m videntra doctor` trả 0, chưa có tài sản phục vụ. `python -m pytest -q --tb=short` đạt 1.592 passed, 6 skipped, 4 warnings. Ruff F821/F822/F823 sạch. Đã chạy `graphify update .`. Không train, không gọi cloud hoặc chạy benchmark niêm phong.
+
 ## 30/12/2026 — Review độc lập P7–P12 trước khi push
 
 - Hủy lượt CI 52706963051 khi log dừng ở 4% sau gần 9 phút chạy pytest. Bật log từng test và dump stack sau 60 giây. Dùng `spawn` cho test hai tiến trình tranh khóa để tránh kế thừa thread pool khi fork trên Linux. Log cũ chưa đủ xác định nguyên nhân.

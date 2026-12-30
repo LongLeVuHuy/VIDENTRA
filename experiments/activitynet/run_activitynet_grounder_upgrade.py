@@ -25,11 +25,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from videntra.storage.media_keys import normalize_media_key  # noqa: E402
-from scripts.run_activitynet_videocomp_pipeline import (  # noqa: E402
+from videntra.benchmarks.activitynet_extraction import (  # noqa: E402
     DEFAULT_DATASETS_ROOT,
     DEFAULT_WORK_ROOT,
-    _run_local_extract_shards,
-    cmd_extract_split,
+    run_local_extract_shards as _run_local_extract_shards,
+    extract_split as cmd_extract_split,
     pull_modal_file,
 )
 from videntra.benchmarks.activitynet_stage1 import (  # noqa: E402
@@ -278,7 +278,7 @@ def cmd_extract_dense_top3(
         )
         num_shards = len(receipts)
     else:
-        from scripts.modal_app_functions import app as modal_app, run_l40s_extract_shard
+        from videntra.ops.modal_app import app as modal_app, run_l40s_extract_shard
         import modal  # type: ignore
 
         eff_bs = int(shard_size) if shard_size is not None else 60
@@ -711,7 +711,7 @@ def cmd_train_grounder(
             tr_npz_local, va_npz_local, gdir, epochs=int(epochs), seeds=seeds
         )
     else:
-        from scripts.modal_app_functions import app as modal_app, train_cross_event_span_net_on_gpu, vol
+        from videntra.ops.modal_app import app as modal_app, train_cross_event_span_net_on_gpu, vol
         import modal  # type: ignore
 
         with vol.batch_upload(force=True) as batch:
@@ -1267,7 +1267,7 @@ def cmd_tune_and_lock(work_root: Path) -> dict[str, Any]:
 
     # Paired bootstrap CI vs Phase B Locked Champion & Uniform Split on Valid-Confirm
     vc_lock_b = json.loads((work_root / "champion_lock_receipt.json").read_text(encoding="utf-8"))
-    from scripts.run_activitynet_videocomp_pipeline import _evaluate_split_cpu_methods
+    from videntra.evaluation.activitynet_split import evaluate_split_cpu_methods as _evaluate_split_cpu_methods
 
     phase_b_vc = _evaluate_split_cpu_methods(
         work_root,
@@ -1356,7 +1356,7 @@ def cmd_eval_tests(
                     work_root, split=sp_t, top_k=3, num_frames=128, shard_size=None, backend=backend, datasets_root=datasets_root
                 )
 
-    from scripts.run_activitynet_videocomp_pipeline import _evaluate_split_cpu_methods
+    from videntra.evaluation.activitynet_split import evaluate_split_cpu_methods as _evaluate_split_cpu_methods
 
     results_by_split: dict[str, Any] = {}
     for sp_t in ("test", "fresh_test"):

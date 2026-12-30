@@ -3,9 +3,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import sqlite3
+
+    import faiss
+
+    from videntra.localization.span_grounder import JointMultiEventGrounder
+    from videntra.localization.vpg_transformer import JointVPGTransformerGrounder
+    from videntra.query.llm import AdaptiveQueryDecomposer
+    from videntra.ranking.fast_reranker import LightGBMLambdaRankReranker
+    from videntra.ranking.learned_ranker import LearnedRankerLTR
+    from videntra.relations.spatial_action_verifier import SpatialActionVerifier
+    from videntra.retrieval.videoprism_branch import VideoPrismClipRetriever
 
 from videntra.query.rules import EventClause
 from videntra.query.schemas import ModalityRoutingPlan
@@ -65,8 +78,8 @@ class VisualStageConfig:
 class VisualStageIndexView:
     """Read-only index and metadata view consumed by Stage 2 / Stage 2b."""
 
-    aug_index: Any
-    index: Any
+    aug_index: faiss.Index | None
+    index: faiss.Index | None
     augmented_embeddings: np.ndarray | None
     all_embeddings: np.ndarray | None
     coco_idf_map: Mapping[str, float]
@@ -81,7 +94,7 @@ class VisualStageIndexView:
     keyframe_obj_window: Mapping[int, Any]
     video_objects: Mapping[str, Sequence[Mapping[str, Any]]]
     video_obj_pts: Mapping[str, Sequence[float]]
-    videoprism_retriever: Any
+    videoprism_retriever: VideoPrismClipRetriever | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,9 +143,9 @@ class VisualRetrievalStageOutput:
 class LexicalStageDeps:
     """Narrow dependencies consumed by Stage 3 lexical/E5/caption retrieval."""
 
-    db_conn: Any
-    e5_text_index: Any
-    e5_caption_index: Any
+    db_conn: sqlite3.Connection | None
+    e5_text_index: faiss.Index | None
+    e5_caption_index: faiss.Index | None
     has_vlm_caption_fts: bool
     is_vlm_caption_dense_enabled_fn: Callable[[str], tuple[bool, str]]
     is_vlm_caption_lexical_enabled_fn: Callable[[str], tuple[bool, str]]
@@ -174,7 +187,7 @@ class Stage6CandidateDeps:
     all_embeddings_unit_norm: bool
     augmented_embeddings: np.ndarray | None
     temporal_context_768: np.ndarray | None
-    spatial_patches: Any
+    spatial_patches: np.ndarray | None
     video_keyframes: Mapping[str, Sequence[Mapping[str, Any]]]
     video_kf_pts: Mapping[str, Sequence[float]]
     video_kf_fids_arr: Mapping[str, np.ndarray]
@@ -182,8 +195,8 @@ class Stage6CandidateDeps:
     dedup_video_objects: Mapping[str, Sequence[Mapping[str, Any]]]
     dedup_video_obj_pts: Mapping[str, Sequence[float]]
     detector_covered_videos: set[str] | frozenset[str]
-    videoprism_retriever: Any
-    spatial_action_verifier: Any
+    videoprism_retriever: VideoPrismClipRetriever | None
+    spatial_action_verifier: SpatialActionVerifier
     stage5_seq_blend_weight: float
     is_spatial_patches_enabled_fn: Callable[[str], tuple[bool, str]]
     video_passes_filters_fn: Callable[[str, dict[str, Any] | None], bool]
@@ -197,10 +210,10 @@ class Stage6RerankDeps:
     """Narrow dependencies consumed by Stage 6 multi-signal reranking."""
 
     enable_videoprism: bool
-    videoprism_retriever: Any
+    videoprism_retriever: VideoPrismClipRetriever | None
     videoprism_rerank_top_k: int
     videoprism_rerank_weight: float
-    ltr_ranker: Any
+    ltr_ranker: LearnedRankerLTR
     ltr_blend_weight: float
     skip_ltr_on_multievent: bool
     enable_grounder_v2: bool
@@ -263,14 +276,14 @@ class FinalizeStageConfig:
 class FinalizeStageDeps:
     """Narrow dependencies and callbacks consumed by Stage 6 finalization."""
 
-    db_conn: Any
+    db_conn: sqlite3.Connection | None
     video_keyframes: Mapping[str, Sequence[Mapping[str, Any]]]
     video_durations: Mapping[str, float]
     video_kf_pts: Mapping[str, Sequence[float]]
     video_kf_fids_arr: Mapping[str, np.ndarray]
     all_embeddings: np.ndarray | None
-    videoprism_retriever: Any
-    query_decomposer: Any
+    videoprism_retriever: VideoPrismClipRetriever | None
+    query_decomposer: AdaptiveQueryDecomposer
     batch_localize_grounder_v2_fn: Callable[..., dict[str, EventChainLocalizationResult]]
     localize_grounder_v2_fn: Callable[..., EventChainLocalizationResult | None]
     compute_video_visual_curve_fn: Callable[..., tuple[list[float], np.ndarray]]
@@ -321,21 +334,21 @@ class LeanCascadeConfig:
 class LeanCascadeDeps:
     """Narrow dependencies and lazy resource loaders for the lean 3-stage VPG cascade."""
 
-    db_conn: Any
-    aug_index: Any
+    db_conn: sqlite3.Connection | None
+    aug_index: faiss.Index | None
     keyframe_map: Mapping[int, Mapping[str, Any]]
     video_durations: Mapping[str, float]
     video_keyframes: Mapping[str, Sequence[Mapping[str, Any]]]
     video_kf_matrix: Mapping[str, np.ndarray]
-    query_decomposer: Any
+    query_decomposer: AdaptiveQueryDecomposer
     ensure_mb_store_fn: Callable[[], dict[str, Any] | None]
     ensure_mb_dense128_store_fn: Callable[[], dict[str, Any] | None]
     ensure_mb_packed_and_hubness_fn: Callable[[Mapping[str, Any]], dict[str, Any] | None]
-    ensure_grounder_v2_fn: Callable[[], Any | None]
-    ensure_fast_reranker_fn: Callable[..., Any | None]
+    ensure_grounder_v2_fn: Callable[[], JointMultiEventGrounder | JointVPGTransformerGrounder | None]
+    ensure_fast_reranker_fn: Callable[..., LightGBMLambdaRankReranker | None]
     resolve_or_encode_mb_clauses_fn: Callable[..., tuple[dict[str, np.ndarray] | None, tuple[str, ...], bool]]
     shortlist_3bb_candidates_fn: Callable[..., list[tuple[str, float]]]
-    query_lexical_candidates_fn: Callable[..., Any]
+    query_lexical_candidates_fn: Callable[[str, ModalityRoutingPlan | None, dict[str, Any] | None], tuple[dict[str, dict[str, Any]], dict[str, int]]]
     batch_localize_grounder_v2_fn: Callable[..., dict[str, EventChainLocalizationResult]]
     apply_selective_relocalization_fn: Callable[..., dict[str, Any]]
     select_matching_frame_data_fn: Callable[..., Mapping[str, Any] | None]

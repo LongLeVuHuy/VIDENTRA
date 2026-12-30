@@ -12,6 +12,23 @@ import numpy as np
 import pytest
 
 
+def test_runner_compatibility_with_public_libraries(tmp_path: Path):
+    from scripts import run_activitynet_videocomp_pipeline as runner
+    from scripts import modal_videntra_worker, train_tvr_vcmr_v4
+    from videntra.ops import modal_worker
+    from videntra.benchmarks import activitynet_extraction as extraction
+    from videntra.evaluation.activitynet_split import evaluate_split_cpu_methods
+    from videntra.evaluation.tvr_vcmr_dev import evaluate_vcmr_dev_v4
+
+    assert modal_videntra_worker is modal_worker
+    assert runner.cmd_extract_split is extraction.extract_split
+    assert runner._run_local_extract_shards is extraction.run_local_extract_shards
+    assert runner._evaluate_split_cpu_methods is evaluate_split_cpu_methods
+    assert train_tvr_vcmr_v4.evaluate_vcmr_dev_v4 is evaluate_vcmr_dev_v4
+    with pytest.raises(FileNotFoundError, match="synthetic_manifest"):
+        extraction.extract_split(tmp_path, split="synthetic")
+
+
 def test_runners_use_extracted_helpers_directly() -> None:
     root = Path(__file__).resolve().parents[2]
     shared = {"select_representative_moments_by_video", "_load_split_feature_store", "_load_dense128_frame_data"}

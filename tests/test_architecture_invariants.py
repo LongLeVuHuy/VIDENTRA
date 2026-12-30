@@ -228,7 +228,7 @@ def scan_repo_import_graph(repo_root: Path = _REPO_ROOT) -> RepoImportReport:
             is_bare_stem: bool,
         ) -> None:
             resolved = resolve_alias(raw_target)
-            if resolved == mod:
+            if resolved == mod or resolved in src_mod_to_path:
                 return
             edge = ImportEdge(
                 caller=mod,
@@ -299,18 +299,8 @@ def check_disallowed_script_edges(
 _ALLOWED_SCRIPT_RUNNER_EDGES: dict[tuple[str, str], str] = {
     ("experiments.ablations.eval_hcore1_hubcal_softdrop", "scripts.eval_vprg_benchmark"): "Locked SHA-256 VPRG evaluator",
     ("experiments.ablations.eval_hcore7_complementary_fusion", "scripts.eval_vprg_benchmark"): "Locked SHA-256 VPRG evaluator",
-    ("experiments.activitynet.run_activitynet_grounder_upgrade", "experiments.activitynet.run_activitynet_videocomp_pipeline"): "Modal-coupled extract/eval orchestration",
-    ("experiments.activitynet.run_activitynet_grounder_upgrade", "scripts.modal_app_functions"): "Modal remote GPU dispatch",
-    ("experiments.activitynet.run_activitynet_videocomp_pipeline", "scripts.modal_app_functions"): "Modal remote GPU dispatch",
-    ("experiments.activitynet.run_activitynet_videocomp_pipeline", "scripts.modal_videntra_worker"): "Modal worker GPU extraction functions",
     ("experiments.vprg.eval_vprg_dev", "scripts.eval_vprg_benchmark"): "Locked SHA-256 VPRG evaluator",
     ("scripts.evaluate.eval_multiscale_vpg", "scripts.eval_vprg_benchmark"): "Locked SHA-256 VPRG evaluator",
-    ("scripts.extract_vprg_pel_features", "scripts.modal_videntra_worker"): "Locked SHA-256 VPRG extractor calling modal worker",
-    ("scripts.modal_app_functions", "scripts.modal_videntra_worker"): "Modal app wraps modal worker functions",
-    ("scripts.prepare.backfill_local_dense128", "scripts.modal_videntra_worker"): "Modal worker GPU extractor",
-    ("scripts.prepare.extract_train_clean_ext_local", "experiments.activitynet.run_activitynet_videocomp_pipeline"): "Modal pull_modal_file & root path constants",
-    ("scripts.prepare.extract_train_clean_ext_local", "scripts.modal_app_functions"): "Modal remote GPU dispatch",
-    ("scripts.prepare.extract_train_clean_ext_local", "scripts.modal_videntra_worker"): "Modal worker GPU extractor",
     ("experiments.vprg.run_vprg_dev_wave2_ablations", "scripts.eval_vprg_benchmark"): "Locked SHA-256 VPRG evaluator",
     ("experiments.vprg.run_vprg_h4_peakwin4", "scripts.eval_vprg_benchmark"): "Locked SHA-256 VPRG evaluator",
 }
@@ -345,15 +335,43 @@ def test_no_unlisted_script_or_runner_edges() -> None:
     )
 
 
+def test_only_pinned_vprg_runner_imports_remain() -> None:
+    report = scan_repo_import_graph()
+    assert {target for _, target in report.resolved_script_pairs} == {"scripts.eval_vprg_benchmark"}
+    assert set(report.resolved_script_pairs) == set(_ALLOWED_SCRIPT_RUNNER_EDGES)
+
+
+def test_tvr_eval_subprocess_uses_library_only() -> None:
+    path = _REPO_ROOT / "experiments/tvr/run_tvr_h6_continuation.py"
+    fn = next(n for n in ast.parse(path.read_text(encoding="utf-8")).body
+              if isinstance(n, ast.FunctionDef) and n.name == "run_eval_only_k50")
+    code = next(n.value for n in ast.walk(fn) if isinstance(n, ast.Constant)
+                and isinstance(n.value, str) and "import torch" in n.value)
+    modules = {n.module for n in ast.walk(ast.parse(code)) if isinstance(n, ast.ImportFrom)}
+    assert "videntra.evaluation.tvr_vcmr_dev" in modules
+    assert not any(m.startswith(("scripts.", "experiments.")) for m in modules)
+
+
 def test_modal_worker_and_app_functions_are_acyclic() -> None:
-    worker_tree = ast.parse((_REPO_ROOT / "scripts" / "modal_videntra_worker.py").read_text(encoding="utf-8"))
+    worker_tree = ast.parse((_SRC_ROOT / "ops" / "modal_worker.py").read_text(encoding="utf-8"))
     for node in ast.walk(worker_tree):
-        if isinstance(node, ast.ImportFrom) and node.module and "modal_app_functions" in node.module:
+        if isinstance(node, ast.ImportFrom) and node.module and "modal_app" in node.module:
             raise AssertionError(f"modal_videntra_worker.py still imports modal_app_functions at line {node.lineno}")
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if "modal_app_functions" in alias.name:
+                if "modal_app" in alias.name:
                     raise AssertionError(f"modal_videntra_worker.py still imports modal_app_functions at line {node.lineno}")
+
+
+def test_stage_dependencies_have_concrete_resource_types() -> None:
+    tree = ast.parse((_SRC_ROOT / "pipelines/context.py").read_text(encoding="utf-8"))
+    untyped = [
+        (cls.name, node.target.id)
+        for cls in tree.body if isinstance(cls, ast.ClassDef)
+        for node in cls.body if isinstance(node, ast.AnnAssign)
+        if isinstance(node.target, ast.Name) and ast.unparse(node.annotation) == "Any"
+    ]
+    assert not untyped
 
 
 def test_pipelines_and_fusion_do_not_accept_full_pipeline_object() -> None:
@@ -505,6 +523,8 @@ def test_modal_modules_import_in_both_orders_with_mocked_modal(first: str, secon
         "sys.modules['modal'] = m\n"
         f"importlib.import_module({first!r})\n"
         f"importlib.import_module({second!r})\n"
+        "assert sys.modules['scripts.modal_app_functions'] is sys.modules['videntra.ops.modal_app']\n"
+        "assert sys.modules['scripts.modal_videntra_worker'] is sys.modules['videntra.ops.modal_worker']\n"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"{first} -> {second} failed:\n{proc.stderr}\n{proc.stdout}"
@@ -515,8 +535,6 @@ _ALLOWED_NON_SHIM_ROOT_SCRIPTS: frozenset[str] = frozenset({
     "extract_vprg_pel_features.py",
     "kaggle_multimodal_offline_worker.py",
     "kaggle_videoprism_worker.py",
-    "modal_app_functions.py",
-    "modal_videntra_worker.py",
     "offline_processor.py",
 })
 

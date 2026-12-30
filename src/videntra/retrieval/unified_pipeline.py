@@ -25,7 +25,7 @@ import re
 import sqlite3
 import time
 import threading
-from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence
 import unicodedata
 import warnings
 
