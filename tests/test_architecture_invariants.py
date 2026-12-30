@@ -303,7 +303,7 @@ _ALLOWED_SCRIPT_RUNNER_EDGES: dict[tuple[str, str], str] = {
     ("experiments.activitynet.run_activitynet_grounder_upgrade", "scripts.modal_app_functions"): "Modal remote GPU dispatch",
     ("experiments.activitynet.run_activitynet_videocomp_pipeline", "scripts.modal_app_functions"): "Modal remote GPU dispatch",
     ("experiments.activitynet.run_activitynet_videocomp_pipeline", "scripts.modal_videntra_worker"): "Modal worker GPU extraction functions",
-    ("scripts.eval_vprg_dev", "scripts.eval_vprg_benchmark"): "Locked SHA-256 VPRG evaluator",
+    ("experiments.vprg.eval_vprg_dev", "scripts.eval_vprg_benchmark"): "Locked SHA-256 VPRG evaluator",
     ("scripts.evaluate.eval_multiscale_vpg", "scripts.eval_vprg_benchmark"): "Locked SHA-256 VPRG evaluator",
     ("scripts.extract_vprg_pel_features", "scripts.modal_videntra_worker"): "Locked SHA-256 VPRG extractor calling modal worker",
     ("scripts.modal_app_functions", "scripts.modal_videntra_worker"): "Modal app wraps modal worker functions",
@@ -311,8 +311,8 @@ _ALLOWED_SCRIPT_RUNNER_EDGES: dict[tuple[str, str], str] = {
     ("scripts.prepare.extract_train_clean_ext_local", "experiments.activitynet.run_activitynet_videocomp_pipeline"): "Modal pull_modal_file & root path constants",
     ("scripts.prepare.extract_train_clean_ext_local", "scripts.modal_app_functions"): "Modal remote GPU dispatch",
     ("scripts.prepare.extract_train_clean_ext_local", "scripts.modal_videntra_worker"): "Modal worker GPU extractor",
-    ("scripts.run_vprg_dev_wave2_ablations", "scripts.eval_vprg_benchmark"): "Locked SHA-256 VPRG evaluator",
-    ("scripts.run_vprg_h4_peakwin4", "scripts.eval_vprg_benchmark"): "Locked SHA-256 VPRG evaluator",
+    ("experiments.vprg.run_vprg_dev_wave2_ablations", "scripts.eval_vprg_benchmark"): "Locked SHA-256 VPRG evaluator",
+    ("experiments.vprg.run_vprg_h4_peakwin4", "scripts.eval_vprg_benchmark"): "Locked SHA-256 VPRG evaluator",
 }
 
 
@@ -508,3 +508,31 @@ def test_modal_modules_import_in_both_orders_with_mocked_modal(first: str, secon
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"{first} -> {second} failed:\n{proc.stderr}\n{proc.stdout}"
+
+
+_ALLOWED_NON_SHIM_ROOT_SCRIPTS: frozenset[str] = frozenset({
+    "eval_vprg_benchmark.py",
+    "extract_vprg_pel_features.py",
+    "kaggle_multimodal_offline_worker.py",
+    "kaggle_videoprism_worker.py",
+    "modal_app_functions.py",
+    "modal_videntra_worker.py",
+    "offline_processor.py",
+})
+
+
+def test_scripts_root_only_contains_shims_and_allowed_exceptions() -> None:
+    """P10 invariant: prevent new standalone scripts from accumulating at scripts/ root."""
+    scripts_dir = _REPO_ROOT / "scripts"
+    non_shims: set[str] = set()
+    for py_file in sorted(scripts_dir.glob("*.py")):
+        if py_file.name == "__init__.py":
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        if _detect_shim_target(tree) is None:
+            non_shims.add(py_file.name)
+    assert non_shims == _ALLOWED_NON_SHIM_ROOT_SCRIPTS, (
+        f"Unexpected non-shim scripts at scripts/ root: "
+        f"extra={sorted(non_shims - _ALLOWED_NON_SHIM_ROOT_SCRIPTS)}, "
+        f"missing={sorted(_ALLOWED_NON_SHIM_ROOT_SCRIPTS - non_shims)}"
+    )
