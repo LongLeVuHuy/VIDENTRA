@@ -473,4 +473,3 @@ def test_characterization_consecutive_requests_isolate_state():
     assert [m.video_id for m in third["moments"]] == ["v0", "v1"]
     assert third["diagnostics"]["original_query"] == "a cat sleeps"
     assert third["snapshot_id"] == "s_iso_3"
-

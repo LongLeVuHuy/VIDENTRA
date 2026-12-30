@@ -1,5 +1,10 @@
 # Tiến độ triển khai VIDENTRA
 
+## 30/12/2026 — Review độc lập P7–P12 trước khi push
+
+- Đo lại bằng cùng scanner trên `b4d4162` và `9f0eb38`. Số cặp phụ thuộc tĩnh giữa runner giảm 66 → 16, số lần import tên nội bộ giảm 39 → 8. Không phát hiện vòng tĩnh hoặc import ngược từ thư viện. Ngoài đồ thị còn có import `scripts.train_tvr_vcmr_v4` trong chuỗi Python chạy bằng subprocess ở `experiments/tvr/run_tvr_h6_continuation.py`. Các ngoại lệ ActivityNet, Modal và VPRG còn được liệt kê trong test kiến trúc.
+- Bản `git archive 9f0eb38` trên Windows CPU với evaluator TVR đã xác minh hash đạt 1.588 passed, 6 skipped, 4 warnings. Tái hiện và sửa lỗi thiếu `import time` ở worker huấn luyện Modal bằng mock trước lúc đọc dữ liệu. Không chạy cloud hoặc train. Sau sửa, 47 test kiến trúc, characterization và CI đạt. Lượt PR do bot tạo vẫn có thể bị GitHub giữ trước khi xét điều kiện job.
+
 ## 30/12/2026 — Đợt tái cấu trúc phụ thuộc & bảo trì P7–P12 (`refactor/p7-p12-dependency-cleanup`)
 
 - **Phạm vi & Bảo toàn:** Hoàn thành toàn bộ P7–P12 trên nhánh local `refactor/p7-p12-dependency-cleanup` (từ mốc `4d6e116`), **chỉ commit local, chưa push/PR/merge**. Bảo toàn 100% thuật toán, scoring, Champion `vpg_sota_v4/rl`, Zero Leakage (`40/40/20`), PTS contracts, dữ liệu, model, receipt, checkpoint và **2 file khóa SHA-256** (`scripts/eval_vprg_benchmark.py`: `a849b5b8e000b26abf585d80081f074609ca175722ac9d43ec43f572578c0972`; `scripts/extract_vprg_pel_features.py`: `bfcf324c24753137f66edc1d87d5ed3246a88037bf8c450907aa96e9034bbdb7`).
