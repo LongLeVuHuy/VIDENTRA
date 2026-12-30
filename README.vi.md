@@ -86,6 +86,8 @@ Toàn bộ lịch sử thí nghiệm chi tiết nằm tại [`benchmark/README.m
 
 ## 4. Khởi Chạy Nhanh & Tài Liệu Liên Quan
 
+Trên CPU, hệ thống mặc định tách truy vấn bằng luật. Khi bật LLM Transformers cục bộ, model dùng FP32 và cần thêm RAM. Hệ thống quay về luật nếu không nhận được kế hoạch hợp lệ trong thời hạn mặc định 5 giây (`VIDENTRA_LLM_DEADLINE_MS`). Xem [kiểm tra Query Decomposer trên CPU](benchmark/query_decomposer_cpu.md).
+
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1

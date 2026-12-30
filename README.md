@@ -165,6 +165,8 @@ For a clean clone without model weights or a local corpus, follow the [CI setup 
 
 ---
 
+On CPU, query decomposition defaults to rules. Explicitly enabling a local Transformers LLM keeps its weights in FP32. Allow extra RAM and expect rule fallback if the model cannot finish within the default 5 seconds (`VIDENTRA_LLM_DEADLINE_MS`). See the [CPU query diagnostic](benchmark/query_decomposer_cpu.md).
+
 ## 8. Evaluation Protocol, Related Systems & Roadmap
 
 - **Evaluation Protocol & Reproducibility:** Enforces strict `source_group_id` isolation across `train_clean` (`2,400`), `Tune` (`40%`), `Valid-Confirm` (`40%`), `Test` (`20%`), and untouched `fresh_test` (`200` `val_1` videos). All manifest/checkpoint SHA-256 hashes are frozen in [`benchmark/baseline_freeze_20261206.json`](benchmark/baseline_freeze_20261206.json).

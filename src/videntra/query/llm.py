@@ -842,11 +842,8 @@ class LocalSmallLLMBackend:
                             local_files_only=True,
                             torch_dtype=dtype,
                         ).to(device)
-                    if device == "cpu":
-                        model = self._quantize_cpu_model(model, torch)
-                        self._loaded_quant = "int8_cpu"
-                    else:
-                        self._loaded_quant = "fp16"
+                    # Dynamic INT8 on CPU corrupted Qwen query plans before validation.
+                    self._loaded_quant = "fp32" if device == "cpu" else "fp16"
 
                 model.eval()
                 self._hf_model = model
@@ -876,28 +873,6 @@ class LocalSmallLLMBackend:
         if not self.enabled:
             return False
         return bool(self._ensure_loaded())
-
-    @staticmethod
-    def _quantize_cpu_model(model: Any, torch_module: Any) -> Any:
-        """Apply dynamic int8 quantization on CPU Linear layers with safe fallback."""
-        try:
-            ao_quant = getattr(getattr(torch_module, "ao", None), "quantization", None)
-            if ao_quant is not None and hasattr(ao_quant, "quantize_dynamic"):
-                return ao_quant.quantize_dynamic(
-                    model,
-                    {torch_module.nn.Linear},
-                    dtype=torch_module.qint8,
-                )
-            legacy_quant = getattr(torch_module, "quantization", None)
-            if legacy_quant is not None and hasattr(legacy_quant, "quantize_dynamic"):
-                return legacy_quant.quantize_dynamic(
-                    model,
-                    {torch_module.nn.Linear},
-                    dtype=torch_module.qint8,
-                )
-        except Exception:
-            pass
-        return model
 
     def _invoke_sync(
         self,

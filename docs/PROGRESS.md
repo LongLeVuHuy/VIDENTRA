@@ -1,5 +1,11 @@
 # Tiến độ triển khai VIDENTRA
 
+## 30/12/2026 — Giữ FP32 khi bật Query Decomposer Transformers trên CPU
+
+- Tái hiện INT8 sinh văn bản lạc đề trên Qwen2.5-1.5B-Instruct. Bỏ bước tự lượng tử hóa CPU. Giữ mặc định dùng luật trên CPU, deadline, GPU, GGUF và protocol cache. FP32 có thể tốn thêm RAM và thời gian.
+- [Chẩn đoán trên chỉ mục mô phỏng](../benchmark/query_decomposer_cpu.md) ghi nhận 1/5 lượt đổi thứ tự hạng 2–3 khi cho sinh đủ thời gian, hạng đầu giữ nguyên. Bản sửa khớp FP32 tham chiếu ở 5/5 lượt. Hai lượt giới hạn 5 giây đều về luật như cũ.
+- Thêm test bảo toàn logits FP32 và chặn phản hồi lạc đề. Windows CPU chạy `python -m pytest -q tests/query tests/retrieval/test_unified_pipeline.py` đạt 124 test. Trên bản sao sạch, `python -m videntra doctor` thành công và `python -m pytest -q --tb=short` đạt 1.594 test, bỏ qua 6, không có cảnh báo pytest.
+
 ## 30/12/2026 — Xử lý cảnh báo PyAV và Transformer trên CI
 
 - [CI trước khi sửa](https://github.com/LongLeVuHuy/VIDENTRA/actions/runs/52710184209) ghi nhận 137 cảnh báo PyAV, 1 cảnh báo nested tensor và 3 cảnh báo INT8. Truy cập thuộc tính codec qua `stream.codec_context`, kể cả khi không có ffprobe. Giữ nguyên PTS, time base và cấu hình codec.
