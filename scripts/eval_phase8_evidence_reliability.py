@@ -32,9 +32,18 @@ import lightgbm as lgb
 import numpy as np
 from scipy.optimize import minimize
 
+from videntra.benchmarks.tune_workloads import load_tune200_workload
 from videntra.evaluation.moment_selection import select_representative_moments_by_video
-from scripts.run_corrected_relocalization_ablation import _load_calibrator
-from scripts.run_phase9_ablations import _load_tune200_workload
+from videntra.localization.selective_relocalization import (
+    load_uncertainty_calibrator as _load_calibrator,
+)
+
+_TUNE_MANIFEST = Path("work/activitynet_videocomp_20261124/splits/tune_manifest.json")
+_TUNE_IDS = Path("work/experiments/vpg_chain_upgrade_20261203/h1_tune200_pre_vlm_preds.json")
+
+
+def _load_tune200_workload() -> tuple[list[dict[str, Any]], dict[str, str]]:
+    return load_tune200_workload(_TUNE_MANIFEST, _TUNE_IDS, expected_count=200)
 from videntra.config.paths import resolve_env_db_path, resolve_env_faiss_path
 from videntra.encoders.multibackbone_text import OnlineMultiBackboneTextEncoder
 from videntra.localization.selective_relocalization import (

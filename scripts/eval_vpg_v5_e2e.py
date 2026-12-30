@@ -31,13 +31,27 @@ import numpy as np
 import psutil
 import torch
 
+from videntra.benchmarks.tune_workloads import load_tune200_workload
 from videntra.evaluation.moment_selection import select_representative_moments_by_video
-from scripts.run_corrected_relocalization_ablation import (
-    _compare_vs_base,
-    _load_calibrator,
-    _score_and_decompose,
+from videntra.evaluation.relocalization_metrics import (
+    compare_metrics_vs_base,
+    score_and_decompose_predictions as _score_and_decompose,
 )
-from scripts.run_phase9_ablations import _hardware_info, _load_tune200_workload
+from videntra.localization.selective_relocalization import (
+    load_uncertainty_calibrator as _load_calibrator,
+)
+from videntra.runtime.telemetry import collect_hardware_info as _hardware_info
+
+_TUNE_MANIFEST = Path("work/activitynet_videocomp_20261124/splits/tune_manifest.json")
+_TUNE_IDS = Path("work/experiments/vpg_chain_upgrade_20261203/h1_tune200_pre_vlm_preds.json")
+
+
+def _load_tune200_workload() -> tuple[list[dict[str, Any]], dict[str, str]]:
+    return load_tune200_workload(_TUNE_MANIFEST, _TUNE_IDS, expected_count=200)
+
+
+def _compare_vs_base(evals: dict[str, dict[str, Any]], base_id: str, queries: list[dict[str, Any]]) -> dict[str, Any]:
+    return compare_metrics_vs_base(evals, base_id, queries, seed=20261213, n_resamples=10000)
 from videntra.config.paths import resolve_env_db_path, resolve_env_faiss_path
 from videntra.encoders.multibackbone_text import OnlineMultiBackboneTextEncoder
 from videntra.evaluation.multievent_evaluator import paired_source_group_bootstrap_ci

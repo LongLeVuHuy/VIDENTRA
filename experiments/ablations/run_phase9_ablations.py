@@ -39,6 +39,13 @@ from videntra.evaluation.provenance import (
 )
 from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
 
+from videntra.benchmarks.tune_workloads import load_tune200_workload
+from videntra.localization.selective_relocalization import load_uncertainty_calibrator
+from videntra.runtime.telemetry import (
+    collect_hardware_info as _hardware_info,
+    get_git_provenance as _git_provenance,
+)
+
 ROOT = Path("work/activitynet_videocomp_20261124")
 MANIFEST = ROOT / "splits/tune_manifest.json"
 IDS_FILE = Path("work/experiments/vpg_chain_upgrade_20261203/h1_tune200_pre_vlm_preds.json")
@@ -50,48 +57,12 @@ REPORT_MD = Path("benchmark/ablation_report_20261213.md")
 SEED = 20261213
 
 
-def _git_provenance() -> dict[str, Any]:
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], text=True).strip())
-    return {"git_commit": commit, "git_dirty": dirty}
-
-
-def _hardware_info() -> dict[str, Any]:
-    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
-    vram_total_mib = (
-        round(torch.cuda.get_device_properties(0).total_memory / (2**20), 2)
-        if torch.cuda.is_available()
-        else 0.0
-    )
-    return {
-        "os": platform.platform(),
-        "python": platform.python_version(),
-        "torch": torch.__version__,
-        "cpu": platform.processor(),
-        "ram_total_gib": round(psutil.virtual_memory().total / (2**30), 2),
-        "gpu": gpu_name,
-        "vram_total_mib": vram_total_mib,
-    }
-
-
 def _load_tune200_workload() -> tuple[list[dict[str, Any]], dict[str, str]]:
-    ids = set(json.loads(IDS_FILE.read_text(encoding="utf8"))["preds"])
-    records = json.loads(MANIFEST.read_text(encoding="utf8"))["activitynet"]["records"]
-    queries = [q for q in records if q["task_kind"] == "captions" and q["query_id"] in ids]
-    assert len(queries) == 200 and {q["query_id"] for q in queries} == ids
-    texts = {q["query_id"]: q["query_text"] for q in queries}
-    return queries, texts
+    return load_tune200_workload(MANIFEST, IDS_FILE, expected_count=200)
 
 
 def _default_calibrator() -> dict[str, float]:
-    summary = MODELS_DIR / "training_summary.json"
-    if summary.exists():
-        data = json.loads(summary.read_text(encoding="utf8"))
-        unc = data.get("uncertainty") or {}
-        if "platt_a" in unc and "platt_b" in unc:
-            return {"platt_a": float(unc["platt_a"]), "platt_b": float(unc["platt_b"])}
-        return dict(data.get("platt_calibrator", {"platt_a": 1.0, "platt_b": 0.0}))
-    return {"platt_a": 1.0, "platt_b": 0.0}
+    return load_uncertainty_calibrator(MODELS_DIR, default_on_missing=True)
 
 
 def build_ablation_specs() -> dict[str, dict[str, Any]]:

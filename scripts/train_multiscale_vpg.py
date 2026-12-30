@@ -31,19 +31,21 @@ if str(_REPO_ROOT) not in sys.path:
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from scripts.run_activitynet_grounder_upgrade import (
+from videntra.benchmarks.activitynet_stage1 import (
     DEFAULT_UPGRADE_SEED,
-    _split_train_clean_internal,
+    split_train_clean_internal as _split_train_clean_internal,
 )
-from videntra.storage.feature_store import load_split_feature_store as _load_split_feature_store
-from scripts.train_vpg_transformer import (
+from videntra.evaluation.chain_diagnostics import (
+    evaluate_vpg_packed_buckets as _evaluate_packed_buckets,
+)
+from videntra.localization.vpg_training_utils import (
     BACKBONE_DIMS_3BB,
-    _build_query_records,
-    _evaluate_packed_buckets,
-    _free_cuda,
-    _pack_gpu_buckets,
-    _slice_gpu_batch,
+    build_vpg_query_records as _build_query_records,
+    pack_vpg_gpu_buckets as _pack_gpu_buckets,
+    slice_vpg_gpu_batch as _slice_gpu_batch,
 )
+from videntra.runtime.telemetry import free_cuda as _free_cuda
+from videntra.storage.feature_store import load_split_feature_store as _load_split_feature_store
 from videntra.localization.counterfactual_negatives import (
     _ACTOR_SWAP_MAP,
     _OBJECT_CATEGORIES,

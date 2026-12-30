@@ -516,3 +516,105 @@ def paired_bootstrap_tvr_vcmr(
         "rescued": rescued,
         "broken": broken,
     }
+
+
+def evaluate_svmr_dev_v4(
+    model: Any,
+    dev_rows: Sequence[Mapping[str, Any]],
+    dev_vid2dur_idx: Mapping[str, Mapping[str, Any]],
+    bank: Any,
+    device: Any,
+    *,
+    batch_size: int = 32,
+) -> dict[str, Any]:
+    """Evaluate Single-Video Moment Retrieval (SVMR) + v/t/vt breakdown on GT videos."""
+    import torch
+
+    from videntra.benchmarks.tvr.model_vcmr_v4 import decode_vcmr_v4_spans
+    from videntra.benchmarks.tvr.postprocess_vcmr import zero_starvation_per_video_nms
+    from videntra.benchmarks.tvr_training import last_valid_lengths_cpu
+
+    model.eval()
+    is_cuda = device.type == "cuda"
+    in_dtype = torch.float16 if is_cuda else torch.float32
+    vmap = dev_vid2dur_idx["val"] if ("val" in dev_vid2dur_idx and isinstance(dev_vid2dur_idx["val"], Mapping)) else dev_vid2dur_idx
+    dev_vid2idx = {vn: int(info[1] if isinstance(info, (list, tuple)) else info["idx"]) for vn, info in vmap.items()}
+    dev_vid2dur = {vn: float(info[0] if isinstance(info, (list, tuple)) else info["duration"]) for vn, info in vmap.items()}
+    sub_nz_by_vid = {
+        vn: ((np.abs(sa.astype(np.float32)).sum(axis=-1) > 1e-3) if sa.shape[0] > 0 else np.zeros((0,), dtype=bool))
+        for vn, sa in bank.sub_feats.items()
+    }
+
+    q_order = sorted((min(100, int(bank.vis_feats[str(r["vid_name"])].shape[0])), i) for i, r in enumerate(dev_rows))
+    preds_map: dict[int, dict[str, Any]] = {}
+    with torch.inference_mode():
+        for st in range(0, len(q_order), batch_size):
+            sub_rows = [dev_rows[i] for _, i in q_order[st : st + batch_size]]
+            bs = len(sub_rows)
+            q_max = min(30, max(1, max(int(bank.query_feats[int(r["desc_id"])].shape[0]) for r in sub_rows)))
+            t_max = min(100, max(1, max(int(bank.vis_feats[str(r["vid_name"])].shape[0]) for r in sub_rows)))
+
+            qf_cpu = torch.zeros((bs, q_max, 768), dtype=in_dtype)
+            qm_cpu = torch.zeros((bs, q_max), dtype=torch.bool)
+            vf_cpu = torch.zeros((bs, 1, t_max, 4352), dtype=in_dtype)
+            vm_cpu = torch.zeros((bs, 1, t_max), dtype=torch.bool)
+            sf_cpu = torch.zeros((bs, 1, t_max, 768), dtype=in_dtype)
+            sm_cpu = torch.zeros((bs, 1, t_max), dtype=torch.bool)
+
+            for bi, r in enumerate(sub_rows):
+                qa = bank.query_feats[int(r["desc_id"])]
+                nq = min(int(qa.shape[0]), q_max)
+                if nq > 0:
+                    qf_cpu[bi, :nq] = torch.from_numpy(qa[:nq]).to(dtype=in_dtype)
+                    qm_cpu[bi, :nq] = True
+                vn = str(r["vid_name"])
+                va = bank.vis_feats[vn]
+                nv = min(int(va.shape[0]), t_max)
+                if nv > 0:
+                    vf_cpu[bi, 0, :nv] = torch.from_numpy(va[:nv]).to(dtype=in_dtype)
+                    vm_cpu[bi, 0, :nv] = True
+                sa = bank.sub_feats[vn]
+                ns = min(int(sa.shape[0]), nv if nv > 0 else t_max)
+                if ns > 0:
+                    sf_cpu[bi, 0, :ns] = torch.from_numpy(sa[:ns]).to(dtype=in_dtype)
+                    sm_cpu[bi, 0, :ns] = torch.from_numpy(sub_nz_by_vid[vn][:ns])
+
+            lengths_cpu = {"fus": last_valid_lengths_cpu(vm_cpu | sm_cpu)}
+            qf = qf_cpu.to(device, non_blocking=is_cuda)
+            qm = qm_cpu.to(device, non_blocking=is_cuda)
+            vf = vf_cpu.to(device, non_blocking=is_cuda)
+            vm = vm_cpu.to(device, non_blocking=is_cuda)
+            sf = sf_cpu.to(device, non_blocking=is_cuda)
+            sm = sm_cpu.to(device, non_blocking=is_cuda)
+
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=is_cuda):
+                out = model(qf, qm, vf, vm, sf, sm, lengths_cpu=lengths_cpu, eval_only=True)
+            fus = out["fus"]
+            fmask = out["fus_mask"].reshape(bs, 1, t_max)
+            for bi, r in enumerate(sub_rows):
+                vn = str(r["vid_name"])
+                cands = decode_vcmr_v4_spans(
+                    b_st=fus["b_st"][bi : bi + 1],
+                    b_ed=fus["b_ed"][bi : bi + 1],
+                    delta_st=fus["delta_st"][bi : bi + 1],
+                    delta_ed=fus["delta_ed"][bi : bi + 1],
+                    valid_mask=fmask[bi],
+                    vr_scores=np.array([1.0], dtype=np.float32),
+                    vid_names=[vn],
+                    vid_durs=[dev_vid2dur[vn]],
+                    alpha_vr=0.0,
+                    max_pred_l=model.max_pred_l,
+                    per_video_top_m=100,
+                )
+                nms_kept = zero_starvation_per_video_nms(
+                    cands, iou_thr=0.7, per_video_top_m=100, per_video_max_keep=100, max_after_nms=100
+                )
+                did_int = int(r["desc_id"])
+                preds_map[did_int] = {
+                    "desc_id": did_int,
+                    "desc": str(r["desc"]),
+                    "predictions": [[dev_vid2idx[p[0]], round(p[1], 3), round(p[2], 3), round(p[3], 5)] for p in nms_kept],
+                }
+
+    ordered = [preds_map[int(r["desc_id"])] for r in dev_rows]
+    return evaluate_tvr_svmr({"video2idx": dev_vid2idx, "SVMR": ordered}, list(dev_rows), iou_thds=(0.5, 0.7), verbose=False)

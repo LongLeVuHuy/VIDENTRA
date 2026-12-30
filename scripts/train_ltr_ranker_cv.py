@@ -724,7 +724,7 @@ def extract_dev859_ltr_dataset(
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
 
-    from scripts.run_validation_benchmark import load_validation_queries
+    from videntra.benchmarks.tune_workloads import load_validation_queries
     from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
     import torch
 

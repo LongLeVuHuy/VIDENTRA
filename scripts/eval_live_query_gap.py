@@ -35,101 +35,10 @@ from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
 
 
 # 18 paired natural EN / VI user paraphrases across K=3 (6), K=4 (6), K>=5 (6) on Tune
-PARAPHRASE_PAIRS: list[dict[str, str]] = [
-    # K=3
-    {
-        "query_id": "anet_cap_train_-4VuHlphgL4",
-        "en": "a guy wearing head protection stands behind a sofa then wraps the couch with plastic and tapes it down before talking to the camera",
-        "vi": "một người đàn ông đội đồ bảo hộ đầu đứng sau ghế sofa, sau đó bọc ghế bằng nilon và dán băng dính rồi nói chuyện với máy quay",
-    },
-    {
-        "query_id": "anet_cap_train_-XCESzrIWXA",
-        "en": "people play indoor soccer then two men hug on the field and someone kicks the ball into the net",
-        "vi": "mọi người đang chơi bóng đá trong nhà, hai người đàn ông ôm nhau trên sân rồi có người sút bóng vào khung thành",
-    },
-    {
-        "query_id": "anet_cap_train_-vKXPND_mD8",
-        "en": "a man in green leads a camel while two riders sit on its back and another man walks beside the camel",
-        "vi": "một người đàn ông mặc đồ xanh lá dắt lạc đà trong khi hai người ngồi trên lưng lạc đà và một người khác đi bộ bên cạnh",
-    },
-    {
-        "query_id": "anet_cap_train_0OxOI3sAIrM",
-        "en": "a woman sits on a floor mat while a man explains how to use a bowflex machine then she lies back and does situps as he keeps speaking",
-        "vi": "một người phụ nữ ngồi trên thảm sàn, người đàn ông hướng dẫn cách dùng máy tập bowflex rồi cô nằm xuống gập bụng trong khi anh tiếp tục nói",
-    },
-    {
-        "query_id": "anet_cap_train_0PyY_iHBZHk",
-        "en": "a host talks to the camera over water polo footage then clips show players hitting the ball and the host interviewing another man followed by players laughing in the pool",
-        "vi": "một người dẫn chương trình nói trước máy quay xen kẽ cảnh chơi bóng nước, sau đó chiếu cảnh vận động viên đánh bóng và người dẫn nói chuyện với người khác rồi cảnh mọi người cười đùa trong hồ bơi",
-    },
-    {
-        "query_id": "anet_cap_train_0gm_g4rYCic",
-        "en": "a big group rides a raft down a river with a kayaker beside them and then they drift into the river rapids",
-        "vi": "một nhóm đông người ngồi trên bè trên sông, có người chèo thuyền kayak bên cạnh rồi cả nhóm trôi vào đoạn thác ghềnh",
-    },
-    # K=4
-    {
-        "query_id": "anet_cap_train_0_GpcrCLdag",
-        "en": "a boy eats a thin waffle then an older woman drinks water from a small glass next a young boy dips his hand into a parfait and eats it with a spoon and finally a boy eats a spoonful of milkshake with waffles",
-        "vi": "đầu tiên một cậu bé ăn bánh quế mỏng, sau đó một bà cụ uống nước từ cốc nhỏ, tiếp theo một cậu bé khác dùng thìa ăn parfait và cuối cùng một cậu bé ăn một thìa sữa lắc có bánh quế",
-    },
-    {
-        "query_id": "anet_cap_train_1SouLWwpbvU",
-        "en": "people in workout clothes step up and down on stair steps then turn around dancing faster on the steps midway the instructor walks around the room and afterward they put the steps against the wall and return to their spots",
-        "vi": "nhiều người mặc đồ tập bước lên xuống trên bục tập, sau đó xoay người nhảy nhanh hơn, giữa buổi huấn luyện viên bước xuống đi quanh lớp rồi cuối cùng họ cất bục tập sát tường và quay lại vị trí",
-    },
-    {
-        "query_id": "anet_cap_train_1Y1pKGFm-pQ",
-        "en": "a young man applies lipstick then two TV reporters speak in a studio with an audience next the young man brushes makeup onto his face while audience members talk and finally he shows his made-up face",
-        "vi": "một thanh niên thoa son môi, tiếp theo hai phóng viên nói chuyện trên trường quay có khán giả, sau đó chàng trai đánh phấn lên mặt trong lúc khán giả trò chuyện và cuối cùng khoe khuôn mặt đã trang điểm",
-    },
-    {
-        "query_id": "anet_cap_train_1bcm3LHTI_w",
-        "en": "colored title text appears on a black screen then a man sits outside tapping a wooden box with his fingers and bouncing his feet next a lookalike man comes out a door to play a bongo beside him and a third lookalike comes out to play bongo too",
-        "vi": "màn hình đen hiện dòng chữ nhiều màu, sau đó một người đàn ông ngồi ngoài trời gõ tay lên thùng gỗ, tiếp theo một người giống hệt bước ra cửa ngồi đánh trống bongo bên cạnh và người thứ ba giống hệt cũng bước ra đánh trống",
-    },
-    {
-        "query_id": "anet_cap_train_1dFLeGRT0NQ",
-        "en": "a boy speaks into a microphone at a podium then girls gather on stage and start dancing with hula hoops and when they finish one girl collects the hoops while the audience applauds as the curtain closes",
-        "vi": "một cậu bé đứng trên bục nói vào micro, sau đó một nhóm bé gái lên sân khấu bắt đầu nhảy múa với vòng lắc, khi kết thúc một bạn gom vòng lại và khán giả vỗ tay lúc màn kéo đóng",
-    },
-    {
-        "query_id": "anet_cap_train_2Mw-3jScc0M",
-        "en": "an aerial shot shows a field and animals then people gather near a dartboard and chop logs next they prepare a boat and go water skiing and wakeboarding and at the end everyone relaxes on the boat",
-        "vi": "cảnh quay từ trên cao cho thấy cánh đồng và động vật, sau đó mọi người tụ tập quanh bảng phi tiêu rồi bổ củi, tiếp theo họ chuẩn bị thuyền để lướt ván nước và cuối cùng thư giãn trên thuyền",
-    },
-    # K>=5
-    {
-        "query_id": "anet_cap_train_0MtST08F2Xc",
-        "en": "someone in blue pants rakes fallen leaves while a black dog and a white dog jump around then the white dog tries to bite the rake both dogs play around trying to bite it and the person moves the rake in circles as they jump",
-        "vi": "một người mặc quần xanh đang cào lá rụng, hai chú chó đen và trắng nhảy xung quanh, chú chó trắng cố cắn chiếc cào, cả hai con chó đùa nghịch đòi cắn cào và người đó xoay chiếc cào thành vòng tròn khi chúng nhảy quanh",
-    },
-    {
-        "query_id": "anet_cap_train_0qTzoVjsMpQ",
-        "en": "a man fills a hookah with water on a table puts tobacco in the bowl covered with foil pokes holes in the foil places it on top of the hookah and then takes a puff and blows out smoke",
-        "vi": "một người đàn ông đổ nước vào bình shisha đặt trên bàn, cho thuốc vào chén và bọc giấy bạc, chọc nhiều lỗ lên giấy bạc, đặt lên đỉnh bình shisha rồi hút và thổi khói",
-    },
-    {
-        "query_id": "anet_cap_train_19fGZFUE7yE",
-        "en": "a man in a black tuxedo talks to the camera while someone walks behind him then a group walks past in the background next a poker game is shown an odd man appears in front of the camera and finally cards are dealt before fading to black",
-        "vi": "một người đàn ông mặc vest đen nói trước máy quay trong khi một người đi ngang phía sau rồi một nhóm người đi qua nền, tiếp theo là cảnh chơi bài poker, một người đàn ông lạ xuất hiện trước ống kính và cuối cùng người đầu tiên xuất hiện lại rồi chia bài trước khi màn hình tối dần",
-    },
-    {
-        "query_id": "anet_cap_train_-yOwB5rvMAo",
-        "en": "a blonde woman yells near a bridge then a brunette hands her purple and red yarn next the blonde woman imagines it and is in an interview after a group in a classroom happily knits with yarn the blonde woman laughs hysterically imagining the yarn woman and the group shows off their yarn",
-        "vi": "một phụ nữ tóc vàng la hét bên cây cầu, một phụ nữ tóc nâu đưa len tím và đỏ cho cô, cô tóc vàng tưởng tượng cảnh đó rồi trả lời phỏng vấn, tiếp theo một nhóm người trong lớp vui vẻ đan len, cô tóc vàng cười ngặt nghẽo khi tưởng tượng thấy người phụ nữ đưa len và cả nhóm giơ len lên khoe",
-    },
-    {
-        "query_id": "anet_cap_train_-L-LiCO1v-s",
-        "en": "a man talks in front of orange flowers a small dog lies on the floor a shower head is shown a woman sits on a bed with the dog then they get in the shower she sprays the dog holds up a bottle dries the dog with a white towel and a robot dances on screen",
-        "vi": "một người đàn ông nói trước hoa màu cam, chú chó nhỏ nằm trên sàn, cảnh vòi hoa sen, người phụ nữ ngồi trên giường cùng chó rồi bế chó vào phòng tắm xịt nước, giơ chai sữa tắm, lau khô chó bằng khăn trắng và một con robot nhảy trên màn hình",
-    },
-    {
-        "query_id": "anet_cap_train_-rKS00dzFxQ",
-        "en": "a man and woman talk by a table with a mashed potato recipe he peels and cuts potatoes into a yellow pot adds salt garlic and leaves she cuts butter and pours milk into a saucepan he cooks them on the stove then mashes the potatoes with salt milk pepper and water until the finished mashed potatoes sit on the counter",
-        "vi": "một người đàn ông và phụ nữ nói chuyện bên bàn có công thức khoai tây nghiền, anh gọt cắt khoai vào nồi vàng thêm muối tỏi và lá, cô cắt bơ đổ sữa vào chảo, anh đun trên bếp rồi nghiền khoai với muối sữa tiêu và nước cho đến khi món khoai tây nghiền hoàn thành trên bàn",
-    },
-]
+from videntra.evaluation.chain_diagnostics import (
+    PARAPHRASE_PAIRS,
+    select_primary_by_video as _select_primary_by_vid,
+)
 
 
 def _sha256_file(path: Path) -> str:
@@ -263,23 +172,6 @@ def _paired_bootstrap_ci(
         "rescued_qids": rescued,
         "broken_qids": broken,
     }
-
-
-def _select_primary_by_vid(moments: Sequence[Any]) -> dict[str, Any]:
-    best: dict[str, Any] = {}
-    best_key: dict[str, tuple[int, int, float, int]] = {}
-    for idx, m in enumerate(moments):
-        vid = str(getattr(m, "video_id", ""))
-        if not vid:
-            continue
-        is_primary = 1 if "+multi_window" not in str(getattr(m, "match_status", "")) else 0
-        has_spans = 1 if bool(getattr(m, "event_spans", ())) else 0
-        score = float(getattr(m, "ranking_score", 0.0))
-        key = (is_primary, has_spans, score, -idx)
-        if vid not in best_key or key > best_key[vid]:
-            best[vid] = m
-            best_key[vid] = key
-    return best
 
 
 class _PrecomputedPlanDecomposer:

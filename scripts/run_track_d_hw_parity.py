@@ -290,8 +290,8 @@ def _run_worker(args: argparse.Namespace) -> None:
     import torch
     from torch.utils.data import DataLoader
 
-    from scripts.train_tvr_vcmr_v3 import TVRVCMRTrainDatasetV3
-    from scripts.train_tvr_vcmr_v4 import (
+    from videntra.benchmarks.tvr_training import (
+        TVRVCMRTrainDatasetV3,
         collate_vcmr_v4_batch,
         compute_accum_window_len,
         step_optimizer_and_scheduler,

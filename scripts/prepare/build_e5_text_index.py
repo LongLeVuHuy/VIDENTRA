@@ -23,11 +23,14 @@ if str(PROJECT_ROOT / "scripts") not in sys.path:
 if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from kaggle_multimodal_offline_worker import (  # noqa: E402
+from videntra.indexing.e5_index import (  # noqa: E402
     E5_EMBEDDING_DIM,
     E5_MODEL_ID,
     E5_REVISION,
+    _atomic_write_bytes,
+    build_canonical_e5_index,
     encode_e5_passages,
+    load_text_rows,
 )
 from videntra.config.device import preferred_cuda_dtype, resolve_device  # noqa: E402
 from videntra.config.paths import (  # noqa: E402
@@ -36,38 +39,6 @@ from videntra.config.paths import (  # noqa: E402
     DEFAULT_METADATA_DB_PATH,
     DEFAULT_PROCESSED_DIR,
 )
-
-
-def load_text_rows(db_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Load ASRSegments and OCRObservations from metadata.db in deterministic order."""
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    try:
-        asr_rows = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT segment_id, video_id, start_ms, end_ms, raw_text
-                FROM ASRSegments
-                WHERE TRIM(COALESCE(raw_text, '')) != ''
-                ORDER BY video_id, start_ms, segment_id
-                """
-            ).fetchall()
-        ]
-        ocr_rows = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT observation_id, video_id, timestamp_ms, raw_text
-                FROM OCRObservations
-                WHERE TRIM(COALESCE(raw_text, '')) != ''
-                ORDER BY video_id, timestamp_ms, observation_id
-                """
-            ).fetchall()
-        ]
-    finally:
-        conn.close()
-    return asr_rows, ocr_rows
 
 
 def _spatial_zone_from_bbox(obj: dict[str, Any]) -> str:
@@ -231,121 +202,6 @@ def build_structured_event_synopses(
         })
 
     return synopses
-
-
-def _atomic_write_bytes(path: Path, write_fn: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        write_fn(tmp)
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-
-
-def build_canonical_e5_index(
-    db_path: Path = DEFAULT_METADATA_DB_PATH,
-    out_dir: Path = DEFAULT_PROCESSED_DIR,
-    *,
-    device: str = "auto",
-    model_id: str = E5_MODEL_ID,
-    revision: str = E5_REVISION,
-    local_model_dir: Path = Path("models/text/multilingual-e5-small"),
-) -> dict[str, Any]:
-    """Build canonical E5 dense text FAISS index & manifest from corpus_metadata.db offline."""
-    import faiss
-    import numpy as np
-    import torch
-
-    asr_rows, ocr_rows = load_text_rows(db_path)
-    entries: list[dict[str, Any]] = []
-    texts: list[str] = []
-
-    for seg in asr_rows:
-        raw_txt = str(seg.get("raw_text", "")).strip()
-        if not raw_txt:
-            continue
-        entries.append({
-            "faiss_id": len(entries),
-            "source_type": "asr",
-            "item_id": seg.get("segment_id", ""),
-            "video_id": seg.get("video_id", ""),
-            "start_ms": int(seg.get("start_ms", 0)),
-            "end_ms": int(seg.get("end_ms", 0)),
-            "raw_text": raw_txt,
-        })
-        texts.append(raw_txt)
-
-    for obs in ocr_rows:
-        raw_txt = str(obs.get("raw_text", "")).strip()
-        if not raw_txt:
-            continue
-        ts_ms = int(obs.get("timestamp_ms", 0))
-        entries.append({
-            "faiss_id": len(entries),
-            "source_type": "ocr",
-            "item_id": obs.get("observation_id", ""),
-            "video_id": obs.get("video_id", ""),
-            "start_ms": ts_ms,
-            "end_ms": ts_ms,
-            "raw_text": raw_txt,
-        })
-        texts.append(raw_txt)
-
-    resolved_device = resolve_device(device, default="auto")
-    index = faiss.IndexFlatIP(E5_EMBEDDING_DIM)
-    if texts:
-        from transformers import AutoModel, AutoTokenizer
-
-        use_local_dir = model_id == E5_MODEL_ID and (local_model_dir / "config.json").is_file()
-        if use_local_dir:
-            tokenizer = AutoTokenizer.from_pretrained(str(local_model_dir), local_files_only=True)
-            model = AutoModel.from_pretrained(str(local_model_dir), local_files_only=True)
-        else:
-            tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision, local_files_only=True)
-            model = AutoModel.from_pretrained(model_id, revision=revision, local_files_only=True)
-
-        target_dtype = preferred_cuda_dtype(resolved_device)
-        try:
-            model = model.to(device=resolved_device, dtype=target_dtype)
-        except TypeError:
-            model = model.to(resolved_device)
-        model.eval()
-        try:
-            vectors = encode_e5_passages(texts, tokenizer=tokenizer, model=model, device=resolved_device)
-        finally:
-            del model, tokenizer
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-
-        if vectors.shape[1] != E5_EMBEDDING_DIM:
-            raise ValueError(f"Expected {E5_EMBEDDING_DIM}d E5 vectors, got {vectors.shape[1]}")
-        index.add(np.ascontiguousarray(vectors, dtype=np.float32))
-
-    out_root = Path(out_dir)
-    if out_root == DEFAULT_PROCESSED_DIR:
-        faiss_path = DEFAULT_E5_FAISS_PATH
-        manifest_path = DEFAULT_E5_MANIFEST_PATH
-    else:
-        faiss_path = out_root / "text_evidence" / "e5_ocr_asr_384d.faiss"
-        manifest_path = out_root / "text_evidence" / "e5_ocr_asr_manifest.json"
-
-    _atomic_write_bytes(faiss_path, lambda tmp: faiss.write_index(index, str(tmp)))
-    _atomic_write_bytes(
-        manifest_path,
-        lambda tmp: tmp.write_text(json.dumps(entries, indent=2, ensure_ascii=False), encoding="utf-8"),
-    )
-    return {
-        "index_path": str(faiss_path),
-        "manifest_path": str(manifest_path),
-        "device": resolved_device,
-        "asr_count": len(asr_rows),
-        "ocr_count": len(ocr_rows),
-        "num_entries": len(entries),
-        "ntotal": int(index.ntotal),
-    }
 
 
 def main() -> None:

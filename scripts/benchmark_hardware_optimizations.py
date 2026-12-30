@@ -137,7 +137,7 @@ def _run_synthetic_trial(
 
 
 def _load_vcmr_v4_resources(args: argparse.Namespace) -> dict[str, Any]:
-    from scripts.train_tvr_vcmr_v3 import TVRVCMRTrainDatasetV3
+    from videntra.benchmarks.tvr_training import TVRVCMRTrainDatasetV3
     from videntra.benchmarks.tvr.dataset import (
         DEFAULT_TVR_DEV_DIR,
         DEFAULT_TVR_FEATURE_ROOT,
@@ -166,7 +166,7 @@ def _run_vcmr_v4_trial(
     trial_i: int,
     resources: dict[str, Any],
 ) -> dict[str, Any]:
-    from scripts.train_tvr_vcmr_v4 import collate_vcmr_v4_batch
+    from videntra.benchmarks.tvr_training import collate_vcmr_v4_batch
     from videntra.benchmarks.tvr.model_vcmr_v4 import VIDENTRAVCMRStage2V4, compute_vcmr_losses_v4
     from videntra.benchmarks.tvr.dataset import LengthBucketBatchSampler
 

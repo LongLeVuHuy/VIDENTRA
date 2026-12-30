@@ -25,9 +25,14 @@ if str(_REPO_ROOT) not in sys.path:
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from scripts.ablate_h1_multiscale_fusion import BACKBONE_DIMS_3BB, _detailed_bucket_metrics, _stats_ms
+from videntra.evaluation.chain_diagnostics import (
+    detailed_bucket_metrics as _detailed_bucket_metrics,
+    summarize_latency_ms as _stats_ms,
+    zscore_array as _zscore,
+)
+from videntra.localization.vpg_training_utils import BACKBONE_DIMS_3BB
 from videntra.storage.feature_store import load_split_feature_store as _load_split_feature_store
-from scripts.train_fast_rerankers import (
+from videntra.ranking.fast_reranker_features import (
     BACKBONES,
     build_packed_gallery,
     extract_pool_candidate_features,
@@ -46,17 +51,6 @@ from videntra.ranking.fast_reranker import (
 )
 from videntra.ranking.relevance_feedback import apply_mmr_rerank, apply_rocchio_bayesian_feedback
 from videntra.ranking.vedje_reranker import l2_normalize_np
-
-
-def _zscore(vals: Sequence[float] | np.ndarray) -> np.ndarray:
-    arr = np.asarray(vals, dtype=np.float64)
-    if arr.size == 0:
-        return arr
-    mu = float(np.mean(arr))
-    sd = float(np.std(arr))
-    if sd < 1e-6:
-        return np.zeros_like(arr)
-    return (arr - mu) / sd
 
 
 def _load_220_indexed_vids(db_path: Path) -> set[str]:

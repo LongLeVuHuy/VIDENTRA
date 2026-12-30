@@ -27,13 +27,20 @@ if str(_REPO_ROOT) not in sys.path:
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from scripts.diagnose_core_bottlenecks import compute_chain_ordering_diagnostics
+from videntra.evaluation.chain_diagnostics import compute_chain_ordering_diagnostics
+from videntra.benchmarks.tune_workloads import load_tune200_workload
 from videntra.storage.feature_store import (
     load_dense128_frame_data as _load_dense128_frame_data,
     load_split_feature_store as _load_split_feature_store,
 )
-from scripts.run_phase9_ablations import _load_tune200_workload
-from scripts.train_vpg_transformer import BACKBONE_DIMS_3BB
+
+_TUNE_MANIFEST = Path("work/activitynet_videocomp_20261124/splits/tune_manifest.json")
+_TUNE_IDS = Path("work/experiments/vpg_chain_upgrade_20261203/h1_tune200_pre_vlm_preds.json")
+
+
+def _load_tune200_workload() -> tuple[list[dict[str, Any]], dict[str, str]]:
+    return load_tune200_workload(_TUNE_MANIFEST, _TUNE_IDS, expected_count=200)
+from videntra.localization.vpg_training_utils import BACKBONE_DIMS_3BB
 from videntra.benchmarks.vprg_cache import assert_not_locked_val2_manifest
 from videntra.evaluation.core_research_stats import (
     build_experiment_receipt,
@@ -170,13 +177,13 @@ def eval_vprg_dev_4885(
 ) -> dict[str, Any]:
     """Evaluate checkpoint on `VPRG Dev (N=4,885, 48f)` using official `evaluate_vprg(strict_1p_t2v)`."""
     from scripts.eval_vprg_benchmark import compute_paragraph_similarity_matrix, load_gallery_features_and_texts
-    from scripts.eval_hcore1_hubcal_softdrop import (
-        QUERY_BANK_PATH,
-        TUNE_FEAT_DIR,
-        VPRG_BASELINES_DIR,
-        VPRG_MANIFEST_PATH,
-        _rank_single_query,
-        _row_zscore,
+    from videntra.benchmarks.vprg_ranking import (
+        DEFAULT_QUERY_BANK_PATH as QUERY_BANK_PATH,
+        DEFAULT_TUNE_FEAT_DIR as TUNE_FEAT_DIR,
+        DEFAULT_VPRG_BASELINES_DIR as VPRG_BASELINES_DIR,
+        DEFAULT_VPRG_MANIFEST_PATH as VPRG_MANIFEST_PATH,
+        rank_single_query as _rank_single_query,
+        row_zscore as _row_zscore,
     )
     from videntra.retrieval.hubcal_alignment import apply_frame_hubness_calibration, fit_frame_hubness_stats
 

@@ -19,16 +19,16 @@ if str(_REPO_ROOT) not in sys.path:
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from scripts.ablate_h1_multiscale_fusion import (
-    BACKBONE_DIMS_3BB,
-    _detailed_bucket_metrics,
-    _stats_ms,
+from videntra.evaluation.chain_diagnostics import (
+    detailed_bucket_metrics as _detailed_bucket_metrics,
+    diagnose_predictions_by_bucket,
+    summarize_latency_ms as _stats_ms,
 )
-from scripts.diagnose_chain_buckets import diagnose_predictions_by_bucket
-from scripts.run_activitynet_grounder_upgrade import (
-    _build_or_load_tune_query_bank,
-    _compute_stage1_calibrated_rankings,
-    _load_locked_stage1_hparams,
+from videntra.localization.vpg_training_utils import BACKBONE_DIMS_3BB
+from videntra.benchmarks.activitynet_stage1 import (
+    build_or_load_tune_query_bank as _build_or_load_tune_query_bank,
+    compute_stage1_calibrated_rankings as _compute_stage1_calibrated_rankings,
+    load_locked_stage1_hparams as _load_locked_stage1_hparams,
 )
 from videntra.storage.feature_store import (
     load_dense128_frame_data as _load_dense128_frame_data,

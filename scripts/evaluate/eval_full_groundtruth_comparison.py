@@ -28,9 +28,9 @@ if str(_REPO_ROOT) not in sys.path:
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from scripts.benchmark_vlm_free_reranking import _zscore
+from videntra.evaluation.chain_diagnostics import zscore_array as _zscore
 from videntra.storage.feature_store import load_split_feature_store as _load_split_feature_store
-from scripts.train_fast_rerankers import (
+from videntra.ranking.fast_reranker_features import (
     BACKBONES,
     build_packed_gallery,
     extract_pool_candidate_features,

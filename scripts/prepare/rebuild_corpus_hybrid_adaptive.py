@@ -35,7 +35,10 @@ if str(_ROOT / "src") not in sys.path:
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from scripts.extract_all_keyframes import _is_valid_jpeg, _write_jpeg_atomic  # noqa: E402
+from videntra.sampling.keyframe_io import (  # noqa: E402
+    is_valid_jpeg as _is_valid_jpeg,
+    write_jpeg_atomic as _write_jpeg_atomic,
+)
 from videntra.config.ingestion import DecodeConfig, SamplingConfig  # noqa: E402
 from videntra.evaluation.provenance import sha256_file  # noqa: E402
 from videntra.ingestion.decode import decode_frames  # noqa: E402

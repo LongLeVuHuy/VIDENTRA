@@ -33,24 +33,26 @@ if str(REPO_ROOT) not in sys.path:
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from scripts.eval_hcore1_hubcal_softdrop import (  # noqa: E402
-    QUERY_BANK_PATH,
-    TUNE_FEAT_DIR,
-    VPRG_BASELINES_DIR,
-    VPRG_MANIFEST_PATH,
-    _eval_vprg_from_ranking,
-    _l2_rows,
-    _precompute_per_backbone_vprg_stats,
-    _rank_single_query,
-    _row_zscore,
+from videntra.benchmarks.vprg_ranking import (  # noqa: E402
+    DEFAULT_QUERY_BANK_PATH as QUERY_BANK_PATH,
+    DEFAULT_TUNE_FEAT_DIR as TUNE_FEAT_DIR,
+    DEFAULT_VPRG_BASELINES_DIR as VPRG_BASELINES_DIR,
+    DEFAULT_VPRG_MANIFEST_PATH as VPRG_MANIFEST_PATH,
+    l2_normalize_rows as _l2_rows,
+    precompute_per_backbone_vprg_stats as _precompute_per_backbone_vprg_stats,
+    rank_single_query as _rank_single_query,
+    row_zscore as _row_zscore,
+)
+from videntra.evaluation.vprg_evaluator import (  # noqa: E402
+    eval_vprg_from_ranking as _eval_vprg_from_ranking,
 )
 from scripts.eval_vprg_benchmark import (  # noqa: E402
     BACKBONE_WEIGHTS,
     load_gallery_features_and_texts,
 )
-from scripts.run_activitynet_grounder_upgrade import (  # noqa: E402
+from videntra.benchmarks.activitynet_stage1 import (  # noqa: E402
     DEFAULT_UPGRADE_SEED,
-    _split_train_clean_internal,
+    split_train_clean_internal as _split_train_clean_internal,
 )
 from videntra.benchmarks.vprg_cache import assert_not_locked_val2_manifest  # noqa: E402
 from videntra.evaluation.core_research_stats import (  # noqa: E402

@@ -38,15 +38,17 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts import eval_vprg_benchmark as _pinned  # noqa: E402
-from videntra.storage.feature_store import load_split_feature_store as _load_split_feature_store
-from scripts.train_vpg_transformer import (  # noqa: E402
+from videntra.benchmarks.activitynet_stage1 import (  # noqa: E402
     DEFAULT_UPGRADE_SEED,
-    _build_query_records,
-    _free_cuda,
-    _pack_gpu_buckets,
-    _slice_gpu_batch,
-    _split_train_clean_internal,
+    split_train_clean_internal as _split_train_clean_internal,
 )
+from videntra.localization.vpg_training_utils import (  # noqa: E402
+    build_vpg_query_records as _build_query_records,
+    pack_vpg_gpu_buckets as _pack_gpu_buckets,
+    slice_vpg_gpu_batch as _slice_gpu_batch,
+)
+from videntra.runtime.telemetry import free_cuda as _free_cuda  # noqa: E402
+from videntra.storage.feature_store import load_split_feature_store as _load_split_feature_store
 from videntra.benchmarks.vprg_cache import (  # noqa: E402
     VPRG_RECEIPT_SCHEMA_VERSION,
     assert_not_locked_val2_manifest,

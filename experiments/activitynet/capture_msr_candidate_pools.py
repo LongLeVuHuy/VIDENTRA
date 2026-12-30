@@ -257,21 +257,7 @@ def build_a5_pool(
     }
 
 
-def apply_clip_reserve(
-    a5_pool_ids: Sequence[str],
-    branch_ranked_ids: Sequence[str],
-    k: int,
-) -> dict[str, Any]:
-    """Apply Section 2.2 clip reserve policy via videntra.retrieval.clip_branch."""
-    res = build_clip_reserve_pool(a5_pool_ids, branch_ranked_ids, k=k)
-    return {
-        "pool_video_ids": res.clip_pool,
-        "added_video": res.added_video,
-        "displaced_video": res.displaced_video,
-        "duplicate_skipped": res.duplicate_skipped,
-        "branch_rank": res.branch_rank,
-        "fallback_reason": res.fallback_reason,
-    }
+from videntra.retrieval.clip_branch import apply_clip_reserve
 
 
 class SigLIP2ClipBranchScorer:
@@ -335,7 +321,7 @@ def _load_split_queries(
     test_dir: Path,
     indexed_videos: set[str],
 ) -> list[dict[str, Any]]:
-    from scripts.run_validation_benchmark import load_validation_queries
+    from videntra.benchmarks.tune_workloads import load_validation_queries
 
     if split == "dev_150":
         return load_validation_queries(val_dir, indexed_videos, max_msrvtt=100)

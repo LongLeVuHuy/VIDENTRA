@@ -18,7 +18,10 @@ if str(_REPO_ROOT) not in sys.path:
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from scripts.eval_live_query_gap import PARAPHRASE_PAIRS, _select_primary_by_vid
+from videntra.evaluation.chain_diagnostics import (
+    PARAPHRASE_PAIRS,
+    select_primary_by_video as _select_primary_by_vid,
+)
 from videntra.config.paths import resolve_env_db_path, resolve_env_faiss_path
 from videntra.encoders.multibackbone_text import OnlineMultiBackboneTextEncoder
 from videntra.evaluation.multievent_evaluator import evaluate_activitynet_full_chain

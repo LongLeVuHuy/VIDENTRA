@@ -19,17 +19,22 @@ if str(_REPO_ROOT) not in sys.path:
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
+from videntra.benchmarks.tune_workloads import load_tune_queries as _load_tune_queries
+from videntra.evaluation.chain_diagnostics import (
+    score_candidate_path_exact as _score_candidate_path_exact,
+)
 from videntra.evaluation.moment_selection import select_representative_moments_by_video
-from scripts.benchmark_local_unified import (
-    _free_cuda,
-    _load_tune_queries,
-    _sync_cuda,
+from videntra.evaluation.provenance import _safe_sha256_file as _sha256_file
+from videntra.runtime.telemetry import (
+    free_cuda as _free_cuda,
+    get_git_provenance,
+    sync_cuda as _sync_cuda,
 )
-from scripts.diagnose_v3_abcd import (
-    _git_info,
-    _score_candidate_path_exact,
-    _sha256_file,
-)
+
+
+def _git_info() -> dict[str, Any]:
+    info = get_git_provenance(_REPO_ROOT)
+    return {"head": info.get("git_commit", "unknown"), "dirty_count": info.get("dirty_count", 0)}
 from videntra.config.paths import resolve_env_db_path, resolve_env_faiss_path
 from videntra.evaluation.multievent_evaluator import (
     _extract_gt_strict_order_pairs,

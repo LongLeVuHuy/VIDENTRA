@@ -36,7 +36,7 @@ if str(_REPO_ROOT / "src") not in sys.path:
 
 import numpy as np
 
-from scripts.diagnose_core_bottlenecks import (
+from videntra.evaluation.chain_diagnostics import (
     assert_permitted_split_path,
     compute_chain_ordering_diagnostics,
 )

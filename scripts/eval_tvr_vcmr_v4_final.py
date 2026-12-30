@@ -31,7 +31,10 @@ if str(REPO_ROOT) not in sys.path:
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from scripts.train_tvr_vcmr_v4 import _last_valid_lengths_cpu, evaluate_svmr_dev_v4  # noqa: E402
+from videntra.benchmarks.tvr_training import (  # noqa: E402
+    last_valid_lengths_cpu as _last_valid_lengths_cpu,
+)
+from videntra.evaluation.tvr_vcmr_evaluator import evaluate_svmr_dev_v4  # noqa: E402
 from videntra.benchmarks.protocol_guard import (  # noqa: E402
     FinalEvalOnceGuard,
     TrustedSplitRegistry,

@@ -325,3 +325,68 @@ def paired_bootstrap_vprg(
         "rescued": rescued,
         "broken": broken,
     }
+
+
+def compute_vr_hits(
+    ranked_ids_by_q: Sequence[Sequence[str]],
+    gt_vids: Sequence[str],
+) -> tuple[dict[str, float], dict[str, list[int]]]:
+    """Compute Video Retrieval R@{1,5,10,100} percentages and binary hit vectors."""
+    n_q = max(1, len(gt_vids))
+    hits: dict[str, list[int]] = {f"VR_R@{k}": [] for k in (1, 5, 10, 100)}
+    for ranked, gt in zip(ranked_ids_by_q, gt_vids):
+        rank = next((i for i, vid in enumerate(ranked, 1) if vid == gt), None)
+        for k in (1, 5, 10, 100):
+            hits[f"VR_R@{k}"].append(1 if (rank is not None and rank <= k) else 0)
+    rates = {k: round(100.0 * sum(v) / n_q, 4) for k, v in hits.items()}
+    return rates, hits
+
+
+def eval_vprg_from_ranking(
+    manifest: Mapping[str, Any],
+    ranked_ids_by_q: Sequence[Sequence[str]],
+    gt_proposals_by_vid: Mapping[str, list[list[float]]],
+    *,
+    tag: str,
+) -> dict[str, Any]:
+    """Evaluate ranking under exact ``strict_1p_t2v`` using precomputed GT-video spans."""
+    gt_list = []
+    ranked_map: dict[str, list[str]] = {}
+    proposals_map: dict[str, Any] = {}
+    missing_prop = 0
+    for q, ranked_ids in zip(manifest["queries"], ranked_ids_by_q):
+        q_vid = str(q["video_id"])
+        gt_list.append({
+            "video_id": q_vid,
+            "duration": float(q["duration"]),
+            "sentences": list(q["sentences"]),
+            "timestamps": list(q["timestamps"]),
+        })
+        ranked_list = list(ranked_ids)
+        ranked_map[q_vid] = ranked_list
+        if q_vid in gt_proposals_by_vid:
+            proposals_map[q_vid] = gt_proposals_by_vid[q_vid]
+        else:
+            if q_vid in ranked_list[:100]:
+                missing_prop += 1
+            proposals_map[q_vid] = []
+    ev = evaluate_vprg(
+        gt_list,
+        ranked_videos_by_query=ranked_map,
+        proposals_by_query=proposals_map,
+        mode="strict_1p_t2v",
+        iou_thresholds=(0.3, 0.5, 0.7),
+        recall_cutoffs=(1, 5, 10, 100),
+    )
+    q_gt_vids = [str(q["video_id"]) for q in manifest["queries"]]
+    vr_rates, vr_hits = compute_vr_hits(ranked_ids_by_q, q_gt_vids)
+    return {
+        "tag": tag,
+        "vprg_metrics": ev["metrics"],
+        "vr_metrics": vr_rates,
+        "vr_hits": vr_hits,
+        "per_sentence_hits": ev["per_sentence_hits"],
+        "q_groups": list(q_gt_vids),
+        "sent_groups": list(ev["sentence_video_ids"]),
+        "missing_baseline_proposal_in_top100": missing_prop,
+    }

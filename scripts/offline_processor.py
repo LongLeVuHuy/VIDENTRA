@@ -67,10 +67,10 @@ from videntra.storage.database import OfflineMetadataStore, current_iso
 from videntra.storage.grouping import ASREvidenceGrouper, OCREvidenceGrouper
 from videntra.storage.integrity import verify_offline_storage_integrity
 
-try:
-    from scripts.extract_all_keyframes import _is_valid_jpeg, extract_video_keyframes
-except ImportError:
-    from extract_all_keyframes import _is_valid_jpeg, extract_video_keyframes
+from videntra.sampling.keyframe_io import (
+    extract_video_keyframes,
+    is_valid_jpeg as _is_valid_jpeg,
+)
 
 _MEDIA_EXTENSIONS = (".mp4", ".mkv", ".webm")
 
@@ -1329,7 +1329,7 @@ class OfflineProcessingPipeline:
         if e5_dir is not None and not skip_e5:
             e5_local = self.models_dir / "text" / "multilingual-e5-small"
             if (e5_local / "config.json").is_file():
-                from scripts.build_e5_text_index import build_canonical_e5_index
+                from videntra.indexing.e5_index import build_canonical_e5_index
 
                 e5_info = build_canonical_e5_index(
                     db_path=self.db_path,
