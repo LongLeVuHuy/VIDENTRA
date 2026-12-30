@@ -18,7 +18,7 @@ if str(_REPO_ROOT) not in sys.path:
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from scripts.train_fast_rerankers import verify_zero_overlap
+from videntra.ranking.fast_reranker_features import verify_zero_overlap
 from videntra.encoders.multibackbone_text import CrossSpaceTextProjector
 from videntra.ranking.vedje_reranker import l2_normalize_np
 

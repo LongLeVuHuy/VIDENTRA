@@ -24,19 +24,9 @@ from videntra.query.llm import AdaptiveQueryDecomposer, LocalSmallLLMBackend
 from videntra.retrieval.unified_pipeline import UnifiedMultimodalSearchPipeline
 
 
+from videntra.benchmarks.tune_workloads import load_tune_queries as _load_tune_queries
 from videntra.evaluation.moment_selection import select_representative_moments_by_video
-
-
-def _sync_cuda() -> None:
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-
-
-def _free_cuda() -> None:
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
+from videntra.runtime.telemetry import free_cuda as _free_cuda, sync_cuda as _sync_cuda
 
 
 def _ram_rss_mb() -> float | None:
@@ -96,28 +86,6 @@ def _video_retrieval_metrics(ranks: list[int | None], n_boot: int = 1000) -> dic
         "ndcg_at_10": round(float(np.mean(ndcg10)), 4),
         "medr": round(medr, 2) if np.isfinite(medr) else None,
     }
-
-
-def _load_tune_queries(split_manifest: Path, indexed_vids: set[str] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    doc = json.loads(split_manifest.read_text(encoding="utf-8"))
-    an_captions: list[dict[str, Any]] = []
-    for r in doc.get("activitynet", {}).get("records", []):
-        if r.get("task_kind") == "captions" and (indexed_vids is None or str(r.get("video_id")) in indexed_vids):
-            an_captions.append(r)
-
-    yc2_seen: set[str] = set()
-    yc2_queries: list[dict[str, Any]] = []
-    for r in doc.get("youcook2", {}).get("records", []):
-        vid = str(r.get("video_id"))
-        if (indexed_vids is None or vid in indexed_vids) and vid not in yc2_seen and r.get("positive_text"):
-            yc2_seen.add(vid)
-            yc2_queries.append({
-                "query_id": r["query_id"],
-                "video_id": vid,
-                "query_text": r["positive_text"],
-                "source_group_id": r.get("source_group_id", vid),
-            })
-    return an_captions, yc2_queries
 
 
 def _run_llm_query_chunking_phase(

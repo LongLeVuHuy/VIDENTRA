@@ -20,12 +20,9 @@ if str(_REPO_ROOT) not in sys.path:
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
+from videntra.benchmarks.tune_workloads import load_tune_queries as _load_tune_queries
 from videntra.evaluation.moment_selection import select_representative_moments_by_video
-from scripts.benchmark_local_unified import (
-    _free_cuda,
-    _load_tune_queries,
-    _sync_cuda,
-)
+from videntra.runtime.telemetry import free_cuda as _free_cuda, sync_cuda as _sync_cuda
 from videntra.config.paths import resolve_env_db_path, resolve_env_faiss_path
 from videntra.evaluation.multievent_evaluator import (
     _check_candidate_full_chain,
@@ -59,58 +56,9 @@ def _git_info() -> dict[str, Any]:
         return {"error": str(exc)}
 
 
-def _score_candidate_path_exact(
-    chosen_spans: Sequence[Mapping[str, Any]],
-    m_v: int,
-    dp_cfg: Mapping[str, Any],
-    pair_bonuses_sparse: Mapping[str, float],
-) -> float:
-    """Recompute exact `_solve_pairwise_soft_dp` total objective for a candidate path."""
-    k_ev = len(chosen_spans)
-    w_gap = float(dp_cfg["w_gap"])
-    w_ov = float(dp_cfg["w_ov"])
-    w_edge = float(dp_cfg["w_edge"])
-    max_ov_ratio = float(dp_cfg["max_ov_ratio"])
-    k_scale = bool(dp_cfg.get("k_scale_overlap", False))
-
-    eff_w_gap = w_gap
-    eff_w_ov = w_ov
-    eff_max_ov = max_ov_ratio
-    if k_scale and k_ev >= 4:
-        eff_max_ov = min(eff_max_ov, max(0.08, 1.5 / float(k_ev)))
-        eff_w_ov = eff_w_ov * (1.0 + 0.15 * float(k_ev - 3))
-        eff_w_gap = eff_w_gap / (1.0 + 0.08 * float(k_ev - 3))
-
-    max_ov_frames = max(0, int(round(eff_max_ov * float(m_v))))
-    total = 0.0
-    for k, sp in enumerate(chosen_spans):
-        a = int(sp["a_idx"])
-        b = int(sp["b_idx"])
-        ek = float(sp["score"])
-        if k == 0 and k_ev >= 2 and w_edge != 0.0:
-            ek -= w_edge * (float(a) / float(m_v))
-        if k == k_ev - 1 and k_ev >= 2 and w_edge != 0.0:
-            ek -= w_edge * (float(m_v - 1 - b) / float(m_v))
-        total += ek
-        if k > 0:
-            bp = int(chosen_spans[k - 1]["b_idx"])
-            ap = int(chosen_spans[k - 1]["a_idx"])
-            if a < ap:
-                return -np.inf
-            if bool(dp_cfg.get("enforce_end_order", True)) and b < bp:
-                return -np.inf
-            ov_frames = max(0, bp - a + 1)
-            if eff_max_ov <= 0.0:
-                if bp >= a:
-                    return -np.inf
-            elif ov_frames > max_ov_frames:
-                return -np.inf
-            gap_f = max(0, a - bp - 1) / float(m_v)
-            ov_f = float(ov_frames) / float(m_v)
-            trans = -eff_w_gap * gap_f - eff_w_ov * ov_f
-            trans += float(pair_bonuses_sparse.get(f"{k - 1}:{bp}:{a}", 0.0))
-            total += trans
-    return float(total)
+from videntra.evaluation.chain_diagnostics import (
+    score_candidate_path_exact as _score_candidate_path_exact,
+)
 
 
 def _find_best_valid_chain(

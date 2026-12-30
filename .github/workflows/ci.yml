@@ -1,15 +1,31 @@
 name: VIDENTRA CI
 
+# Root-cause note (run 52596610764 vs 52596646181):
+# PR #1 opened by `propose` with GITHUB_TOKEN triggered a separate `pull_request`
+# event (actor: github-actions[bot]) which GitHub's anti-recursion platform gate
+# holds in `action_required` before any job-level `if:` runs (producing `failure`
+# with 0 jobs once the PR is merged/closed). Keeping `pull_request.types` explicit
+# and guarding `test` avoids duplicate same-repo `synchronize` runs and bot PRs
+# without weakening security (no `pull_request_target`, no PAT, no self-approval).
+#
+# Optional follow-up if zero `action_required` bot runs are required:
+# create a GitHub App scoped ONLY to `LongLeVuHuy/VIDENTRA` with
+# `Contents: Read & write` and `Pull requests: Read & write`, and mint a token via
+# `actions/create-github-app-token` strictly inside `propose` and `merge` (never `test`).
+
 on:
   push:
     branches: ["**"]
   pull_request:
     branches: ["main"]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
 
 concurrency:
+  # Keep event_name in the group so a pull_request event never cancels an
+  # in-flight owner push test run needed by the `merge` job.
   group: videntra-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
@@ -46,7 +62,15 @@ jobs:
           echo "number=$number" >> "$GITHUB_OUTPUT"
 
   test:
-    if: github.event_name == 'pull_request' || !github.event.deleted
+    # Skip bot-authored PR events and duplicate same-repo synchronize runs (already
+    # tested by the push event). Keep CI active for main push, feature push,
+    # manual same-repo PR open/reopen/ready_for_review, and all fork PR events.
+    if: >-
+      (github.event_name == 'push' && !github.event.deleted) ||
+      (github.event_name == 'pull_request' &&
+        github.actor != 'github-actions[bot]' &&
+        (github.event.pull_request.head.repo.full_name != github.repository ||
+         github.event.action != 'synchronize'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -94,11 +118,17 @@ jobs:
         run: python -m videntra doctor
 
       - name: Run automated test suite
-        run: python -m pytest -q
+        run: python -u -m pytest -v -o faulthandler_timeout=60
 
   merge:
     needs: [propose, test]
-    if: success() && needs.propose.outputs.number != '' && needs.test.outputs.base != ''
+    if: >-
+      success() &&
+      github.event_name == 'push' && !github.event.deleted &&
+      github.ref != 'refs/heads/main' &&
+      github.repository == 'LongLeVuHuy/VIDENTRA' &&
+      github.actor_id == '151668526' && github.triggering_actor == github.repository_owner &&
+      needs.propose.outputs.number != '' && needs.test.outputs.base != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write

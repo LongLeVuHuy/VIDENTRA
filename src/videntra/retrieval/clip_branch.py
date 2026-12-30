@@ -754,3 +754,20 @@ def build_clip_reserve_pool(
         requested_k=k,
         valid_gallery_count=len(valid_set) if valid_set is not None else None,
     )
+
+
+def apply_clip_reserve(
+    a5_pool_ids: Sequence[str],
+    branch_ranked_ids: Sequence[str],
+    k: int,
+) -> dict[str, Any]:
+    """Apply clip reserve policy and return a plain serializable dict."""
+    res = build_clip_reserve_pool(a5_pool_ids, branch_ranked_ids, k=k)
+    return {
+        "pool_video_ids": res.clip_pool,
+        "added_video": res.added_video,
+        "displaced_video": res.displaced_video,
+        "duplicate_skipped": res.duplicate_skipped,
+        "branch_rank": res.branch_rank,
+        "fallback_reason": res.fallback_reason,
+    }

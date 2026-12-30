@@ -19,8 +19,9 @@ if str(_ROOT / "src") not in sys.path:
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from scripts.prepare_clip_vp_kaggle_bundle import (  # noqa: E402
+from videntra.benchmarks.videoprism_recipe import (  # noqa: E402
     NUM_CLIP_FRAMES,
+    SHARD_FILENAMES,
     assert_no_gt_leakage,
     compute_video_recipe_from_ledger,
     compute_video_recipe_from_media,
@@ -45,14 +46,6 @@ VIDEOPRISM_LICENSE = "apache-2.0"
 
 VIDEOPRISM_IMAGE_SIZE = 288
 VIDEOPRISM_EMBEDDING_DIM = 768
-
-SHARD_FILENAMES = (
-    "video_vectors.npy",
-    "video_rows.jsonl",
-    "query_vectors.npy",
-    "query_rows.jsonl",
-)
-
 
 def pinned_model_metadata() -> dict[str, Any]:
     """Return pinned VideoPrism-LvT-B metadata dictionary for receipts."""

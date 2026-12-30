@@ -19,6 +19,9 @@ from videntra.retrieval.result_assembly import (
 from videntra.retrieval.visual import RankedMoment
 
 from .context import (
+    FinalizeMomentsOutput,
+    FinalizeStageConfig,
+    FinalizeStageDeps,
     LexicalRetrievalStageOutput,
     QueryAnalysisResult,
     VisualRetrievalStageOutput,
@@ -89,7 +92,8 @@ def _dedup_lex_trace(
 
 
 def refine_and_finalize_moments(
-    pipeline: Any,
+    config: FinalizeStageConfig,
+    deps: FinalizeStageDeps,
     *,
     original_query: str,
     query: str,
@@ -110,7 +114,7 @@ def refine_and_finalize_moments(
     t_start: float,
     t_encode_end: float,
     t_fusion_end: float,
-) -> list[RankedMoment]:
+) -> FinalizeMomentsOutput:
     """Refine event boundaries, apply optional VLM reranker, populate diagnostics/timings, and aggregate."""
     lex_ts_by_vid: dict[str, list[float]] = defaultdict(list)
     if ablation_config == "A5":
@@ -121,27 +125,27 @@ def refine_and_finalize_moments(
 
     video_event_chains = vis_out.video_event_chains
     if (
-        pipeline.enable_grounder_v2
-        and pipeline.grounder_stage6_fallback_top_k > 0
+        config.enable_grounder_v2
+        and config.grounder_stage6_fallback_top_k > 0
         and len(qa.sub_clauses) >= 2
-        and pipeline.multibackbone_features_dir is not None
+        and config.multibackbone_features_dir is not None
         and ablation_config not in ("A0", "A1")
     ):
         s6_missing_vids: list[str] = []
         s6_rank_hints: dict[str, int] = {}
-        for r_i, m_ag in enumerate(s6_rerank.aggregated_moments[: pipeline.grounder_stage6_fallback_top_k]):
+        for r_i, m_ag in enumerate(s6_rerank.aggregated_moments[: config.grounder_stage6_fallback_top_k]):
             v_ag = str(m_ag.video_id)
-            if v_ag not in video_event_chains and len(pipeline.video_keyframes.get(v_ag, [])) >= 2:
+            if v_ag not in video_event_chains and len(deps.video_keyframes.get(v_ag, [])) >= 2:
                 s6_missing_vids.append(v_ag)
                 s6_rank_hints[v_ag] = r_i
         if s6_missing_vids:
-            s6_batch = pipeline._batch_localize_with_grounder_v2(
+            s6_batch = deps.batch_localize_grounder_v2_fn(
                 s6_missing_vids,
                 qa.sub_clause_ids,
                 qa.sub_clauses,
                 qa.sub_clause_rels,
                 telemetry_list_out=vis_out.grounder_backend_telemetry,
-                grounder_traces_out=(vis_out.grounder_traces if pipeline.enable_grounder_trace else None),
+                grounder_traces_out=(vis_out.grounder_traces if config.enable_grounder_trace else None),
                 rank_hints=s6_rank_hints,
                 stage_tag="stage7_fallback",
             )
@@ -152,8 +156,8 @@ def refine_and_finalize_moments(
     for rank_idx, moment in enumerate(s6_rerank.aggregated_moments, 1):
         vid = moment.video_id
         rep_t = moment.representative_timestamp_seconds
-        kf_list = pipeline.video_keyframes.get(vid, [])
-        v_dur = pipeline.video_durations.get(
+        kf_list = deps.video_keyframes.get(vid, [])
+        v_dur = deps.video_durations.get(
             vid, (max(kf["pts_time"] for kf in kf_list) + 2.0) if kf_list else 300.0
         )
 
@@ -167,11 +171,11 @@ def refine_and_finalize_moments(
             if kf_list:
                 best_idx = min(range(len(kf_list)), key=lambda i: abs(float(kf_list[i].get("pts_time", 0.0)) - rep_t))
         elif len(kf_list) > 1:
-            ts_array = pipeline.video_kf_pts.get(vid) or [float(kf["pts_time"]) for kf in kf_list]
+            ts_array = deps.video_kf_pts.get(vid) or [float(kf["pts_time"]) for kf in kf_list]
             if vid in video_curve_cache:
                 exact_curve = video_curve_cache[vid][1].tolist()
             else:
-                cached_pts, sims = pipeline._compute_video_visual_curve(
+                cached_pts, sims = deps.compute_video_visual_curve_fn(
                     vid, primary_q_864=primary_q_864, primary_q_768=primary_q_768, blend_768_864=True
                 )
                 if cached_pts:
@@ -183,17 +187,17 @@ def refine_and_finalize_moments(
             if ablation_config == "A5" and rank_idx <= 2:
                 frame_vecs_768: np.ndarray | None = None
                 vid_cl_curve: np.ndarray | None = None
-                kf_fids_v = pipeline._video_kf_fids_arr.get(vid)
+                kf_fids_v = deps.video_kf_fids_arr.get(vid)
                 n_ts = len(ts_array)
                 if (
                     n_ts >= 15
                     and kf_fids_v is not None
                     and len(kf_fids_v) == n_ts
-                    and pipeline.all_embeddings is not None
-                    and len(pipeline.all_embeddings) > 0
-                    and int(kf_fids_v.max()) < len(pipeline.all_embeddings)
+                    and deps.all_embeddings is not None
+                    and len(deps.all_embeddings) > 0
+                    and int(kf_fids_v.max()) < len(deps.all_embeddings)
                 ):
-                    frame_vecs_768 = pipeline.all_embeddings[kf_fids_v]
+                    frame_vecs_768 = deps.all_embeddings[kf_fids_v]
                 if (
                     vis_out.clause_sims_all is not None
                     and kf_fids_v is not None
@@ -202,12 +206,12 @@ def refine_and_finalize_moments(
                 ):
                     vid_cl_curve = vis_out.clause_sims_all[:, kf_fids_v]
                 vp_sub_curve = (
-                    pipeline.videoprism_retriever.get_subclip_curve(vid, query, qa.sub_clauses)
+                    deps.videoprism_retriever.get_subclip_curve(vid, query, qa.sub_clauses)
                     if (
                         n_ts >= 15
-                        and pipeline.enable_videoprism
-                        and pipeline.videoprism_retriever is not None
-                        and pipeline.videoprism_retriever.available
+                        and config.enable_videoprism
+                        and deps.videoprism_retriever is not None
+                        and deps.videoprism_retriever.available
                     )
                     else None
                 )
@@ -258,14 +262,14 @@ def refine_and_finalize_moments(
         chain_obj = video_event_chains.get(vid)
         if (
             chain_obj is None
-            and rank_idx <= pipeline.grounder_stage6_fallback_top_k
-            and pipeline.enable_grounder_v2
+            and rank_idx <= config.grounder_stage6_fallback_top_k
+            and config.enable_grounder_v2
             and len(qa.sub_clauses) >= 2
             and len(kf_list) >= 2
             and ablation_config not in ("A0", "A1")
         ):
-            kf_fids_fb = pipeline._video_kf_fids_arr.get(vid)
-            ts_fb = pipeline.video_kf_pts.get(vid) or [float(kf["pts_time"]) for kf in kf_list]
+            kf_fids_fb = deps.video_kf_fids_arr.get(vid)
+            ts_fb = deps.video_kf_pts.get(vid) or [float(kf["pts_time"]) for kf in kf_list]
             ords_fb = [int(kf.get("source_frame_index", i_k)) for i_k, kf in enumerate(kf_list)]
             cl_fb: np.ndarray | None = None
             emb_fb: np.ndarray | None = None
@@ -279,15 +283,15 @@ def refine_and_finalize_moments(
             if (
                 kf_fids_fb is not None
                 and len(kf_fids_fb) == len(ts_fb)
-                and pipeline.all_embeddings is not None
-                and len(pipeline.all_embeddings) > 0
-                and int(kf_fids_fb.max()) < len(pipeline.all_embeddings)
+                and deps.all_embeddings is not None
+                and len(deps.all_embeddings) > 0
+                and int(kf_fids_fb.max()) < len(deps.all_embeddings)
             ):
-                emb_fb = pipeline.all_embeddings[kf_fids_fb]
+                emb_fb = deps.all_embeddings[kf_fids_fb]
             if cl_fb is not None:
-                tr_s7: dict[str, Any] | None = {} if pipeline.enable_grounder_trace else None
+                tr_s7: dict[str, Any] | None = {} if config.enable_grounder_trace else None
                 tel_s7: dict[str, Any] = {"stage": "stage7_fallback", "rank_hint": int(rank_idx - 1)}
-                chain_obj = pipeline._localize_with_grounder_v2(
+                chain_obj = deps.localize_grounder_v2_fn(
                     vid,
                     ts_fb,
                     ords_fb,
@@ -359,11 +363,10 @@ def refine_and_finalize_moments(
                 )
 
     final_results.sort(key=lambda m: float(m.ranking_score), reverse=True)
-    final_results, cand_moments, vlm_rerank_stats = pipeline._apply_vlm_reranker(
+    final_results, cand_moments, vlm_rerank_stats = deps.apply_vlm_reranker_fn(
         query, final_results, s6_rerank.cand_moments, video_event_chains, ablation_config
     )
 
-    pipeline._active_query_sims = None
     t_boundary_end = time.perf_counter()
 
     t_parse_ms = (qa.t_parse_end - t_start) * 1000.0
@@ -375,7 +378,7 @@ def refine_and_finalize_moments(
     t_non_neural_ms = t_faiss_ms + t_fts5_ms + t_fusion_ms + t_boundary_ms
     t_total_ms = (t_boundary_end - t_start) * 1000.0
 
-    pipeline.last_timings = {
+    timings = {
         "t_parse_ms": t_parse_ms,
         "t_encode_ms": t_encode_ms,
         "t_faiss_ms": t_faiss_ms,
@@ -389,12 +392,12 @@ def refine_and_finalize_moments(
         dict.fromkeys([*lex_out.visual_candidate_ids, *clustering.lex_ordered_vids, *lex_out.caption_ordered_vids])
     )
     ranked_video_ids_default = [
-        m.video_id for m in pipeline._build_ranked_videos(final_results, cand_moments, top_k=top_k)
+        m.video_id for m in deps.build_ranked_videos_fn(final_results, cand_moments, top_k=top_k)
     ]
     pre_fusion_vis_sorted = sorted(
         lex_out.pre_fusion_vis_map.items(), key=lambda item: (-float(item[1]), str(item[0]))
     )
-    after_rerank_videos = pipeline._build_ranked_videos(final_results, cand_moments, top_k=20)
+    after_rerank_videos = deps.build_ranked_videos_fn(final_results, cand_moments, top_k=20)
     stage_traces: dict[str, Any] = {
         "before_base_fusion": {
             "visual_candidates": [
@@ -437,7 +440,7 @@ def refine_and_finalize_moments(
 
     std_pool = list(final_results[:20])
     routing_plan = qa.routing_plan
-    pipeline.last_diagnostics = {
+    diagnostics = {
         "original_query": original_query,
         "evidence_pool_scores": [round(float(m.ranking_score), 5) for m in std_pool],
         "evidence_pool_raw_visual_scores": [
@@ -447,11 +450,11 @@ def refine_and_finalize_moments(
         "evidence_pool_video_ids": [str(m.video_id) for m in std_pool],
         "lexical_status": (
             "complete"
-            if qa.fts_query and pipeline.db_conn is not None and ablation_config not in ("A0", "A1", "A2")
+            if qa.fts_query and deps.db_conn is not None and ablation_config not in ("A0", "A1", "A2")
             else "not_run"
         ),
         "modality_intent": modality_intent,
-        "p85_coverage_mode": pipeline.p85_coverage_mode,
+        "p85_coverage_mode": config.p85_coverage_mode,
         "stage2_retrieval_path": vis_out.stage2_retrieval_path,
         "video_proposal_stats": vis_out.video_proposal_stats,
         "stage_traces": stage_traces,
@@ -482,29 +485,29 @@ def refine_and_finalize_moments(
         "grounder_traces": vis_out.grounder_traces,
         "grounder_backend_telemetry": vis_out.grounder_backend_telemetry,
         "feature_flags": {
-            "stage2_selection_mode": pipeline.stage2_selection_mode,
-            "video_proposal_mode": pipeline.video_proposal_mode,
-            "video_proposal_top_n": pipeline.video_proposal_top_n,
-            "video_proposal_anchors_per_video": pipeline.video_proposal_anchors_per_video,
-            "video_proposal_min_pts_gap": pipeline.video_proposal_min_pts_gap,
-            "video_proposal_clip_reserve_ratio": pipeline.video_proposal_clip_reserve_ratio,
-            "disable_pure_visual_lexical_bonus": pipeline.disable_pure_visual_lexical_bonus,
-            "enable_spatial_patches": pipeline.enable_spatial_patches,
-            "enable_vlm_caption_lexical": pipeline.enable_vlm_caption_lexical,
-            "enable_vlm_caption_dense": pipeline.enable_vlm_caption_dense,
-            "enable_temporal_rerank": pipeline.enable_temporal_rerank,
-            "temporal_rerank_mode": pipeline.temporal_rerank_mode,
-            "temporal_rerank_lambda": pipeline.temporal_rerank_lambda,
-            "temporal_rerank_top_k": pipeline.temporal_rerank_top_k,
-            "temporal_rerank_window_sec": pipeline.temporal_rerank_window_sec,
-            "temporal_rerank_max_frames": pipeline.temporal_rerank_max_frames,
-            "temporal_rerank_tau": pipeline.temporal_rerank_tau,
-            "enable_clip_branch": pipeline.enable_clip_branch,
-            "enable_clip_consensus_boost": pipeline.enable_clip_consensus_boost,
-            "enable_videoprism": pipeline.enable_videoprism,
-            "clip_reserve_k": pipeline.clip_reserve_k,
-            "clip_window_size": pipeline.clip_window_size,
-            "ltr_blend_weight": pipeline.ltr_blend_weight,
+            "stage2_selection_mode": config.stage2_selection_mode,
+            "video_proposal_mode": config.video_proposal_mode,
+            "video_proposal_top_n": config.video_proposal_top_n,
+            "video_proposal_anchors_per_video": config.video_proposal_anchors_per_video,
+            "video_proposal_min_pts_gap": config.video_proposal_min_pts_gap,
+            "video_proposal_clip_reserve_ratio": config.video_proposal_clip_reserve_ratio,
+            "disable_pure_visual_lexical_bonus": config.disable_pure_visual_lexical_bonus,
+            "enable_spatial_patches": config.enable_spatial_patches,
+            "enable_vlm_caption_lexical": config.enable_vlm_caption_lexical,
+            "enable_vlm_caption_dense": config.enable_vlm_caption_dense,
+            "enable_temporal_rerank": config.enable_temporal_rerank,
+            "temporal_rerank_mode": config.temporal_rerank_mode,
+            "temporal_rerank_lambda": config.temporal_rerank_lambda,
+            "temporal_rerank_top_k": config.temporal_rerank_top_k,
+            "temporal_rerank_window_sec": config.temporal_rerank_window_sec,
+            "temporal_rerank_max_frames": config.temporal_rerank_max_frames,
+            "temporal_rerank_tau": config.temporal_rerank_tau,
+            "enable_clip_branch": config.enable_clip_branch,
+            "enable_clip_consensus_boost": config.enable_clip_consensus_boost,
+            "enable_videoprism": config.enable_videoprism,
+            "clip_reserve_k": config.clip_reserve_k,
+            "clip_window_size": config.clip_window_size,
+            "ltr_blend_weight": config.ltr_blend_weight,
         },
         "feature_compute_counts": {
             "late_interaction_scored_candidates": s6_cands.late_interaction_scored_candidates,
@@ -514,16 +517,16 @@ def refine_and_finalize_moments(
         },
         "ltr_stats": s6_rerank.ltr_stats,
         "detector_evidence_status": {
-            "frame_object_runs_present": pipeline._has_frame_object_runs,
-            "covered_videos_count": len(pipeline.detector_covered_videos),
+            "frame_object_runs_present": config.has_frame_object_runs,
+            "covered_videos_count": config.detector_covered_videos_count,
         },
         "clip_branch_stats": s6_rerank.clip_branch_stats,
         "clip_consensus_stats": s6_rerank.clip_consensus_stats,
         "videoprism_stats": s6_rerank.videoprism_stats,
         "temporal_rerank_stats": s6_rerank.temporal_rerank_stats,
-        "vlm_rerank_enabled": bool(pipeline.vlm_reranker is not None and pipeline.vlm_reranker.enabled),
+        "vlm_rerank_enabled": bool(config.vlm_rerank_enabled),
         "vlm_rerank_stats": vlm_rerank_stats,
-        "fast_reranker": {"mode": pipeline.fast_reranker_mode, "applied": False, "fallback": True},
+        "fast_reranker": {"mode": config.fast_reranker_mode, "applied": False, "fallback": True},
         "query_plan_mode": routing_plan.routing_mode if routing_plan is not None else None,
         "parser_status": str(
             getattr(getattr(getattr(routing_plan, "query_graph", None), "parser", None), "status", None)
@@ -539,13 +542,13 @@ def refine_and_finalize_moments(
         "active_mb_backbones": ["pe_bigg", "pe_l", "sig400"] if vis_out.prefetched_vpg else [],
         "fallback_reason": stage2_fallback_reason,
         "query_plan_cache_hit": routing_plan.cache_hit if routing_plan is not None else None,
-        "llm_enabled": bool(getattr(getattr(pipeline.query_decomposer, "llm_backend", None), "enabled", False)),
-        "query_plan_prompt_version": getattr(pipeline.query_decomposer, "prompt_version", None),
+        "llm_enabled": bool(getattr(getattr(deps.query_decomposer, "llm_backend", None), "enabled", False)),
+        "query_plan_prompt_version": getattr(deps.query_decomposer, "prompt_version", None),
         "query_decomposer_stats": (
-            pipeline.query_decomposer.get_stats() if hasattr(pipeline.query_decomposer, "get_stats") else None
+            deps.query_decomposer.get_stats() if hasattr(deps.query_decomposer, "get_stats") else None
         ),
-        "degraded": pipeline._build_degraded_diagnostics(ablation_config),
-        "translation": dict(pipeline.last_translation_info) if pipeline.last_translation_info else None,
+        "degraded": deps.build_degraded_diagnostics_fn(ablation_config),
+        "translation": dict(config.last_translation_info) if config.last_translation_info else None,
     }
 
     # Stage 7: Video Diversity Aggregation & RankedMoment Output
@@ -556,5 +559,12 @@ def refine_and_finalize_moments(
             if m.video_id not in seen_vids:
                 seen_vids.add(m.video_id)
                 diverse_moments.append(m)
-        return diverse_moments[:top_k]
-    return final_results[:top_k]
+        out_moments = diverse_moments[:top_k]
+    else:
+        out_moments = final_results[:top_k]
+    return FinalizeMomentsOutput(
+        moments=out_moments,
+        timings=timings,
+        diagnostics=diagnostics,
+        active_query_sims=None,
+    )

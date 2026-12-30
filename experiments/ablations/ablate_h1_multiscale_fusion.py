@@ -18,10 +18,10 @@ if str(_REPO_ROOT) not in sys.path:
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from scripts.run_activitynet_grounder_upgrade import (
-    _build_or_load_tune_query_bank,
-    _compute_stage1_calibrated_rankings,
-    _load_locked_stage1_hparams,
+from videntra.benchmarks.activitynet_stage1 import (
+    build_or_load_tune_query_bank as _build_or_load_tune_query_bank,
+    compute_stage1_calibrated_rankings as _compute_stage1_calibrated_rankings,
+    load_locked_stage1_hparams as _load_locked_stage1_hparams,
 )
 from videntra.storage.feature_store import (
     load_dense128_frame_data as _load_dense128_frame_data,
@@ -49,73 +49,10 @@ H1_GRID: list[tuple[float, float, float]] = [
 ]
 
 
-def _stats_ms(vals: Sequence[float], warmup: int = 5) -> dict[str, Any]:
-    arr = np.asarray(list(vals[warmup:]) if len(vals) > warmup else list(vals), dtype=np.float64)
-    if arr.size == 0:
-        return {"count": 0, "warmup_excluded": warmup, "median_ms": 0.0, "mean_ms": 0.0, "p95_ms": 0.0, "p99_ms": 0.0}
-    return {
-        "count": int(arr.size),
-        "warmup_excluded": int(min(warmup, len(vals))),
-        "median_ms": round(float(np.median(arr)), 2),
-        "mean_ms": round(float(np.mean(arr)), 2),
-        "p95_ms": round(float(np.percentile(arr, 95)), 2),
-        "p99_ms": round(float(np.percentile(arr, 99)), 2),
-    }
-
-
-def _detailed_bucket_metrics(
-    queries: Sequence[Mapping[str, Any]],
-    e2e_preds: Mapping[str, Any],
-    gv_preds: Mapping[str, Any],
-) -> dict[str, Any]:
-    bkts = ("ALL", "K=2", "K=3", "K=4", "K>=5", "K>=4")
-    st: dict[str, dict[str, int]] = {
-        b: {"n": 0, "vh1": 0, "e2e_fc1": 0, "gv_fc1": 0, "e2e_ev_ok": 0, "gv_ev_ok": 0, "ev_tot": 0}
-        for b in bkts
-    }
-    for q in queries:
-        qid = str(q["query_id"])
-        gvid = str(q["video_id"])
-        gevs = list(q["events"])
-        k_ev = len(gevs)
-        op = _extract_gt_strict_order_pairs(gevs, explicit_pairs=q.get("order_pairs"))
-
-        ep = e2e_preds.get(qid) or {}
-        evid = (ep.get("ranked_video_ids") or [""])[0]
-        esp = ((ep.get("top_k_results") or [{}])[0]).get("event_spans") or []
-        rv = (evid == gvid)
-        ok_e, mc_e, _ = _check_candidate_full_chain(gevs, op, esp, tiou_threshold=0.5) if rv else (False, 0, False)
-
-        gp = gv_preds.get(qid) or {}
-        gsp = ((gp.get("top_k_results") or [{}])[0]).get("event_spans") or []
-        ok_g, mc_g, _ = _check_candidate_full_chain(gevs, op, gsp, tiou_threshold=0.5) if gsp else (False, 0, False)
-
-        keys = ["ALL", "K=3" if k_ev == 3 else ("K=4" if k_ev == 4 else ("K>=5" if k_ev >= 5 else "K=2"))]
-        if k_ev >= 4:
-            keys.append("K>=4")
-        for b in keys:
-            if b in st:
-                st[b]["n"] += 1
-                st[b]["vh1"] += int(rv)
-                st[b]["e2e_fc1"] += int(ok_e)
-                st[b]["gv_fc1"] += int(ok_g)
-                st[b]["e2e_ev_ok"] += int(mc_e)
-                st[b]["gv_ev_ok"] += int(mc_g)
-                st[b]["ev_tot"] += int(k_ev)
-
-    out: dict[str, Any] = {}
-    for b, s in st.items():
-        n = max(1, s["n"])
-        et = max(1, s["ev_tot"])
-        out[b] = {
-            **s,
-            "vh1_rate": round(s["vh1"] / n, 6),
-            "e2e_fc1_rate": round(s["e2e_fc1"] / n, 6),
-            "gv_fc1_rate": round(s["gv_fc1"] / n, 6),
-            "e2e_pe_rate": round(s["e2e_ev_ok"] / et, 6),
-            "gv_pe_rate": round(s["gv_ev_ok"] / et, 6),
-        }
-    return out
+from videntra.evaluation.chain_diagnostics import (
+    detailed_bucket_metrics as _detailed_bucket_metrics,
+    summarize_latency_ms as _stats_ms,
+)
 
 
 def _collect_48f_and_128f_cache(

@@ -26,13 +26,23 @@ if str(_REPO_ROOT) not in sys.path:
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from scripts.run_activitynet_grounder_upgrade import (
+from videntra.benchmarks.activitynet_stage1 import (
     DEFAULT_UPGRADE_SEED,
-    _build_or_load_tune_query_bank,
-    _compute_stage1_calibrated_rankings,
-    _load_locked_stage1_hparams,
-    _split_train_clean_internal,
+    build_or_load_tune_query_bank as _build_or_load_tune_query_bank,
+    compute_stage1_calibrated_rankings as _compute_stage1_calibrated_rankings,
+    load_locked_stage1_hparams as _load_locked_stage1_hparams,
+    split_train_clean_internal as _split_train_clean_internal,
 )
+from videntra.evaluation.chain_diagnostics import (
+    evaluate_vpg_packed_buckets as _evaluate_packed_buckets,
+)
+from videntra.localization.vpg_training_utils import (
+    BACKBONE_DIMS_3BB,
+    build_vpg_query_records as _build_query_records,
+    pack_vpg_gpu_buckets as _pack_gpu_buckets,
+    slice_vpg_gpu_batch as _slice_gpu_batch,
+)
+from videntra.runtime.telemetry import free_cuda as _free_cuda
 from videntra.storage.feature_store import (
     load_dense128_frame_data as _load_dense128_frame_data,
     load_split_feature_store as _load_split_feature_store,
@@ -63,202 +73,6 @@ from videntra.localization.vpg_transformer import (
 )
 from videntra.retrieval.alignment import _solve_pairwise_soft_dp, _voronoi_frame_edges
 
-BACKBONE_DIMS_3BB: dict[str, int] = {
-    "pe_bigg": 1280,
-    "pe_l": 1024,
-    "sig400": 1152,
-}
-
-
-def _free_cuda() -> None:
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-
-
-def _build_query_records(
-    manifest: Mapping[str, Any],
-    store: Mapping[str, Any],
-) -> list[dict[str, Any]]:
-    """Build lightweight CPU records referencing `store` arrays."""
-    fdata = store["frame_data"]
-    tmap = store["text_str_to_idx"]
-    tvecs = store["text_vecs"]
-    records: list[dict[str, Any]] = []
-
-    for r in manifest["activitynet"]["records"]:
-        if r.get("task_kind") != "captions" or r.get("annotation_source") == "val_2":
-            continue
-        vid = str(r["video_id"])
-        fkey = f"full::{vid}"
-        if fkey not in fdata:
-            continue
-        fd = fdata[fkey]
-        ts = np.asarray(fd["pts_sec"], dtype=np.float32)
-        if len(ts) < 8:
-            continue
-        evs = list(r["events"])
-        if len(evs) < 2:
-            continue
-        etxts = [str(ev["text"]).strip() for ev in evs]
-        if not all(t in tmap for t in etxts):
-            continue
-        t_idxs = [int(tmap[t]) for t in etxts]
-        dur = max(1.0, float(r["duration_sec"]), float(fd.get("duration", 0.0)), float(ts[-1]))
-        gt_spans = np.array(
-            [
-                [
-                    np.clip(float(ev["start_sec"]) / dur, 0.0, 0.99),
-                    np.clip(max(float(ev["start_sec"]) + 0.1, float(ev["end_sec"])) / dur, 0.01, 1.0),
-                ]
-                for ev in evs
-            ],
-            dtype=np.float32,
-        )
-        word_counts = np.array([max(1.0, float(len(t.split()))) for t in etxts], dtype=np.float32)
-        word_shares = word_counts / max(1.0, float(word_counts.sum()))
-        rels = ["start" if i == 0 else str(ev.get("relation_to_prev", "before")) for i, ev in enumerate(evs)]
-        rel_ids = np.array([RELATION_TO_ID.get(rel, 1) for rel in rels], dtype=np.int64)
-
-        records.append({
-            "query_id": str(r["query_id"]),
-            "video_id": vid,
-            "duration_sec": dur,
-            "pts_sec": ts,
-            "frame_embs": {b: np.asarray(fd[b], dtype=np.float16) for b in BACKBONE_DIMS_3BB},
-            "clause_embs": {b: np.asarray(tvecs[b][t_idxs], dtype=np.float16) for b in BACKBONE_DIMS_3BB},
-            "gt_spans_norm": gt_spans,
-            "gt_events": evs,
-            "word_shares": word_shares,
-            "rel_ids": rel_ids,
-            "k_ev": len(evs),
-        })
-    return records
-
-
-def _pack_gpu_buckets(
-    records: Sequence[dict[str, Any]],
-    *,
-    device: torch.device,
-    store_on_cpu: bool = False,
-) -> dict[int, dict[str, Any]]:
-    """Pre-pack fixed-K buckets into GPU float16 or pageable CPU float16 tensors for large 9.2K-video scaling."""
-    by_k: dict[int, list[dict[str, Any]]] = {}
-    for r in records:
-        by_k.setdefault(int(r["k_ev"]), []).append(r)
-
-    target_dev = torch.device("cpu") if store_on_cpu else device
-
-    def _to_store(t: torch.Tensor) -> torch.Tensor:
-        return t.to(device=target_dev)
-
-    packed: dict[int, dict[str, Any]] = {}
-    for k_ev, items in by_k.items():
-        m_min = min(len(it["pts_sec"]) for it in items)
-        pts_t = _to_store(torch.from_numpy(np.stack([it["pts_sec"][:m_min] for it in items], axis=0)).to(dtype=torch.float32))
-        dur_t = _to_store(torch.tensor([it["duration_sec"] for it in items], dtype=torch.float32))
-        gt_t = _to_store(torch.from_numpy(np.stack([it["gt_spans_norm"] for it in items], axis=0)).to(dtype=torch.float32))
-        ws_t = _to_store(torch.from_numpy(np.stack([it["word_shares"] for it in items], axis=0)).to(dtype=torch.float32))
-        rel_t = _to_store(torch.from_numpy(np.stack([it["rel_ids"] for it in items], axis=0)).to(dtype=torch.long))
-        frame_embs = {
-            b: _to_store(torch.from_numpy(np.stack([it["frame_embs"][b][:m_min] for it in items], axis=0)).to(dtype=torch.float16))
-            for b in BACKBONE_DIMS_3BB
-        }
-        clause_embs = {
-            b: _to_store(torch.from_numpy(np.stack([it["clause_embs"][b] for it in items], axis=0)).to(dtype=torch.float16))
-            for b in BACKBONE_DIMS_3BB
-        }
-        packed[k_ev] = {
-            "count": len(items),
-            "k_ev": k_ev,
-            "m_v": m_min,
-            "pts_sec": pts_t,
-            "duration_sec": dur_t,
-            "gt_spans": gt_t,
-            "word_shares": ws_t,
-            "rel_ids": rel_t,
-            "frame_embs": frame_embs,
-            "clause_embs": clause_embs,
-            "items": items,
-        }
-    return packed
-
-
-def _slice_gpu_batch(
-    bk: Mapping[str, Any],
-    idx: torch.Tensor,
-    *,
-    rng: np.random.Generator | None = None,
-    augment: bool = False,
-    multi_res_128: bool = False,
-    target_device: torch.device | None = None,
-) -> dict[str, Any]:
-    """Slice a GPU or CPU bucket once on dim-0, then apply temporal subsampling + noise on device."""
-    b_sz = int(idx.shape[0])
-    m_v = int(bk["m_v"])
-    k_ev = int(bk["k_ev"])
-    store_dev = bk["pts_sec"].device
-    device = target_device if target_device is not None else store_dev
-    idx_s = idx.to(device=store_dev, dtype=torch.long)
-    nb = bool(store_dev.type == "cpu" and device.type == "cuda")
-    fe_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
-
-    pts_b = torch.index_select(bk["pts_sec"], 0, idx_s).to(device=device, non_blocking=nb)
-    fe_b = {
-        b: torch.index_select(bk["frame_embs"][b], 0, idx_s).to(device=device, dtype=fe_dtype, non_blocking=nb)
-        for b in BACKBONE_DIMS_3BB
-    }
-    ce_b = {
-        b: torch.index_select(bk["clause_embs"][b], 0, idx_s).to(device=device, dtype=fe_dtype, non_blocking=nb)
-        for b in BACKBONE_DIMS_3BB
-    }
-
-    if augment and multi_res_128 and rng is not None and m_v >= 40 and rng.random() < 0.35:
-        m_up = int(rng.choice([64, 96, 128] if k_ev <= 4 else [64, 96]))
-        pos = torch.linspace(0.0, float(m_v - 1), m_up, device=device, dtype=torch.float32)
-        i0 = pos.floor().long()
-        i1 = torch.clamp(i0 + 1, max=m_v - 1)
-        w_pts = (pos - i0.float()).view(1, m_up)
-        pts_b = pts_b[:, i0] * (1.0 - w_pts) + pts_b[:, i1] * w_pts
-        w_emb = w_pts.to(dtype=fe_dtype).unsqueeze(-1)
-        fe_b = {
-            b: F.normalize(v[:, i0] * (1.0 - w_emb) + v[:, i1] * w_emb, dim=-1)
-            for b, v in fe_b.items()
-        }
-    elif augment and rng is not None and m_v >= 40 and rng.random() < 0.70:
-        m_sub = int(rng.integers(max(36, int(m_v * 0.75)), m_v + 1))
-        pick_np = np.sort(rng.choice(m_v, size=m_sub, replace=False))
-        pick_d = torch.from_numpy(pick_np).to(device=device, dtype=torch.long)
-        pts_b = torch.index_select(pts_b, 1, pick_d)
-        fe_b = {b: torch.index_select(v, 1, pick_d) for b, v in fe_b.items()}
-
-    if augment:
-        for b in BACKBONE_DIMS_3BB:
-            fe_b[b] = F.normalize(fe_b[b] + 0.025 * torch.randn_like(fe_b[b]), dim=-1)
-            ce_b[b] = F.normalize(ce_b[b] + 0.025 * torch.randn_like(ce_b[b]), dim=-1)
-
-    bb_drop_mask = None
-    if augment and rng is not None and rng.random() < 0.15:
-        mask_np = np.ones((b_sz, len(BACKBONE_DIMS_3BB)), dtype=np.float32)
-        for i in range(b_sz):
-            if rng.random() < 0.30:
-                mask_np[i, int(rng.integers(0, len(BACKBONE_DIMS_3BB)))] = 0.0
-        bb_drop_mask = torch.from_numpy(mask_np).to(device)
-
-    return {
-        "frame_embs": fe_b,
-        "clause_embs": ce_b,
-        "pts_sec": pts_b,
-        "duration_sec": torch.index_select(bk["duration_sec"], 0, idx_s).to(device=device, non_blocking=nb),
-        "gt_spans": torch.index_select(bk["gt_spans"], 0, idx_s).to(device=device, non_blocking=nb),
-        "word_shares": torch.index_select(bk["word_shares"], 0, idx_s).to(device=device, non_blocking=nb),
-        "rel_ids": torch.index_select(bk["rel_ids"], 0, idx_s).to(device=device, non_blocking=nb),
-        "backbone_drop_mask": bb_drop_mask,
-        "k_weight": float(np.sqrt(float(k_ev) / 3.0)),
-    }
-
-
 def _compute_2d_gt_iou(tau: torch.Tensor, gt_spans: torch.Tensor, ta: torch.Tensor, tb: torch.Tensor) -> torch.Tensor:
     """Vectorized ground-truth tIoU for upper-triangular spans `(B, K, S)` on GPU."""
     b_sz, m_v = tau.shape
@@ -274,89 +88,6 @@ def _compute_2d_gt_iou(tau: torch.Tensor, gt_spans: torch.Tensor, ta: torch.Tens
     inter = torch.clamp(torch.minimum(eb, ge) - torch.maximum(sa, gs), min=0.0)
     union = torch.clamp((eb - sa) + (ge - gs) - inter, min=1e-6)
     return inter / union
-
-
-@torch.no_grad()
-def _evaluate_packed_buckets(
-    model: CrossModalVPGTransformer,
-    buckets: Mapping[int, Mapping[str, Any]],
-    *,
-    device: torch.device,
-    apply_order_projection: bool = True,
-    max_queries: int | None = None,
-) -> dict[str, float]:
-    """Evaluate packed GPU buckets using exact evaluator rules."""
-    model.eval()
-    chain_hits = 0
-    total_q = 0
-    ev_hits = 0
-    ev_tot = 0
-    dur_ratios: list[float] = []
-    k3_hits, k3_tot = 0, 0
-    k4_hits, k4_tot = 0, 0
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-
-    for k_ev, bk in buckets.items():
-        n_bk = int(bk["count"])
-        for st in range(0, n_bk, 64):
-            if max_queries is not None and total_q >= max_queries:
-                break
-            en = min(n_bk, st + 64)
-            idx = torch.arange(st, en, dtype=torch.long)
-            batch = _slice_gpu_batch(bk, idx, augment=False, target_device=device)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                out = model(
-                    frame_embs=batch["frame_embs"],
-                    clause_embs=batch["clause_embs"],
-                    pts_sec=batch["pts_sec"],
-                    duration_sec=batch["duration_sec"],
-                    word_shares=batch["word_shares"],
-                    rel_ids=batch["rel_ids"],
-                )
-            preds_np = out["pred_spans"].float().cpu().numpy().astype(np.float64)
-            for i in range(en - st):
-                it = bk["items"][st + i]
-                dur = float(it["duration_sec"])
-                sp_sec = preds_np[i] * dur
-                if apply_order_projection:
-                    sp_sec = enforce_monotonic_start_order(sp_sec, dur)
-                gt_evs = it["gt_events"]
-                order_pairs = _extract_gt_strict_order_pairs(gt_evs)
-                pred_dicts = [
-                    {
-                        "clause_id": str(gt_evs[k]["clause_id"]),
-                        "start_sec": float(sp_sec[k, 0]),
-                        "end_sec": float(sp_sec[k, 1]),
-                        "status": "supported",
-                    }
-                    for k in range(k_ev)
-                ]
-                ok, m_cnt, _ = _check_candidate_full_chain(
-                    gt_evs, order_pairs, pred_dicts, tiou_threshold=0.5
-                )
-                total_q += 1
-                ev_tot += k_ev
-                ev_hits += m_cnt
-                if ok:
-                    chain_hits += 1
-                if k_ev == 3:
-                    k3_tot += 1
-                    k3_hits += int(ok)
-                elif k_ev >= 4:
-                    k4_tot += 1
-                    k4_hits += int(ok)
-                for k in range(k_ev):
-                    gd = max(0.1, float(gt_evs[k]["end_sec"]) - float(gt_evs[k]["start_sec"]))
-                    pd = max(0.1, float(sp_sec[k, 1] - sp_sec[k, 0]))
-                    dur_ratios.append(pd / gd)
-
-    return {
-        "val_chain_hit_at_1": round(chain_hits / max(1, total_q), 6),
-        "val_per_event_tiou_05": round(ev_hits / max(1, ev_tot), 6),
-        "val_k3_hit_at_1": round(k3_hits / max(1, k3_tot), 6),
-        "val_k4_hit_at_1": round(k4_hits / max(1, k4_tot), 6),
-        "val_dur_ratio_median": round(float(np.median(dur_ratios)) if dur_ratios else 1.0, 4),
-    }
 
 
 def _train_single_seed(

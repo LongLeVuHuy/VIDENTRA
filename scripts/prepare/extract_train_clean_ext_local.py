@@ -26,12 +26,14 @@ from scripts.modal_videntra_worker import (
     _extract_dense_embeddings_on_gpu,
     normalize_media_key,
 )
+from videntra.benchmarks.activitynet_stage1 import (
+    collect_blinded_split_items as _collect_blinded_split_items,
+    save_text_vocab as _save_text_vocab,
+)
 from scripts.run_activitynet_videocomp_pipeline import (
     DEFAULT_DATASETS_ROOT,
     DEFAULT_HF_CACHE_ROOT,
     DEFAULT_WORK_ROOT,
-    _collect_blinded_split_items,
-    _save_text_vocab,
     pull_modal_file,
 )
 

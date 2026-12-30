@@ -77,3 +77,66 @@ class TelemetryCollector:
             peak_rss_mb=self.get_current_rss_mb(),
             deadline_misses=self.deadline_misses,
         )
+
+
+def collect_hardware_info() -> dict[str, object]:
+    """Collect OS, CPU, RAM, and optional CUDA device metadata lazily."""
+    import platform
+
+    import psutil
+    import torch
+
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+    vram_total_mib = (
+        round(torch.cuda.get_device_properties(0).total_memory / (2**20), 2)
+        if torch.cuda.is_available()
+        else 0.0
+    )
+    return {
+        "os": platform.platform(),
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "cpu": platform.processor(),
+        "ram_total_gib": round(psutil.virtual_memory().total / (2**30), 2),
+        "gpu": gpu_name,
+        "vram_total_mib": vram_total_mib,
+    }
+
+
+def get_git_provenance(repo_root: object | None = None) -> dict[str, object]:
+    """Return current git HEAD commit hash and dirty status."""
+    import subprocess
+
+    cwd = str(repo_root) if repo_root is not None else None
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=cwd, text=True).strip()
+        dirty_lines = subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=cwd, text=True
+        ).splitlines()
+        return {
+            "git_commit": commit,
+            "git_dirty": bool(dirty_lines),
+            "dirty_count": len(dirty_lines),
+        }
+    except Exception as exc:
+        return {"git_commit": "unknown", "git_dirty": False, "error": str(exc)}
+
+
+def sync_cuda() -> None:
+    """Synchronize CUDA device if PyTorch CUDA is available."""
+    import torch
+
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
+def free_cuda() -> None:
+    """Trigger GC and release cached CUDA memory if available."""
+    import gc
+
+    import torch
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()

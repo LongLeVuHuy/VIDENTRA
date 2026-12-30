@@ -24,15 +24,22 @@ if str(REPO_ROOT / "src") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.modal_videntra_worker import normalize_media_key  # noqa: E402
+from videntra.storage.media_keys import normalize_media_key  # noqa: E402
 from scripts.run_activitynet_videocomp_pipeline import (  # noqa: E402
     DEFAULT_DATASETS_ROOT,
     DEFAULT_WORK_ROOT,
-    _build_captions_stage1_ctx,
-    _build_or_load_tune_query_bank,
     _run_local_extract_shards,
     cmd_extract_split,
     pull_modal_file,
+)
+from videntra.benchmarks.activitynet_stage1 import (  # noqa: E402
+    DEFAULT_UPGRADE_SEED,
+    DEFAULT_WEIGHTS,
+    build_captions_stage1_ctx as _build_captions_stage1_ctx,
+    build_or_load_tune_query_bank as _build_or_load_tune_query_bank,
+    compute_stage1_calibrated_rankings as _compute_stage1_calibrated_rankings,
+    load_locked_stage1_hparams as _load_locked_stage1_hparams,
+    split_train_clean_internal as _split_train_clean_internal,
 )
 from videntra.evaluation.multievent_evaluator import (  # noqa: E402
     evaluate_activitynet_full_chain,
@@ -51,18 +58,6 @@ from videntra.retrieval.alignment import (  # noqa: E402
     localize_soft_overlap_segment_dp,
 )
 from videntra.config.device import resolve_device  # noqa: E402
-
-DEFAULT_UPGRADE_SEED = 20261125
-DEFAULT_WEIGHTS: dict[str, float] = {"pe_bigg": 1.40, "pe_l": 1.10, "sig400": 0.75}
-
-
-def _load_locked_stage1_hparams(work_root: Path) -> dict[str, Any]:
-    lock_p = work_root / "champion_lock_receipt.json"
-    if lock_p.is_file():
-        return dict(json.loads(lock_p.read_text(encoding="utf-8"))["hparams"])
-    sel_p = work_root / "tune" / "tune_selected_config.json"
-    return dict(json.loads(sel_p.read_text(encoding="utf-8"))["hparams"])
-
 
 def _compute_near_uniform_rate(
     queries: Sequence[Mapping[str, Any]], preds_by_qid: Mapping[str, Any]
@@ -237,65 +232,6 @@ def cmd_build_clean_manifests(
     out = {"train_clean": res_tr, "fresh_test": res_ft, "pairwise_overlaps": overlaps}
     print(json.dumps(out, indent=2))
     return out
-
-
-def _compute_stage1_calibrated_rankings(
-    manifest: Mapping[str, Any],
-    store: Mapping[str, Any],
-    query_bank: Mapping[str, np.ndarray] | None,
-    hparams: Mapping[str, Any],
-    *,
-    top_k_cand: int = 20,
-) -> dict[str, Any]:
-    """Compute strictly blinded Stage-1 calibrated scores & top-K rankings (NO GT accessed)."""
-    w = dict(hparams.get("weights") or DEFAULT_WEIGHTS)
-    w_sum = sum(w.values())
-    dense_topk = max(1, int(hparams.get("dense_topk", 6)))
-    qb_alpha = float(hparams.get("qb_alpha", 0.0))
-    dense_pool_alpha = float(hparams.get("dense_pool_alpha", 0.0))
-    clause_ret_alpha = float(hparams.get("clause_ret_alpha", 0.45))
-
-    ctx = _build_captions_stage1_ctx(manifest, store, query_bank, w, dense_topk)
-    anet_gallery = list(ctx["anet_gallery"])
-    hub_mean = ctx["hub_mean"]
-    cap_queries = list(ctx["cap_queries"])
-    cap_text_seen = ctx["cap_text_seen"]
-    g_sim_by_b = ctx["g_sim_by_b"]
-    dense_topk_z_by_b = ctx["dense_topk_z_by_b"]
-    clause_topk_z = ctx["clause_topk_z"]
-    tmap = store["text_str_to_idx"]
-
-    ranked_by_qid: dict[str, list[tuple[str, float]]] = {}
-    for q in cap_queries:
-        qid = str(q["query_id"])
-        qt = str(q["query_text"]).strip()
-        if qt not in tmap or qt not in cap_text_seen:
-            continue
-        qt_loc = cap_text_seen[qt]
-        cal_scores = np.zeros(len(anet_gallery), dtype=np.float32)
-        for b in ("pe_bigg", "pe_l", "sig400"):
-            s_b = g_sim_by_b[b][:, qt_loc]
-            z_glob = (s_b - float(np.mean(s_b))) / max(1e-6, float(np.std(s_b)))
-            s_qb = s_b - qb_alpha * hub_mean[b]
-            z_qb = (s_qb - float(np.mean(s_qb))) / max(1e-6, float(np.std(s_qb)))
-            if dense_pool_alpha > 0.0:
-                z_mix = (1.0 - dense_pool_alpha) * z_qb + dense_pool_alpha * dense_topk_z_by_b[b][:, qt_loc]
-            else:
-                z_mix = z_qb
-            cal_scores += w[b] * z_mix
-
-        ev_z_list = []
-        for ev in q["events"]:
-            et = str(ev["text"]).strip()
-            if et in tmap and et in cap_text_seen:
-                ev_z_list.append(clause_topk_z[:, cap_text_seen[et]])
-        if ev_z_list and clause_ret_alpha != 0.0:
-            cal_scores = cal_scores + clause_ret_alpha * np.mean(np.stack(ev_z_list, axis=0), axis=0)
-
-        ord_idx = np.argsort(-cal_scores, kind="mergesort")[:top_k_cand]
-        ranked_by_qid[qid] = [(anet_gallery[int(i)], float(cal_scores[int(i)])) for i in ord_idx]
-
-    return {"ctx": ctx, "ranked_by_qid": ranked_by_qid}
 
 
 def cmd_extract_dense_top3(
@@ -505,44 +441,6 @@ def _build_split_training_tensors(
     }
     lgb_tuple = (np.vstack(lgb_x_chunks), np.concatenate(lgb_y_chunks)) if build_lgb_spans else None
     return packed, lgb_tuple
-
-
-def _split_train_clean_internal(
-    manifest: Mapping[str, Any],
-    *,
-    val_count: int = 300,
-    seed: int = DEFAULT_UPGRADE_SEED,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Deterministically split `train_clean` into `train_sub` and `internal_val` with zero overlap."""
-    recs = [
-        dict(r)
-        for r in manifest["activitynet"]["records"]
-        if r.get("task_kind") == "captions" and r.get("annotation_source") != "val_2"
-    ]
-    recs.sort(
-        key=lambda r: (
-            hashlib.sha256(f"{int(seed)}:internal_val:{r['source_group_id']}".encode("utf-8")).hexdigest(),
-            str(r["video_id"]),
-        )
-    )
-    n_val = max(1, min(int(val_count), len(recs) - 1))
-    val_recs = recs[:n_val]
-    tr_recs = recs[n_val:]
-    val_gids = {str(r["source_group_id"]) for r in val_recs}
-    tr_gids = {str(r["source_group_id"]) for r in tr_recs}
-    if val_gids & tr_gids:
-        raise AssertionError(f"Internal train/val leakage: {len(val_gids & tr_gids)} shared groups")
-
-    def _pack(sp_name: str, sub_recs: list[dict[str, Any]]) -> dict[str, Any]:
-        vids = sorted(str(r["video_id"]) for r in sub_recs)
-        return {
-            "split": sp_name,
-            "seed": int(seed),
-            "activitynet": {"source_groups": vids, "gallery_video_ids": vids, "records": sub_recs},
-            "youcook2": {"source_groups": [], "gallery_video_ids": [], "records": []},
-        }
-
-    return _pack("train_sub", tr_recs), _pack("internal_val", val_recs)
 
 
 def train_cross_event_span_net_local(

@@ -42,8 +42,10 @@ class FusionStageOutput:
 
 
 def cluster_multimodal_candidates(
-    pipeline: Any,
     *,
+    videoprism_union_k: int,
+    video_keyframes: dict[str, Any] | Any,
+    lookup_true_visual_sim_fn: Any,
     visual_candidates: list[dict[str, Any]],
     ocr_candidates: list[dict[str, Any]],
     asr_candidates: list[dict[str, Any]],
@@ -85,7 +87,7 @@ def cluster_multimodal_candidates(
         vp_r = vp_rank_map.get(vid_c)
         rrf_vp = (1.0 / (k_rrf + vp_r)) if vp_r is not None else 0.0
         prov = set(c.get("branch_provenance") or {c.get("branch", "visual")})
-        if vp_r is not None and vp_r <= pipeline.videoprism_union_k:
+        if vp_r is not None and vp_r <= videoprism_union_k:
             prov.add("videoprism")
         cl_obj = {
             "video_id": vid_c,
@@ -141,14 +143,14 @@ def cluster_multimodal_candidates(
         clusters.append(cl_obj)
         clusters_by_video[vid_c].append(cl_obj)
 
-    if vp_retrieval_res is not None and vp_retrieval_res.status == "ok" and pipeline.videoprism_union_k > 0:
-        for vp_rank, (vp_vid, vp_sc) in enumerate(vp_retrieval_res.ranked_videos[: pipeline.videoprism_union_k], 1):
+    if vp_retrieval_res is not None and vp_retrieval_res.status == "ok" and videoprism_union_k > 0:
+        for vp_rank, (vp_vid, vp_sc) in enumerate(vp_retrieval_res.ranked_videos[: videoprism_union_k], 1):
             if vp_vid in clusters_by_video:
                 continue
             best_win = vp_retrieval_res.best_subclip_windows.get(vp_vid)
             if best_win is not None:
                 rep_t_vp = 0.5 * (float(best_win[0]) + float(best_win[1]))
-                v_sim_vp = pipeline.lookup_true_visual_sim(
+                v_sim_vp = lookup_true_visual_sim_fn(
                     vp_vid,
                     rep_t_vp,
                     start_sec=float(best_win[0]),
@@ -164,9 +166,9 @@ def cluster_multimodal_candidates(
                         v_sim_vp = float(vp_sims[pk_i])
                         rep_t_vp = float(vp_pts[pk_i])
             else:
-                kf_list_vp = pipeline.video_keyframes.get(vp_vid, [])
+                kf_list_vp = video_keyframes.get(vp_vid, [])
                 rep_t_vp = float(kf_list_vp[len(kf_list_vp) // 2]["pts_time"]) if kf_list_vp else 0.0
-                v_sim_vp = pipeline.lookup_true_visual_sim(
+                v_sim_vp = lookup_true_visual_sim_fn(
                     vp_vid,
                     rep_t_vp,
                     primary_q_864=primary_q_864,
@@ -215,7 +217,7 @@ def cluster_multimodal_candidates(
             if c.get("matched_text"):
                 best_cl["matched_texts"].append(c["matched_text"])
         else:
-            v_sim = pipeline.lookup_true_visual_sim(
+            v_sim = lookup_true_visual_sim_fn(
                 vid_c,
                 c["timestamp_sec"],
                 primary_q_864=primary_q_864,
@@ -263,7 +265,7 @@ def cluster_multimodal_candidates(
                     cl["matched_texts"].append(c["matched_text"])
                 merged = True
         if not merged:
-            v_sim = pipeline.lookup_true_visual_sim(
+            v_sim = lookup_true_visual_sim_fn(
                 vid_c,
                 c["timestamp_sec"],
                 start_sec=st,

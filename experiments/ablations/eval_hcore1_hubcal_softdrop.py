@@ -54,199 +54,28 @@ from videntra.retrieval.hubcal_alignment import (  # noqa: E402
 )
 from videntra.runtime.checkpointing import atomic_write_text  # noqa: E402
 
-VPRG_MANIFEST_PATH = REPO_ROOT / "work/external_benchmarks/vprg_dev/dev_4885_manifest.json"
-VPRG_BASELINES_DIR = REPO_ROOT / "work/external_benchmarks/vprg_dev/baselines"
-TUNE_FEAT_DIR = REPO_ROOT / "work/activitynet_videocomp_20261124/features/tune"
+from videntra.benchmarks.vprg_ranking import (  # noqa: E402
+    DEFAULT_QUERY_BANK_PATH as QUERY_BANK_PATH,
+    DEFAULT_TUNE_FEAT_DIR as TUNE_FEAT_DIR,
+    DEFAULT_VPRG_BASELINES_DIR as VPRG_BASELINES_DIR,
+    DEFAULT_VPRG_MANIFEST_PATH as VPRG_MANIFEST_PATH,
+    l2_normalize_rows as _l2_rows,
+    precompute_per_backbone_vprg_stats as _precompute_per_backbone_vprg_stats,
+    rank_single_query as _rank_single_query,
+    row_zscore as _row_zscore,
+)
+from videntra.evaluation.vprg_evaluator import (  # noqa: E402
+    compute_vr_hits as _compute_vr_hits,
+    eval_vprg_from_ranking as _eval_vprg_from_ranking,
+)
+from videntra.evaluation.provenance import _safe_sha256_file as _sha256_file  # noqa: E402
+
 TUNE_MANIFEST_PATH = REPO_ROOT / "work/activitynet_videocomp_20261124/splits/tune_manifest.json"
 V5G_PREDS_PATH = REPO_ROOT / "work/experiments/phase6_vpg_v5_20261214/e2e_tune200q/V5_plus_G_e2e/preds.json"
-QUERY_BANK_PATH = REPO_ROOT / "work/activitynet_videocomp_20261124/query_bank_train_clean.npz"
 DEFAULT_OUT_DIR = REPO_ROOT / "work/experiments/hcore1_hubcal_softdrop"
 
 SEED = 20261213
 MAX_HUB_QUERIES = 2000
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _l2_rows(mat: np.ndarray) -> np.ndarray:
-    arr = np.asarray(mat, dtype=np.float32)
-    return arr / np.maximum(1e-8, np.linalg.norm(arr, axis=-1, keepdims=True))
-
-
-def _row_zscore(s: np.ndarray) -> np.ndarray:
-    mu = float(np.mean(s))
-    sd = max(1e-6, float(np.std(s)))
-    return (s - mu) / sd
-
-
-def _rank_single_query(scores: np.ndarray, gallery_ids: Sequence[str]) -> list[str]:
-    order = np.argsort(-scores, kind="mergesort")
-    return [str(gallery_ids[int(i)]) for i in order]
-
-
-def _compute_vr_hits(
-    ranked_ids_by_q: Sequence[Sequence[str]],
-    gt_vids: Sequence[str],
-) -> tuple[dict[str, float], dict[str, list[int]]]:
-    n_q = max(1, len(gt_vids))
-    hits: dict[str, list[int]] = {f"VR_R@{k}": [] for k in (1, 5, 10, 100)}
-    for ranked, gt in zip(ranked_ids_by_q, gt_vids):
-        rank = next((i for i, vid in enumerate(ranked, 1) if vid == gt), None)
-        for k in (1, 5, 10, 100):
-            hits[f"VR_R@{k}"].append(1 if (rank is not None and rank <= k) else 0)
-    rates = {k: round(100.0 * sum(v) / n_q, 4) for k, v in hits.items()}
-    return rates, hits
-
-
-def _eval_vprg_from_ranking(
-    manifest: Mapping[str, Any],
-    ranked_ids_by_q: Sequence[Sequence[str]],
-    gt_proposals_by_vid: Mapping[str, list[list[float]]],
-    *,
-    tag: str,
-) -> dict[str, Any]:
-    """Evaluate ranking under exact `strict_1p_t2v` using frozen VPG v5 GT-video spans."""
-    gt_list = []
-    ranked_map: dict[str, list[str]] = {}
-    proposals_map: dict[str, Any] = {}
-    missing_prop = 0
-    for q, ranked_ids in zip(manifest["queries"], ranked_ids_by_q):
-        q_vid = str(q["video_id"])
-        gt_list.append({
-            "video_id": q_vid,
-            "duration": float(q["duration"]),
-            "sentences": list(q["sentences"]),
-            "timestamps": list(q["timestamps"]),
-        })
-        ranked_list = list(ranked_ids)
-        ranked_map[q_vid] = ranked_list
-        if q_vid in gt_proposals_by_vid:
-            proposals_map[q_vid] = gt_proposals_by_vid[q_vid]
-        else:
-            if q_vid in ranked_list[:100]:
-                missing_prop += 1
-            proposals_map[q_vid] = []
-    ev = evaluate_vprg(
-        gt_list,
-        ranked_videos_by_query=ranked_map,
-        proposals_by_query=proposals_map,
-        mode="strict_1p_t2v",
-        iou_thresholds=(0.3, 0.5, 0.7),
-        recall_cutoffs=(1, 5, 10, 100),
-    )
-    q_gt_vids = [str(q["video_id"]) for q in manifest["queries"]]
-    q_groups = [str(q["video_id"]) for q in manifest["queries"]]
-    vr_rates, vr_hits = _compute_vr_hits(ranked_ids_by_q, q_gt_vids)
-    sent_groups = list(ev["sentence_video_ids"])
-    return {
-        "tag": tag,
-        "vprg_metrics": ev["metrics"],
-        "vr_metrics": vr_rates,
-        "vr_hits": vr_hits,
-        "per_sentence_hits": ev["per_sentence_hits"],
-        "q_groups": q_groups,
-        "sent_groups": sent_groups,
-        "missing_baseline_proposal_in_top100": missing_prop,
-    }
-
-
-def _precompute_per_backbone_vprg_stats(
-    blinded_queries: Sequence[Mapping[str, Any]],
-    frames_by_bb: Mapping[str, np.ndarray],
-    hub_stats: Mapping[str, FrameHubnessStats],
-    text_embs: Mapping[str, Mapping[str, np.ndarray]],
-    backbones: Sequence[str],
-    *,
-    sent_chunk: int = 256,
-    windows: Sequence[int] = (1, 3, 7),
-) -> dict[str, Any]:
-    """Compute exact per-sentence stats via chunked BLAS (mathematically identical to single-query)."""
-    all_sents: list[str] = []
-    sent_to_idx: dict[str, int] = {}
-    q_sent_idxs: list[list[int]] = []
-    for q in blinded_queries:
-        idxs = []
-        for s in q["sentences"]:
-            st = str(s).strip()
-            if st not in sent_to_idx:
-                sent_to_idx[st] = len(all_sents)
-                all_sents.append(st)
-            idxs.append(sent_to_idx[st])
-        q_sent_idxs.append(idxs)
-
-    n_sents = len(all_sents)
-    n_g, m_f, _ = frames_by_bb[backbones[0]].shape
-    k_top = min(6, m_f)
-
-    bb_data: dict[str, dict[str, np.ndarray]] = {}
-    for b in backbones:
-        tb0 = perf_counter()
-        f_flat = frames_by_bb[b].reshape(n_g * m_f, -1)
-        t_mat = np.stack([text_embs[b][s] for s in all_sents], axis=0).astype(np.float32)
-        mu_f = hub_stats[b].mu[:, :, None]      # (N_g, M, 1)
-        sd_f = np.maximum(1e-6, hub_stats[b].sigma[:, :, None])
-
-        raw_max = np.empty((n_g, n_sents), dtype=np.float32)
-        raw_top = np.empty((n_g, n_sents), dtype=np.float32)
-        raw_msli = np.empty((n_g, n_sents), dtype=np.float32)
-        cal_max = np.empty((n_g, n_sents), dtype=np.float32)
-        cal_top = np.empty((n_g, n_sents), dtype=np.float32)
-        cal_msli = np.empty((n_g, n_sents), dtype=np.float32)
-
-        for s_st in range(0, n_sents, sent_chunk):
-            s_en = min(n_sents, s_st + sent_chunk)
-            c_sz = s_en - s_st
-            raw_blk = (f_flat @ t_mat[s_st:s_en].T).reshape(n_g, m_f, c_sz)
-
-            # Raw pooling (matches eval_vprg_benchmark.py)
-            raw_max[:, s_st:s_en] = raw_blk.max(axis=1)
-            rp = np.partition(raw_blk, m_f - k_top, axis=1)[:, m_f - k_top :, :]
-            raw_top[:, s_st:s_en] = rp.mean(axis=1)
-
-            # Raw MS-LI over frames (axis=1)
-            pref_r = np.concatenate([np.zeros((n_g, 1, c_sz), dtype=np.float32), np.cumsum(raw_blk, axis=1)], axis=1)
-            best_r = np.full((n_g, c_sz), -np.inf, dtype=np.float32)
-            for w_raw in windows:
-                w = max(1, min(m_f, int(w_raw)))
-                wm = (pref_r[:, w:, :] - pref_r[:, : m_f - w + 1, :]) / float(w)
-                best_r = np.maximum(best_r, wm.max(axis=1))
-            raw_msli[:, s_st:s_en] = best_r
-
-            # Train-only frame hubness calibration (in-place on chunk)
-            cal_blk = (raw_blk - mu_f) / sd_f
-            cal_max[:, s_st:s_en] = cal_blk.max(axis=1)
-            cp = np.partition(cal_blk, m_f - k_top, axis=1)[:, m_f - k_top :, :]
-            cal_top[:, s_st:s_en] = cp.mean(axis=1)
-
-            pref_c = np.concatenate([np.zeros((n_g, 1, c_sz), dtype=np.float32), np.cumsum(cal_blk, axis=1)], axis=1)
-            best_c = np.full((n_g, c_sz), -np.inf, dtype=np.float32)
-            for w_raw in windows:
-                w = max(1, min(m_f, int(w_raw)))
-                wm = (pref_c[:, w:, :] - pref_c[:, : m_f - w + 1, :]) / float(w)
-                best_c = np.maximum(best_c, wm.max(axis=1))
-            cal_msli[:, s_st:s_en] = best_c
-
-        bb_data[b] = {
-            "raw_max": raw_max,
-            "raw_top": raw_top,
-            "raw_msli": raw_msli,
-            "cal_max": cal_max,
-            "cal_top": cal_top,
-            "cal_msli": cal_msli,
-        }
-        print(f"  [precompute] bb={b} n_sents={n_sents} in {perf_counter()-tb0:.2f}s", flush=True)
-
-    return {
-        "q_sent_idxs": q_sent_idxs,
-        "all_sents": all_sents,
-        "bb_data": bb_data,
-    }
 
 
 def _run_vprg_ablation_for_backbones(

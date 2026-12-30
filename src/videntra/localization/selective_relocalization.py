@@ -98,6 +98,39 @@ def candidate_feature_schema_sha256() -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def load_uncertainty_calibrator(
+    model_dir: Path | str,
+    *,
+    default_on_missing: bool = False,
+) -> dict[str, Any]:
+    """Load Platt uncertainty calibrator parameters from ``training_summary.json``.
+
+    When ``default_on_missing=True`` and the summary file is absent (or lacks
+    uncertainty Platt keys), returns identity calibration ``{"platt_a": 1.0, "platt_b": 0.0}``
+    matching ``run_phase9_ablations._default_calibrator``. Otherwise raises
+    ``FileNotFoundError`` and includes ``score_space`` matching
+    ``run_corrected_relocalization_ablation._load_calibrator``.
+    """
+    summary_path = Path(model_dir) / "training_summary.json"
+    if not summary_path.is_file():
+        if default_on_missing:
+            return {"platt_a": 1.0, "platt_b": 0.0}
+        raise FileNotFoundError(f"Uncertainty calibrator summary not found: {summary_path}")
+
+    data = json.loads(summary_path.read_text(encoding="utf-8"))
+    unc = data.get("uncertainty") or {}
+    if default_on_missing:
+        if "platt_a" in unc and "platt_b" in unc:
+            return {"platt_a": float(unc["platt_a"]), "platt_b": float(unc["platt_b"])}
+        return dict(data.get("platt_calibrator", {"platt_a": 1.0, "platt_b": 0.0}))
+
+    return {
+        "platt_a": float(unc["platt_a"]),
+        "platt_b": float(unc["platt_b"]),
+        "score_space": str(unc.get("score_space", "raw_margin")),
+    }
+
+
 def _validate_booster_schema(mdl: Any, expected_names: tuple[str, ...], label: str) -> str:
     n_feat = int(mdl.num_feature())
     if n_feat != len(expected_names):

@@ -25,9 +25,19 @@ import numpy as np
 import psutil
 import torch
 
+from videntra.benchmarks.tune_workloads import load_tune200_workload
 from videntra.evaluation.moment_selection import select_representative_moments_by_video
-from scripts.run_corrected_relocalization_ablation import _score_and_decompose
-from scripts.run_phase9_ablations import _hardware_info, _load_tune200_workload
+from videntra.evaluation.relocalization_metrics import (
+    score_and_decompose_predictions as _score_and_decompose,
+)
+from videntra.runtime.telemetry import collect_hardware_info as _hardware_info
+
+_TUNE_MANIFEST = Path("work/activitynet_videocomp_20261124/splits/tune_manifest.json")
+_TUNE_IDS = Path("work/experiments/vpg_chain_upgrade_20261203/h1_tune200_pre_vlm_preds.json")
+
+
+def _load_tune200_workload() -> tuple[list[dict[str, Any]], dict[str, str]]:
+    return load_tune200_workload(_TUNE_MANIFEST, _TUNE_IDS, expected_count=200)
 from videntra.config.paths import resolve_env_db_path, resolve_env_faiss_path
 from videntra.encoders.multibackbone_text import OnlineMultiBackboneTextEncoder
 from videntra.evaluation.provenance import aggregate_k_ge_4, compute_run_fingerprint

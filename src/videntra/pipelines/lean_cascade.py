@@ -16,6 +16,8 @@ from videntra.retrieval.result_assembly import (
 )
 from videntra.retrieval.visual import RankedMoment
 
+from .context import LeanCascadeConfig, LeanCascadeDeps, LeanCascadeOutput
+
 
 def _mb_frame_scores_for_video(
     vid_key: str,
@@ -80,7 +82,21 @@ def _build_pts_fallback_spans(
     cl_embs_mb: Mapping[str, np.ndarray],
     active_bbs: Sequence[str],
     grounding_fallbacks: list[dict[str, Any]],
-) -> tuple[dict[str, Any], ...]:
+) -> tuple[
+    dict[str, Any],
+    dict[str, tuple[float, float]],
+    dict[str, dict[str, float]],
+    dict[str, dict[str, np.ndarray]],
+    dict[str, dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, Any] | None,
+    bool,
+    bool,
+    float,
+    float,
+    float,
+    dict[str, Any],
+]:
     grounding_fallbacks.append({"video_id": str(cvid_fb), "reason": reason_fb})
     fd_fb = mb48["frame_data"].get(f"full::{cvid_fb}") or mb48["frame_data"].get(cvid_fb)
     pts_fb = (
@@ -147,7 +163,8 @@ def _build_pts_fallback_spans(
 
 
 def _shortlist_and_augment_lean_candidates(
-    pipeline: Any,
+    config: LeanCascadeConfig,
+    deps: LeanCascadeDeps,
     *,
     query: str,
     top_k: int,
@@ -161,7 +178,7 @@ def _shortlist_and_augment_lean_candidates(
 ) -> tuple[list[tuple[str, float]], list[str], dict[str, float], dict[str, Any], dict[str, int]]:
     """Stage 1 lean: 3-BB shortlist, conditional lazy 768/864, aug backfill, and lexical injection."""
     shortlist_k = max(24, int(top_k))
-    shortlist_3bb = pipeline._shortlist_3bb_candidates(
+    shortlist_3bb = deps.shortlist_3bb_candidates_fn(
         mb48,
         (),
         filters,
@@ -174,7 +191,7 @@ def _shortlist_and_augment_lean_candidates(
     cand_set = set(cand_vids)
 
     if (
-        pipeline.defer_768_encode_mode == "conditional_fallback"
+        config.defer_768_encode_mode == "conditional_fallback"
         and primary_q_864_mat is None
         and lazy_864_fn is not None
     ):
@@ -183,18 +200,18 @@ def _shortlist_and_augment_lean_candidates(
         if len(shortlist_3bb) < 20 or (top1_sc - top2_sc) < 0.015 or top1_sc < 0.22:
             _, _, _, primary_q_864_mat = lazy_864_fn()
 
-    if pipeline.aug_index is not None and primary_q_864_mat is not None and len(cand_vids) < 24:
-        k_aug = min(160, int(pipeline.aug_index.ntotal))
+    if deps.aug_index is not None and primary_q_864_mat is not None and len(cand_vids) < 24:
+        k_aug = min(160, int(deps.aug_index.ntotal))
         if k_aug > 0:
-            _, aug_fids = pipeline.aug_index.search(primary_q_864_mat, k_aug)
+            _, aug_fids = deps.aug_index.search(primary_q_864_mat, k_aug)
             min_3bb = min(base_3bb_map.values(), default=0.0) - 0.01
             for fid_raw in aug_fids[0]:
                 fid = int(fid_raw)
-                info = pipeline.keyframe_map.get(fid)
+                info = deps.keyframe_map.get(fid)
                 if info is None:
                     continue
                 cvid = str(info["video_id"])
-                if cvid in cand_set or not pipeline._video_passes_filters(cvid, filters):
+                if cvid in cand_set or not deps.video_passes_filters_fn(cvid, filters):
                     continue
                 if (f"full::{cvid}" not in mb48["frame_data"]) and (cvid not in mb48["frame_data"]):
                     continue
@@ -210,7 +227,7 @@ def _shortlist_and_augment_lean_candidates(
             cand_vids.append(cvid)
             cand_set.add(cvid)
 
-    lex_map, lex_counts = pipeline._query_lexical_candidates_for_lean(query, routing_plan, filters)
+    lex_map, lex_counts = deps.query_lexical_candidates_fn(query, routing_plan, filters)
     if lex_map:
         lex_sorted = sorted(
             (
@@ -232,7 +249,8 @@ def _shortlist_and_augment_lean_candidates(
 
 
 def _ground_lean_candidates(
-    pipeline: Any,
+    config: LeanCascadeConfig,
+    deps: LeanCascadeDeps,
     *,
     cand_vids: Sequence[str],
     base_3bb_map: Mapping[str, float],
@@ -242,11 +260,25 @@ def _ground_lean_candidates(
     cl_embs_mb: Mapping[str, np.ndarray],
     active_bbs: Sequence[str],
     mb48: Mapping[str, Any],
-) -> tuple[dict[str, Any], ...]:
+) -> tuple[
+    dict[str, Any],
+    dict[str, tuple[float, float]],
+    dict[str, dict[str, float]],
+    dict[str, dict[str, np.ndarray]],
+    dict[str, dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, Any] | None,
+    bool,
+    bool,
+    float,
+    float,
+    float,
+    dict[str, Any],
+]:
     """Stage 2 lean: adaptive 48f/128f VPG batch grounding, C2F Top-K fusion, and selective reloc."""
-    c2f_k = max(0, int(pipeline.coarse_to_fine_top_k))
+    c2f_k = max(0, int(config.coarse_to_fine_top_k))
     use_dense128 = (len(sub_clauses) >= 4) and (c2f_k == 0)
-    mb128 = pipeline._ensure_multibackbone_dense128_store() if (use_dense128 or c2f_k > 0) else None
+    mb128 = deps.ensure_mb_dense128_store_fn() if (use_dense128 or c2f_k > 0) else None
     loc_mb = mb128 if (use_dense128 and mb128 is not None) else mb48
     loc_fallback = mb48 if loc_mb is not mb48 else None
 
@@ -259,12 +291,12 @@ def _ground_lean_candidates(
     rank_hints = {cvid: i for i, cvid in enumerate(cand_vids)}
 
     should_capture_sigs = bool(
-        pipeline.selective_reloc_config
-        or pipeline.capture_vpg_signals
-        or getattr(pipeline, "_capture_reloc_inputs", False)
+        config.selective_reloc_config
+        or config.capture_vpg_signals
+        or config.capture_reloc_inputs
     )
     t_vpg_48f_start = time.perf_counter()
-    vpg_chains = pipeline._batch_localize_with_grounder_v2(
+    vpg_chains = deps.batch_localize_grounder_v2_fn(
         cand_vids,
         sub_clause_ids,
         sub_clauses,
@@ -278,7 +310,7 @@ def _ground_lean_candidates(
         fallback_mb_store=loc_fallback,
         cl_embs_override=cl_embs_mb,
         active_backbones=active_bbs,
-        seed_consensus_out=coarse_cons_map if pipeline.c2f_multiscale_fusion else None,
+        seed_consensus_out=coarse_cons_map if config.c2f_multiscale_fusion else None,
         extra_signals_out=vpg_extras,
         event_signals_out=event_sigs_map if should_capture_sigs else None,
     )
@@ -297,6 +329,7 @@ def _ground_lean_candidates(
             t_vpg_48f_ms,
             0.0,
             0.0,
+            {},
         )
 
     c2f_applied = False
@@ -317,8 +350,8 @@ def _ground_lean_candidates(
                 sc0 = (
                     0.50
                     + 0.15 * z3
-                    + float(pipeline.grounder_vpg_alpha) * 0.25 * ((vm - mu_vm0) / sd_vm0)
-                    + float(pipeline.grounder_vpg_rerank_weight) * 0.25 * ((sa - mu_sa0) / sd_sa0)
+                    + float(config.grounder_vpg_alpha) * 0.25 * ((vm - mu_vm0) / sd_vm0)
+                    + float(config.grounder_vpg_rerank_weight) * 0.25 * ((sa - mu_sa0) / sd_sa0)
                 )
             else:
                 sc0 = 0.30 + 0.15 * z3
@@ -333,7 +366,7 @@ def _ground_lean_candidates(
             fine_cons_map: dict[str, np.ndarray] = {}
             coarse_sig_backup = {v: vpg_signals[v] for v in top_c2f if v in vpg_signals}
             t_c2f_start = time.perf_counter()
-            refined = pipeline._batch_localize_with_grounder_v2(
+            refined = deps.batch_localize_grounder_v2_fn(
                 top_c2f,
                 sub_clause_ids,
                 sub_clauses,
@@ -347,25 +380,25 @@ def _ground_lean_candidates(
                 fallback_mb_store=mb48,
                 cl_embs_override=cl_embs_mb,
                 active_backbones=active_bbs,
-                seed_consensus_out=fine_cons_map if pipeline.c2f_multiscale_fusion else None,
+                seed_consensus_out=fine_cons_map if config.c2f_multiscale_fusion else None,
                 extra_signals_out=vpg_extras,
                 event_signals_out=event_sigs_map if should_capture_sigs else None,
             )
             t_c2f_128f_ms = (time.perf_counter() - t_c2f_start) * 1000.0
             if refined:
-                if pipeline.c2f_multiscale_fusion:
+                if config.c2f_multiscale_fusion:
                     from videntra.localization.vpg_transformer import (
                         JointVPGTransformerGrounder,
                         fuse_multiscale_event_chains,
                     )
 
-                    grounder_obj = pipeline._ensure_grounder_v2()
+                    grounder_obj = deps.ensure_grounder_v2_fn()
                     bb_names = tuple(grounder_obj.backbone_names) if grounder_obj is not None else tuple(active_bbs)
                     for vid_f, res_fine in refined.items():
                         res_coarse = vpg_chains.get(vid_f)
                         if res_coarse is not None and vid_f in coarse_cons_map and vid_f in fine_cons_map:
                             v_dur_f = float(
-                                pipeline.video_durations.get(
+                                deps.video_durations.get(
                                     vid_f, max(res_coarse.overall_end_sec, res_fine.overall_end_sec, 60.0)
                                 )
                             )
@@ -375,9 +408,9 @@ def _ground_lean_candidates(
                                 coarse_consensus=coarse_cons_map[vid_f],
                                 fine_consensus=fine_cons_map[vid_f],
                                 duration_sec=v_dur_f,
-                                temp=pipeline.c2f_fusion_temp,
-                                base_fine_weight=pipeline.c2f_base_fine_weight,
-                                k4_fine_bonus=pipeline.c2f_k4_fine_bonus,
+                                temp=config.c2f_fusion_temp,
+                                base_fine_weight=config.c2f_base_fine_weight,
+                                k4_fine_bonus=config.c2f_k4_fine_bonus,
                             )
                             vpg_chains[vid_f] = fused_res
                             fd_sa = (
@@ -403,10 +436,10 @@ def _ground_lean_candidates(
                 c2f_applied = True
 
     t_selective_reloc_ms = 0.0
-    pipeline._last_selective_reloc_stats = {}
-    if pipeline.selective_reloc_config and bool(pipeline.selective_reloc_config.get("enabled", True)) and vpg_chains:
+    selective_reloc_stats: dict[str, Any] = {}
+    if config.selective_reloc_config and bool(config.selective_reloc_config.get("enabled", True)) and vpg_chains:
         t_sel_start = time.perf_counter()
-        pipeline._apply_selective_relocalization_to_chains(
+        selective_reloc_stats = deps.apply_selective_relocalization_fn(
             vpg_chains=vpg_chains,
             event_sigs_map=event_sigs_map,
             vpg_signals=vpg_signals,
@@ -433,11 +466,13 @@ def _ground_lean_candidates(
         t_vpg_48f_ms,
         t_c2f_128f_ms,
         t_selective_reloc_ms,
+        selective_reloc_stats,
     )
 
 
 def _apply_lean_fast_rerank_and_lexical(
-    pipeline: Any,
+    config: LeanCascadeConfig,
+    deps: LeanCascadeDeps,
     *,
     query: str,
     final_results: list[RankedMoment],
@@ -452,18 +487,18 @@ def _apply_lean_fast_rerank_and_lexical(
     vpg_extras: Mapping[str, dict[str, float]],
     lex_map: Mapping[str, Any],
     diversity_lambda: float | None,
-) -> tuple[list[RankedMoment], list[RankedMoment], dict[str, Any], list[str], float]:
+) -> tuple[list[RankedMoment], list[RankedMoment], dict[str, Any], list[str], float, dict[str, Any]]:
     """Stage 3 lean: fast reranker (LightGBM/training-free), MMR diversity, and lexical boost."""
     t_fast_rerank_ms = 0.0
     fast_rerank_info: dict[str, Any] = {
-        "mode": pipeline.fast_reranker_mode,
+        "mode": config.fast_reranker_mode,
         "applied": False,
         "mmr_applied": False,
         "active_backbones": list(active_bbs),
     }
     rf_vid_embs: dict[str, np.ndarray] = {}
     rf_q_vec: np.ndarray | None = None
-    if pipeline.fast_reranker_mode != "off" and final_results:
+    if config.fast_reranker_mode != "off" and final_results:
         from videntra.ranking.fast_reranker import (
             compute_training_free_pool_scores,
             extract_runtime_pool_features,
@@ -472,21 +507,21 @@ def _apply_lean_fast_rerank_and_lexical(
         from videntra.ranking.relevance_feedback import apply_mmr_rerank
 
         t_fr0 = time.perf_counter()
-        packed_hub = pipeline._ensure_mb_packed_and_hubness(mb48)
+        packed_hub = deps.ensure_mb_packed_and_hubness_fn(mb48)
         if packed_hub is not None:
             nar_scores: dict[str, float] | None = None
-            if pipeline.db_conn is not None:
+            if deps.db_conn is not None:
                 try:
-                    has_fts = pipeline.db_conn.execute(
+                    has_fts = deps.db_conn.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fts_narrations'"
                     ).fetchone()
                     if has_fts is not None:
-                        dense_nar_p = pipeline.fast_reranker_dir.parent / "offline_narrations_tune.npz"
+                        dense_nar_p = config.fast_reranker_dir.parent / "offline_narrations_tune.npz"
                         q_sig = cl_embs_mb["sig400"].mean(axis=0) if "sig400" in cl_embs_mb else None
                         nar_scores = score_offline_narrations(
                             query,
                             cand_vids,
-                            db_path=pipeline.db_path,
+                            db_path=config.db_path,
                             dense_npz_path=dense_nar_p if dense_nar_p.is_file() else None,
                             query_vec=q_sig,
                         )
@@ -508,11 +543,11 @@ def _apply_lean_fast_rerank_and_lexical(
             lgbm_mdl = None
             eff_fr_mode = "training_free"
             if has_full_3bb:
-                lgbm_mdl = pipeline._ensure_fast_reranker("3bb")
+                lgbm_mdl = deps.ensure_fast_reranker_fn("3bb")
                 if lgbm_mdl is not None:
                     eff_fr_mode = "lgbm_lambdarank"
             elif "sig400" in active_bbs:
-                lgbm_mdl = pipeline._ensure_fast_reranker("1bb")
+                lgbm_mdl = deps.ensure_fast_reranker_fn("1bb")
                 if lgbm_mdl is not None:
                     eff_fr_mode = "lgbm_lambdarank_1bb"
             if lgbm_mdl is not None:
@@ -565,7 +600,7 @@ def _apply_lean_fast_rerank_and_lexical(
                 }
         t_fast_rerank_ms = round((time.perf_counter() - t_fr0) * 1000.0, 2)
 
-    pipeline._last_rf_state = {
+    rf_state = {
         "snapshot_id": "corpus_current",
         "moments_by_vid": {m.video_id: m for m in cand_moments},
         "base_scores": {m.video_id: float(m.ranking_score) for m in cand_moments},
@@ -593,19 +628,20 @@ def _apply_lean_fast_rerank_and_lexical(
                     new_status = f"{mom.match_status}+{'+'.join(tags)}" if tags else mom.match_status
                     new_sc = round(float(mom.ranking_score) + lex_bonus, 5)
                     mom = dataclass_replace(mom, ranking_score=new_sc, match_status=new_status)
-                    pipeline._last_rf_state["moments_by_vid"][mom.video_id] = mom
-                    pipeline._last_rf_state["base_scores"][mom.video_id] = float(new_sc)
+                    rf_state["moments_by_vid"][mom.video_id] = mom
+                    rf_state["base_scores"][mom.video_id] = float(new_sc)
                     lex_boosted_vids.append(mom.video_id)
             boosted_results.append(mom)
         if lex_boosted_vids:
             boosted_results.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
             final_results = boosted_results
             cand_moments = list(boosted_results)
-    return final_results, cand_moments, fast_rerank_info, lex_boosted_vids, t_fast_rerank_ms
+    return final_results, cand_moments, fast_rerank_info, lex_boosted_vids, t_fast_rerank_ms, rf_state
 
 
 def run_lean_vpg_cascade(
-    pipeline: Any,
+    config: LeanCascadeConfig,
+    deps: LeanCascadeDeps,
     *,
     query: str,
     top_k: int,
@@ -628,27 +664,28 @@ def run_lean_vpg_cascade(
     diversity_lambda: float | None = None,
     lazy_864_fn: Callable[[], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None = None,
     ground_full_top_k: bool | None = None,
-) -> list[RankedMoment] | None:
+) -> LeanCascadeOutput | None:
     """Lean 3-stage cascade: 3-BB shortlist -> Adaptive 48f/128f VPG -> Fast/VLM rerank."""
     def _abort(reason: str) -> None:
         if fallback_reason_out is not None:
             fallback_reason_out.append(reason)
         return None
 
-    if len(sub_clauses) < 1 or not pipeline.enable_grounder_v2 or pipeline.multibackbone_features_dir is None:
+    if len(sub_clauses) < 1 or not config.enable_grounder_v2 or config.multibackbone_features_dir is None:
         return _abort("lean_cascade_preconditions_unmet")
-    mb48 = pipeline._ensure_multibackbone_store()
+    mb48 = deps.ensure_mb_store_fn()
     if mb48 is None:
         return _abort("missing_mb_store")
     t_cl_enc_start = time.perf_counter()
-    cl_embs_mb, active_bbs, online_used = pipeline._resolve_or_encode_mb_clauses(mb48, sub_clauses)
+    cl_embs_mb, active_bbs, online_used = deps.resolve_or_encode_mb_clauses_fn(mb48, sub_clauses)
     t_clause_encode_ms = (time.perf_counter() - t_cl_enc_start) * 1000.0
     if cl_embs_mb is None or not active_bbs:
         return _abort("clause_encoding_unavailable")
 
     t_s1_start = time.perf_counter()
     shortlist_3bb, cand_vids, base_3bb_map, lex_map, lex_counts = _shortlist_and_augment_lean_candidates(
-        pipeline,
+        config,
+        deps,
         query=query,
         top_k=top_k,
         filters=filters,
@@ -676,8 +713,10 @@ def run_lean_vpg_cascade(
         t_vpg_48f_ms,
         t_c2f_128f_ms,
         t_selective_reloc_ms,
+        selective_reloc_stats,
     ) = _ground_lean_candidates(
-        pipeline,
+        config,
+        deps,
         cand_vids=cand_vids,
         base_3bb_map=base_3bb_map,
         sub_clauses=sub_clauses,
@@ -708,7 +747,7 @@ def run_lean_vpg_cascade(
         if (primary_q_864_mat is not None and primary_q_864_mat.shape[-1] >= 768)
         else None
     )
-    eff_ground_full = pipeline.vprg_ground_top_k if ground_full_top_k is None else bool(ground_full_top_k)
+    eff_ground_full = config.vprg_ground_top_k if ground_full_top_k is None else bool(ground_full_top_k)
     grounding_fallbacks: list[dict[str, Any]] = []
 
     for cvid in cand_vids:
@@ -721,14 +760,14 @@ def run_lean_vpg_cascade(
             rank_sc = (
                 0.50
                 + 0.15 * z_3bb
-                + float(pipeline.grounder_vpg_alpha) * 0.25 * z_vm
-                + float(pipeline.grounder_vpg_rerank_weight) * 0.25 * z_sa
+                + float(config.grounder_vpg_alpha) * 0.25 * z_vm
+                + float(config.grounder_vpg_rerank_weight) * 0.25 * z_sa
             )
         else:
             rank_sc = 0.30 + 0.15 * z_3bb
 
-        v_dur = float(pipeline.video_durations.get(cvid, 60.0))
-        kf_list = pipeline.video_keyframes.get(cvid, [])
+        v_dur = float(deps.video_durations.get(cvid, 60.0))
+        kf_list = deps.video_keyframes.get(cvid, [])
         mb_pts_v, mb_fscores_v = _mb_frame_scores_for_video(
             cvid,
             mb48=mb48,
@@ -742,7 +781,7 @@ def run_lean_vpg_cascade(
             start_sec = max(0.0, min(v_dur, float(chain_obj.overall_start_sec)))
             end_sec = max(start_sec + 0.25, min(v_dur, float(chain_obj.overall_end_sec)))
             ev_spans_tuple = chain_obj.to_dict_list()
-            if pipeline.grounder_calibrate_overlength and len(sub_clauses) >= 3 and v_dur > 90.0 and ev_spans_tuple:
+            if config.grounder_calibrate_overlength and len(sub_clauses) >= 3 and v_dur > 90.0 and ev_spans_tuple:
                 pts_c, cl_mat = _mb_frame_scores_for_video(
                     cvid,
                     mb48=mb48,
@@ -819,7 +858,7 @@ def run_lean_vpg_cascade(
                 end_sec,
                 mb_pts=mb_pts_v,
                 mb_frame_scores=mb_fscores_v,
-                kf_matrix=pipeline.video_kf_matrix.get(cvid),
+                kf_matrix=deps.video_kf_matrix.get(cvid),
                 query_vec_768=q_vec_768_1d,
             )
             s_orig_idx, e_orig_idx, rep_orig_idx, ev_indices = _resolve_moment_frame_indices(
@@ -849,9 +888,10 @@ def run_lean_vpg_cascade(
     final_results.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
     cand_moments.sort(key=lambda m: (-float(m.ranking_score), str(m.video_id)))
 
-    final_results, cand_moments, fast_rerank_info, lex_boosted_vids, t_fast_rerank_ms = (
+    final_results, cand_moments, fast_rerank_info, lex_boosted_vids, t_fast_rerank_ms, rf_state = (
         _apply_lean_fast_rerank_and_lexical(
-            pipeline,
+            config,
+            deps,
             query=query,
             final_results=final_results,
             cand_moments=cand_moments,
@@ -878,7 +918,7 @@ def run_lean_vpg_cascade(
         if eff_ground_full and tail_candidates:
             for chunk_s in range(0, len(tail_candidates), 32):
                 chunk_vids = tail_candidates[chunk_s : chunk_s + 32]
-                chunk_chains = pipeline._batch_localize_with_grounder_v2(
+                chunk_chains = deps.batch_localize_grounder_v2_fn(
                     chunk_vids,
                     sub_clause_ids,
                     sub_clauses,
@@ -905,8 +945,8 @@ def run_lean_vpg_cascade(
                 continue
             seen_top.add(cvid)
             extra_offset += 1
-            v_dur = float(pipeline.video_durations.get(cvid, 60.0))
-            kf_list = pipeline.video_keyframes.get(cvid, [])
+            v_dur = float(deps.video_durations.get(cvid, 60.0))
+            kf_list = deps.video_keyframes.get(cvid, [])
             mb_pts_v, mb_fscores_v = _mb_frame_scores_for_video(
                 cvid,
                 mb48=mb48,
@@ -950,7 +990,7 @@ def run_lean_vpg_cascade(
                     end_sec if eff_ground_full else v_dur,
                     mb_pts=mb_pts_v,
                     mb_frame_scores=mb_fscores_v,
-                    kf_matrix=pipeline.video_kf_matrix.get(cvid),
+                    kf_matrix=deps.video_kf_matrix.get(cvid),
                     query_vec_768=q_vec_768_1d,
                 )
                 if not eff_ground_full:
@@ -982,33 +1022,34 @@ def run_lean_vpg_cascade(
             )
             final_results.append(mom_ext)
             cand_moments.append(mom_ext)
-            pipeline._last_rf_state["moments_by_vid"][cvid] = mom_ext
-            pipeline._last_rf_state["base_scores"][cvid] = float(ext_sc)
+            rf_state["moments_by_vid"][cvid] = mom_ext
+            rf_state["base_scores"][cvid] = float(ext_sc)
             if mb_fscores_v is not None:
                 fd_e = mb48["frame_data"].get(f"full::{cvid}") or mb48["frame_data"].get(cvid) or {}
                 if "sig400" in fd_e:
                     arr_e = np.asarray(fd_e["sig400"], dtype=np.float32)
                     nrm_e = np.linalg.norm(arr_e.mean(axis=0))
                     if nrm_e > 1e-8:
-                        pipeline._last_rf_state["video_embs"][cvid] = (arr_e.mean(axis=0) / nrm_e).astype(np.float32)
+                        rf_state["video_embs"][cvid] = (arr_e.mean(axis=0) / nrm_e).astype(np.float32)
 
     t_s2_end = time.perf_counter()
     t_vpg_neural_ms = t_vpg_48f_ms + t_c2f_128f_ms
 
-    if getattr(pipeline, "_capture_reloc_inputs", False) or pipeline.capture_vpg_signals:
+    captured_reloc_inputs: dict[str, dict[str, Any]] | None = None
+    if config.capture_reloc_inputs or config.capture_vpg_signals:
         cap_map: dict[str, dict[str, Any]] = {}
         for m_cap in final_results[:5]:
             cvid = str(m_cap.video_id)
             chain_cap = vpg_chains.get(cvid)
             if chain_cap is None or not chain_cap.spans:
                 continue
-            fd_c = pipeline._select_matching_frame_data(cvid, event_sigs_map, mb48, mb128)
+            fd_c = deps.select_matching_frame_data_fn(cvid, event_sigs_map, mb48, mb128)
             if fd_c is None or "pts_sec" not in fd_c:
                 continue
             ts_c = np.asarray(fd_c["pts_sec"], dtype=np.float64)
-            dur_c = float(pipeline.video_durations.get(cvid, fd_c.get("duration", ts_c[-1] if ts_c.size else 60.0)))
+            dur_c = float(deps.video_durations.get(cvid, fd_c.get("duration", ts_c[-1] if ts_c.size else 60.0)))
             ev_sig_c = event_sigs_map.get(cvid) or {}
-            cap_entry = pipeline._build_reloc_payload_from_frame_data(
+            cap_entry = deps.build_reloc_payload_fn(
                 fd=fd_c,
                 chain=chain_cap,
                 ev_sig=ev_sig_c,
@@ -1019,7 +1060,7 @@ def run_lean_vpg_cascade(
             )
             if cap_entry is not None:
                 cap_map[cvid] = cap_entry
-        pipeline._last_captured_reloc_inputs = cap_map
+        captured_reloc_inputs = cap_map
 
     if stage_callback is not None:
         pool_interim = list(final_results[:20])
@@ -1045,7 +1086,7 @@ def run_lean_vpg_cascade(
             "t_total_ms": (t_s2_end - t_start) * 1000.0,
         }
         interim_diag = {
-            "original_query": getattr(pipeline, "_last_original_query", query),
+            "original_query": config.original_query or query,
             "stage2_retrieval_path": (
                 "lean_vpg_cascade_dense128" if (use_dense128 and mb128 is not None) else "lean_vpg_cascade_48f"
             ),
@@ -1056,7 +1097,7 @@ def run_lean_vpg_cascade(
                 if (use_dense128 and mb128 is not None)
                 else ("c2f_48f_to_128f" if c2f_applied else "48f")
             ),
-            "vlm_pending": bool(pipeline.vlm_reranker is not None and pipeline.vlm_reranker.enabled),
+            "vlm_pending": bool(config.vlm_rerank_enabled),
             "evidence_pool_scores": [round(float(m.ranking_score), 5) for m in pool_interim],
             "evidence_pool_raw_visual_scores": [
                 round(float(base_3bb_map.get(m.video_id, getattr(m, "visual_score", 0.0) or 0.0)), 5)
@@ -1084,7 +1125,7 @@ def run_lean_vpg_cascade(
         except Exception:
             pass
 
-    final_results, cand_moments, vlm_rerank_stats = pipeline._apply_vlm_reranker(
+    final_results, cand_moments, vlm_rerank_stats = deps.apply_vlm_reranker_fn(
         query,
         final_results,
         cand_moments,
@@ -1101,7 +1142,7 @@ def run_lean_vpg_cascade(
     t_vlm_ms = (t_end - t_s2_end) * 1000.0
     t_total_ms = (t_end - t_start) * 1000.0
 
-    pipeline.last_timings = {
+    timings = {
         "t_parse_ms": t_parse_ms,
         "t_encode_ms": t_encode_ms,
         "t_clause_encode_ms": t_clause_encode_ms,
@@ -1151,9 +1192,9 @@ def run_lean_vpg_cascade(
         "fallback_count": len(grounding_fallbacks),
     }
 
-    pipeline.last_diagnostics = {
-        "original_query": getattr(pipeline, "_last_original_query", query),
-        "selective_reloc": dict(getattr(pipeline, "_last_selective_reloc_stats", {}) or {}),
+    diagnostics = {
+        "original_query": config.original_query or query,
+        "selective_reloc": dict(selective_reloc_stats or {}),
         "vprg_protocol": vprg_protocol_diag,
         "lexical_status": (
             "lean_ocr_asr_fused"
@@ -1166,7 +1207,7 @@ def run_lean_vpg_cascade(
         ),
         "lexical_lean": {**lex_counts, "boosted_vids": lex_boosted_vids[:10]},
         "modality_intent": modality_intent,
-        "p85_coverage_mode": pipeline.p85_coverage_mode,
+        "p85_coverage_mode": config.p85_coverage_mode,
         "stage2_retrieval_path": (
             "lean_vpg_cascade_dense128" if (use_dense128 and mb128 is not None) else "lean_vpg_cascade_48f"
         ),
@@ -1206,18 +1247,25 @@ def run_lean_vpg_cascade(
         "all_candidate_moments": cand_moments,
         "grounder_traces": grounder_traces,
         "grounder_backend_telemetry": grounder_backend_telemetry,
-        "vlm_rerank_enabled": bool(pipeline.vlm_reranker is not None and pipeline.vlm_reranker.enabled),
+        "vlm_rerank_enabled": bool(config.vlm_rerank_enabled),
         "vlm_rerank_stats": vlm_rerank_stats,
         "fast_reranker": fast_rerank_info,
         "query_plan_mode": routing_plan.routing_mode if routing_plan is not None else None,
         "query_plan_cache_hit": routing_plan.cache_hit if routing_plan is not None else None,
-        "llm_enabled": bool(getattr(getattr(pipeline.query_decomposer, "llm_backend", None), "enabled", False)),
-        "degraded": pipeline._build_degraded_diagnostics(ablation_config),
-        "translation": dict(pipeline.last_translation_info) if pipeline.last_translation_info else None,
+        "llm_enabled": bool(getattr(getattr(deps.query_decomposer, "llm_backend", None), "enabled", False)),
+        "degraded": deps.build_degraded_diagnostics_fn(ablation_config),
+        "translation": dict(config.last_translation_info) if config.last_translation_info else None,
         "feature_flags": {
             "lean_vpg_cascade": True,
-            "grounder_vpg_alpha": pipeline.grounder_vpg_alpha,
-            "grounder_vpg_rerank_weight": pipeline.grounder_vpg_rerank_weight,
+            "grounder_vpg_alpha": config.grounder_vpg_alpha,
+            "grounder_vpg_rerank_weight": config.grounder_vpg_rerank_weight,
         },
     }
-    return final_results[:top_k]
+    return LeanCascadeOutput(
+        moments=final_results[:top_k],
+        timings=timings,
+        diagnostics=diagnostics,
+        rf_state=rf_state,
+        captured_reloc_inputs=captured_reloc_inputs,
+        selective_reloc_stats=selective_reloc_stats,
+    )

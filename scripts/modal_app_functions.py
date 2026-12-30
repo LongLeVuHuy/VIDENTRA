@@ -526,6 +526,8 @@ def train_cross_event_span_net_on_gpu(
     d_sp: int = 64,
 ) -> dict[str, Any]:
     """Train a multi-seed ensemble of `CrossEventSpanNet` on Modal GPU using clean Train & Tune `.npz`."""
+    import time
+
     import numpy as np
     import torch  # type: ignore
     import torch.nn.functional as F  # type: ignore

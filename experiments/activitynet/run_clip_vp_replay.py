@@ -20,8 +20,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from scripts.capture_msr_candidate_pools import apply_clip_reserve, sha256_text
-from scripts.kaggle_videoprism_worker import SHARD_FILENAMES
+from videntra.benchmarks.videoprism_recipe import SHARD_FILENAMES, sha256_text
+from videntra.retrieval.clip_branch import apply_clip_reserve
 from videntra.evaluation.provenance import hash_paths, sha256_file
 from videntra.ranking.vl_reranker_cache import load_vl_reranker_cache, rerank_top_m_with_vl
 

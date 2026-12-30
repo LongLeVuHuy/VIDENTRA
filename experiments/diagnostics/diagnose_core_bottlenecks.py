@@ -60,15 +60,10 @@ CORPUS_DB_PATH = Path("data/processed/catalog/corpus_metadata.db")
 DEFAULT_OUT_DIR = Path("work/experiments/core_bottleneck_20261221")
 DEFAULT_SEED = 20261213
 
-FORBIDDEN_SPLIT_TOKENS = (
-    "valid_confirm",
-    "valid-confirm",
-    "fresh_test",
-    "tvr_val",
-    "val_2",
-    "test_manifest",
-    "/test/",
-    "\\test\\",
+from videntra.evaluation.chain_diagnostics import (
+    FORBIDDEN_SPLIT_TOKENS,
+    assert_permitted_split_path,
+    compute_chain_ordering_diagnostics,
 )
 
 _PRONOUN_RE = re.compile(
@@ -113,20 +108,6 @@ _PERSON_TERMS = re.compile(
     re.IGNORECASE,
 )
 _VI_STOP_REL_RE = re.compile(r"\b(trước khi|sau khi|trong khi|cùng lúc|sau đó|rồi|vừa .* vừa)\b", re.IGNORECASE)
-
-
-def assert_permitted_split_path(path: str | Path) -> None:
-    """Fail-closed guard preventing any accidental access to sealed/forbidden splits."""
-    norm = str(path).replace("/", "\\").lower()
-    for tok in FORBIDDEN_SPLIT_TOKENS:
-        tok_n = tok.replace("/", "\\").lower()
-        if tok_n in norm:
-            raise ValueError(f"Zero-leakage violation: forbidden split token '{tok}' in path '{path}'")
-    # Catch standalone 'test' split directories/files without flagging 'tests/fixtures'
-    parts = [p for p in norm.split("\\") if p]
-    for p in parts:
-        if p in ("test", "test.json", "test_preds.json", "val2", "val2.json", "fresh_test.json"):
-            raise ValueError(f"Zero-leakage violation: forbidden split segment '{p}' in path '{path}'")
 
 
 def _git_provenance() -> dict[str, str]:
@@ -457,132 +438,6 @@ def compute_visual_separation(
         "global_argmax_in_gt": global_argmax_in_gt,
         "weak_visual_repr": weak_repr,
         "strong_distractor": strong_distractor,
-    }
-
-
-def compute_chain_ordering_diagnostics(
-    gt_events: Sequence[Mapping[str, Any]],
-    pred_spans: Sequence[Mapping[str, Any]],
-    *,
-    tiou_threshold: float = 0.5,
-) -> dict[str, Any]:
-    """Decompose monotonic vs strict ordering, overlap violations, reversed order, and concurrent pairs."""
-    order_pairs = _extract_gt_strict_order_pairs(gt_events)
-    conc_pairs = _extract_gt_concurrent_pairs(gt_events)
-    info = _inspect_candidate_spans(
-        gt_events,
-        order_pairs,
-        pred_spans,
-        tiou_threshold=tiou_threshold,
-        concurrent_pairs=conc_pairs,
-    )
-    iv_by_cid: dict[str, tuple[float, float]] = {}
-    for sp in pred_spans:
-        cid = str(sp.get("clause_id") or "")
-        if not cid or cid in iv_by_cid:
-            continue
-        try:
-            s, e = float(sp["start_sec"]), float(sp["end_sec"])
-            if math.isfinite(s) and math.isfinite(e) and e > s:
-                iv_by_cid[cid] = (s, e)
-        except Exception:
-            continue
-
-    disjoint_mono_fail = 0
-    disjoint_strict_only_overlap = 0
-    disjoint_reversed = 0
-    overlap_secs: list[float] = []
-    overlap_fracs: list[float] = []
-    for a, b in order_pairs:
-        if a not in iv_by_cid or b not in iv_by_cid:
-            continue
-        sa, ea = iv_by_cid[a]
-        sb, eb = iv_by_cid[b]
-        mono_ok = (sa <= sb + 1e-6) and (ea <= eb + 1e-6)
-        strict_ok = mono_ok and (ea <= sb + 1e-6)
-        if not mono_ok:
-            disjoint_mono_fail += 1
-            if sb + 1e-6 < sa and eb + 1e-6 < ea:
-                disjoint_reversed += 1
-        elif not strict_ok:
-            disjoint_strict_only_overlap += 1
-            ov = max(0.0, ea - sb)
-            overlap_secs.append(ov)
-            overlap_fracs.append(ov / max(1e-6, min(ea - sa, eb - sb)))
-
-    conc_separated = 0
-    for a, b in conc_pairs:
-        if a not in iv_by_cid or b not in iv_by_cid:
-            continue
-        sa, ea = iv_by_cid[a]
-        sb, eb = iv_by_cid[b]
-        if min(ea, eb) - max(sa, sb) <= 1e-6:
-            conc_separated += 1
-
-    # Adjacent event merging (pred pair tIoU > 0.5 while GT pair tIoU < 0.2)
-    adj_merged = 0
-    for k in range(len(gt_events) - 1):
-        ca, cb = str(gt_events[k]["clause_id"]), str(gt_events[k + 1]["clause_id"])
-        if ca not in iv_by_cid or cb not in iv_by_cid:
-            continue
-        gt_pair_iou = compute_tiou(
-            float(gt_events[k]["start_sec"]), float(gt_events[k]["end_sec"]),
-            float(gt_events[k + 1]["start_sec"]), float(gt_events[k + 1]["end_sec"]),
-        )
-        pr_pair_iou = compute_tiou(iv_by_cid[ca][0], iv_by_cid[ca][1], iv_by_cid[cb][0], iv_by_cid[cb][1])
-        if pr_pair_iou > 0.5 and gt_pair_iou < 0.2:
-            adj_merged += 1
-
-    # Duplicate span collapse across ANY two events (pred tIoU > 0.8)
-    dup_span_pairs = 0
-    cids = [str(ev["clause_id"]) for ev in gt_events if str(ev["clause_id"]) in iv_by_cid]
-    for i in range(len(cids)):
-        for j in range(i + 1, len(cids)):
-            si, ei = iv_by_cid[cids[i]]
-            sj, ej = iv_by_cid[cids[j]]
-            if compute_tiou(si, ei, sj, ej) > 0.8:
-                dup_span_pairs += 1
-
-    # Event identity confusion: missed event k achieves tIoU >= 0.5 with some GT j != k
-    identity_confusion = 0
-    for k, ev_k in enumerate(gt_events):
-        ck = str(ev_k["clause_id"])
-        if ck not in iv_by_cid:
-            continue
-        ps, pe = iv_by_cid[ck]
-        if compute_tiou(ps, pe, float(ev_k["start_sec"]), float(ev_k["end_sec"])) >= tiou_threshold:
-            continue
-        for j, ev_j in enumerate(gt_events):
-            if j == k:
-                continue
-            if compute_tiou(ps, pe, float(ev_j["start_sec"]), float(ev_j["end_sec"])) >= tiou_threshold:
-                identity_confusion += 1
-                break
-
-    # Check if GT itself has any non-monotonic/reversed order pair (index i < j but gs_j < gs_i)
-    gt_non_mono_idx_pairs = 0
-    for i in range(len(gt_events)):
-        for j in range(i + 1, len(gt_events)):
-            if float(gt_events[j]["start_sec"]) + 1e-6 < float(gt_events[i]["start_sec"]):
-                gt_non_mono_idx_pairs += 1
-
-    return {
-        "n_strict_order_pairs": len(order_pairs),
-        "n_concurrent_pairs": len(conc_pairs),
-        "mono_ok": bool(info["monotonic_ok"]),
-        "strict_ok": bool(info["strict_ok"]),
-        "all_ev_hit": bool(int(info["matched_thresh"]) >= len(gt_events)),
-        "mono_only_gap": bool(info["monotonic_ok"] and not info["strict_ok"]),
-        "disjoint_mono_fail_pairs": disjoint_mono_fail,
-        "disjoint_strict_only_overlap_pairs": disjoint_strict_only_overlap,
-        "disjoint_reversed_pairs": disjoint_reversed,
-        "overlap_secs": overlap_secs,
-        "overlap_fracs": overlap_fracs,
-        "concurrent_separated_pairs": conc_separated,
-        "adjacent_merged_pairs": adj_merged,
-        "duplicate_span_pairs": dup_span_pairs,
-        "event_identity_confusion_events": identity_confusion,
-        "gt_non_mono_idx_pairs": gt_non_mono_idx_pairs,
     }
 
 

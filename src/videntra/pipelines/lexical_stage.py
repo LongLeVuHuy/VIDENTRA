@@ -11,7 +11,7 @@ import numpy as np
 from videntra.query.schemas import ModalityRoutingPlan
 from videntra.retrieval.query_understanding import build_routed_fts5_queries
 
-from .context import LexicalRetrievalStageOutput
+from .context import LexicalRetrievalStageOutput, LexicalStageDeps
 
 _LEXICAL_INTENT_CUES = (
     "explaining", "whiteboard", "blackboard", "on board",
@@ -21,7 +21,7 @@ _LEXICAL_INTENT_CUES = (
 
 
 def run_lexical_stage(
-    pipeline: Any,
+    deps: LexicalStageDeps,
     *,
     query: str,
     ablation_config: str,
@@ -45,9 +45,9 @@ def run_lexical_stage(
         fts_ocr_query, fts_asr_query = fts_query, fts_query
 
     lex_query_tokens = high_spec_tokens | low_spec_tokens
-    if fts_query and pipeline.db_conn is not None and ablation_config not in ("A0", "A1", "A2"):
+    if fts_query and deps.db_conn is not None and ablation_config not in ("A0", "A1", "A2"):
         try:
-            cursor = pipeline.db_conn.cursor()
+            cursor = deps.db_conn.cursor()
             if fts_ocr_query:
                 cursor.execute(
                     "SELECT video_id, timestamp_ms, rank, normalized_text FROM fts_ocr WHERE fts_ocr MATCH ? ORDER BY rank LIMIT 40;",
@@ -55,9 +55,9 @@ def run_lexical_stage(
                 )
                 for vid, ts_ms, rank, norm_text in cursor.fetchall():
                     vid_s = str(vid)
-                    if filters and not pipeline._video_passes_filters(vid_s, filters):
+                    if filters and not deps.video_passes_filters_fn(vid_s, filters):
                         continue
-                    lex_q, idf_mean = pipeline._compute_lexical_quality(
+                    lex_q, idf_mean = deps.compute_lexical_quality_fn(
                         "ocr", vid_s, int(ts_ms), str(norm_text or ""), lex_query_tokens
                     )
                     ocr_candidates.append({
@@ -77,9 +77,9 @@ def run_lexical_stage(
                 )
                 for vid, st_ms, et_ms, rank, norm_text in cursor.fetchall():
                     vid_s = str(vid)
-                    if filters and not pipeline._video_passes_filters(vid_s, filters):
+                    if filters and not deps.video_passes_filters_fn(vid_s, filters):
                         continue
-                    lex_q, idf_mean = pipeline._compute_lexical_quality(
+                    lex_q, idf_mean = deps.compute_lexical_quality_fn(
                         "asr", vid_s, (int(st_ms), int(et_ms)), str(norm_text or ""), lex_query_tokens
                     )
                     asr_candidates.append({
@@ -114,28 +114,28 @@ def run_lexical_stage(
         or any(f" {cue} " in q_lower_e5 for cue in _LEXICAL_INTENT_CUES)
     )
     need_e5_text = (
-        pipeline.e5_text_index is not None
+        deps.e5_text_index is not None
         and ablation_config not in ("A0", "A1", "A2")
         and sparse_lexical_yield
         and has_lexical_modality_intent
     )
-    cap_dense_enabled, _ = pipeline._is_vlm_caption_dense_enabled(ablation_config)
-    cap_lex_enabled, _ = pipeline._is_vlm_caption_lexical_enabled(ablation_config)
-    need_e5_caption = cap_dense_enabled and (pipeline.e5_caption_index is not None)
+    cap_dense_enabled, _ = deps.is_vlm_caption_dense_enabled_fn(ablation_config)
+    cap_lex_enabled, _ = deps.is_vlm_caption_lexical_enabled_fn(ablation_config)
+    need_e5_caption = cap_dense_enabled and (deps.e5_caption_index is not None)
     if need_e5_text or need_e5_caption:
         t_e5_start = time.perf_counter()
-        q_e5_384 = pipeline.encode_e5_query(query)
+        q_e5_384 = deps.encode_e5_query_fn(query)
         t_e5_encode_ms = (time.perf_counter() - t_e5_start) * 1000.0
     if need_e5_text and q_e5_384 is not None:
         existing_ocr = {(c["video_id"], round(float(c["timestamp_sec"]), 1)) for c in ocr_candidates}
         existing_asr = {(c["video_id"], round(float(c["timestamp_sec"]), 1)) for c in asr_candidates}
-        for hit in pipeline._search_e5_text_index(q_e5_384, top_k=25):
+        for hit in deps.search_e5_text_index_fn(q_e5_384, top_k=25):
             sc = float(hit.get("score", 0.0))
             if sc < 0.855:
                 continue
             src_type = str(hit.get("source_type", "")).lower()
             vid = str(hit.get("video_id", ""))
-            if not vid or (filters and not pipeline._video_passes_filters(vid, filters)):
+            if not vid or (filters and not deps.video_passes_filters_fn(vid, filters)):
                 continue
             st_sec = float(hit.get("start_ms", 0.0)) / 1000.0
             et_sec = float(hit.get("end_ms", hit.get("start_ms", 0.0))) / 1000.0
@@ -193,9 +193,9 @@ def run_lexical_stage(
     vlm_caption_dense_hits = 0
     if cap_lex_enabled or cap_dense_enabled:
         vlm_caption_hits: list[dict[str, Any]] = []
-        if cap_lex_enabled and pipeline.has_vlm_caption_fts and fts_query and pipeline.db_conn is not None:
+        if cap_lex_enabled and deps.has_vlm_caption_fts and fts_query and deps.db_conn is not None:
             try:
-                cursor = pipeline.db_conn.cursor()
+                cursor = deps.db_conn.cursor()
                 cursor.execute(
                     "SELECT video_id, faiss_id, timestamp_ms, rank, normalized_text "
                     "FROM fts_vlm_caption WHERE fts_vlm_caption MATCH ? ORDER BY rank LIMIT 30;",
@@ -203,7 +203,7 @@ def run_lexical_stage(
                 )
                 for rank_idx, (vid, fid, ts_ms, _bm25_rank, norm_text) in enumerate(cursor.fetchall(), 1):
                     vid_s = str(vid)
-                    if not vid_s or (filters and not pipeline._video_passes_filters(vid_s, filters)):
+                    if not vid_s or (filters and not deps.video_passes_filters_fn(vid_s, filters)):
                         continue
                     vlm_caption_lexical_hits += 1
                     vlm_caption_hits.append({
@@ -217,10 +217,10 @@ def run_lexical_stage(
             except sqlite3.Error:
                 pass
 
-        if cap_dense_enabled and q_e5_384 is not None and pipeline.e5_caption_index is not None:
-            for rank_idx, hit in enumerate(pipeline._search_e5_caption_index(q_e5_384, top_k=30), 1):
+        if cap_dense_enabled and q_e5_384 is not None and deps.e5_caption_index is not None:
+            for rank_idx, hit in enumerate(deps.search_e5_caption_index_fn(q_e5_384, top_k=30), 1):
                 vid = str(hit.get("video_id", ""))
-                if not vid or (filters and not pipeline._video_passes_filters(vid, filters)):
+                if not vid or (filters and not deps.video_passes_filters_fn(vid, filters)):
                     continue
                 vlm_caption_dense_hits += 1
                 vlm_caption_hits.append({
@@ -271,7 +271,7 @@ def run_lexical_stage(
                     if cap_only_src_counts[(vid, cap_source)] >= 2:
                         continue
                     cap_only_src_counts[(vid, cap_source)] += 1
-                    v_sim = pipeline.lookup_true_visual_sim(
+                    v_sim = deps.lookup_true_visual_sim_fn(
                         vid,
                         ts_sec,
                         primary_q_864=primary_q_864,
