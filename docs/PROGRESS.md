@@ -1,5 +1,9 @@
 # Tiến độ triển khai VIDENTRA
 
+## 30/12/2026 — Chuẩn bị đợt bảo trì P7–P12
+
+- Soạn [prompt tiếp nối cho Antigravity](plans/antigravity_dependency_cleanup.md) để xử lý phụ thuộc giữa runner, tách stage, hoàn thiện thư mục và rà lượt CI trùng. Chỉ cập nhật tài liệu, chưa thực thi P7–P12.
+
 ## 30/12/2026 — Kiểm tra sau P0–P6 và CI cho nhánh của chủ repo
 
 - Kiểm tra AST trên 164 file Python thư viện và 143 file script/runner. Không thấy vòng import tĩnh hoặc import ngược từ thư viện sang runner. Bốn runner đã chuyển sang dùng trực tiếp `evaluation.moment_selection`, còn 67 quan hệ import giữa runner. Sáu module stage vẫn nhận `pipeline: Any`, 34 script gốc chưa tách. Xem [danh sách](../scripts/README.md).
