@@ -19,9 +19,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.modal_videntra_worker import (
+from videntra.ops.modal_worker import (
     DEFAULT_EXTRACTION_BACKBONES,
-    _extract_dense_embeddings_on_gpu,
+    extract_dense_embeddings_on_gpu,
 )
 
 DEFAULT_DB_PATH = REPO_ROOT / "data" / "processed" / "catalog" / "corpus_metadata.db"
@@ -105,7 +105,7 @@ def main() -> None:
         video_items.append({"item_id": f"full::{vid}", "rel_path": rel_path})
 
     print(f"Extracting dense{args.num_frames} for {len(video_items)} missing DB videos -> {args.shard_id}.npz ...", flush=True)
-    res = _extract_dense_embeddings_on_gpu(
+    res = extract_dense_embeddings_on_gpu(
         vol_root=args.work_root / "local_vol",
         run_id="backfill_local_dense128",
         gpu_tag="RTX3060",

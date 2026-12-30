@@ -469,7 +469,8 @@ def main() -> None:
     parser_peak_vram = round(torch.cuda.max_memory_allocated() / (1024.0 ** 2), 2) if torch.cuda.is_available() else 0.0
     print(f"  [Phase 0 done] parser_peak_vram={parser_peak_vram} MiB | C_parse_p50={np.median(list(c_parse_ms.values())):.1f}ms | EN_parse_p50={np.median(list(en_parse_ms.values())):.1f}ms | VI_parse_p50={np.median(list(vi_parse_ms.values())):.1f}ms | stats={all_parse_stats}", flush=True)
     llm_backend.unload()
-    del live_decomposer, llm_backend
+    del live_decomposer
+    llm_backend = None
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.synchronize()

@@ -289,7 +289,8 @@ from videntra.benchmarks.tvr.model_vcmr_v4 import VIDENTRAVCMRStage2V4
 from videntra.evaluation.tvr_vcmr_evaluator import serialize_tvr_predictions
 from videntra.runtime.checkpointing import atomic_write_text, load_resume_checkpoint
 from videntra.runtime.hardware_profiles import apply_runtime_profile, resolve_runtime_profile
-from scripts.train_tvr_vcmr_v4 import evaluate_svmr_dev_v4, evaluate_vcmr_dev_v4
+from videntra.evaluation.tvr_vcmr_dev import evaluate_vcmr_dev_v4
+from videntra.evaluation.tvr_vcmr_evaluator import evaluate_svmr_dev_v4
 
 profile = resolve_runtime_profile("eco")
 prof_receipt = apply_runtime_profile(profile)

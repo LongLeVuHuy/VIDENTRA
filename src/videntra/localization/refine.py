@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Sequence
+from typing import Any, Sequence
 import numpy as np
 
 from .temporal_primitives import viterbi_subevent_localization
@@ -768,7 +768,3 @@ def refine_single_event_vpg_span(
 
     # Case C: Broad sustained / whole-video action -> preserve VPG span
     return round(base_s, 2), round(base_e, 2)
-
-
-
-

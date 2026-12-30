@@ -44,6 +44,10 @@ flowchart LR
 | Thay đổi luồng Lean VPG Cascade | `src/videntra/pipelines/lean_cascade.py` |
 | Thêm metric / evaluator | `src/videntra/evaluation/` |
 | Thêm lệnh CLI | `src/videntra/cli/` |
+| Trích xuất shard ActivityNet và VideoComp | [`benchmarks/activitynet_extraction.py`](src/videntra/benchmarks/activitynet_extraction.py) |
+| Đánh giá split ActivityNet và VideoComp | [`evaluation/activitynet_split.py`](src/videntra/evaluation/activitynet_split.py) |
+| Đánh giá TVR Dev từ training và subprocess | [`evaluation/tvr_vcmr_dev.py`](src/videntra/evaluation/tvr_vcmr_dev.py) và [`evaluation/tvr_vcmr_evaluator.py`](src/videntra/evaluation/tvr_vcmr_evaluator.py) |
+| Xử lý shard và cấu hình cloud | [`ops/modal_worker.py`](src/videntra/ops/modal_worker.py) dùng được ở local. Chỉ import [`ops/modal_app.py`](src/videntra/ops/modal_app.py) khi dùng Modal. |
 
 ### Chi tiết các Stage (Production Lean VPG Cascade & Legacy Fallback)
 1. **Dịch Truy vấn & Phân rã Sự kiện (`Translator` + `AdaptiveQueryDecomposer`):**

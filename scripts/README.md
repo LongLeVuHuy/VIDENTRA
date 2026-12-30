@@ -1,12 +1,12 @@
 # Công Cụ Điều Phối, Vận Hành & Thực Nghiệm (`scripts/` & `experiments/`)
 
-Sau đợt tái cấu trúc **P7–P12** (30/12/2026), toàn bộ `84/84` script của VIDENTRA được phân tách rõ ràng:
+Danh mục 84 đường dẫn công cụ VIDENTRA sau khi tách ActivityNet, TVR và Modal.
 - **Lệnh vận hành (`scripts/{prepare,train,evaluate,benchmark,maintenance}/`):** **42** script chuẩn hóa (`prepare`: 12, `train`: 6, `evaluate`: 9, `benchmark`: 9, `maintenance`: 6).
 - **Runner nghiên cứu (`experiments/{activitynet,tvr,vprg,ablations,diagnostics}/`):** **35** runner thực nghiệm (`activitynet`: 5, `tvr`: 7, `vprg`: 3, `ablations`: 11, `diagnostics`: 9).
-- **Shim tương thích (`scripts/<name>.py`):** **77** shim chuyển tiếp mỏng (`_TARGET = "..."`, `runpy.run_module` / `importlib.import_module`) đảm bảo `from scripts.<name> import ...` và `python scripts/<name>.py` tiếp tục hoạt động 100% (kiểm khóa tại [`tests/scripts/test_entrypoint_parity.py`](../tests/scripts/test_entrypoint_parity.py)).
-- **Giữ tại `scripts/` gốc (`7` ngoại lệ được khóa cứng):** locked SHA-256, worker cloud Modal/Kaggle và `offline_processor.py` (khóa tại `test_scripts_root_only_contains_shims_and_allowed_exceptions` trong [`tests/test_architecture_invariants.py`](../tests/test_architecture_invariants.py)).
+- **79 shim tương thích** gồm 77 lệnh chuyển tiếp và 2 module Modal tái xuất từ [ops/](../src/videntra/ops/). Dùng đường dẫn chuẩn trong code mới.
+- **5 file giữ tại gốc** gồm hai script khóa SHA-256, hai worker Kaggle và `offline_processor.py`.
 
-> **Lưu ý kiến trúc:** Thư viện `src/videntra/` tuyệt đối không import ngược từ `scripts/` hay `experiments/`, không có vòng import, và mọi cạnh giữa script/runner ngoài 16 ngoại lệ bắt buộc đều bị chặn bởi [`tests/test_architecture_invariants.py`](../tests/test_architecture_invariants.py).
+> [Kiểm tra kiến trúc](../tests/test_architecture_invariants.py) chặn import ngược từ thư viện, vòng import tĩnh và phụ thuộc mới giữa các runner. Sáu ngoại lệ cùng dùng evaluator VPRG đã khóa. Bộ trích xuất VPRG còn import qua shim Modal trỏ vào thư viện.
 
 ---
 
@@ -134,14 +134,14 @@ Sau đợt tái cấu trúc **P7–P12** (30/12/2026), toàn bộ `84/84` script
 | [`../experiments/diagnostics/run_main_tune_wave2_diagnostic.py`](../experiments/diagnostics/run_main_tune_wave2_diagnostic.py) | `scripts/run_main_tune_wave2_diagnostic.py` | Chẩn đoán Wave 2 trên `Tune` *(chuyển ở P10)* |
 | [`../experiments/diagnostics/run_track_d_hw_parity.py`](../experiments/diagnostics/run_track_d_hw_parity.py) | `scripts/run_track_d_hw_parity.py` | Kiểm tra tương đương phần cứng Track D *(chuyển ở P10)* |
 
-## 7. Giữ nguyên tại `scripts/` gốc — 7 Ngoại lệ Bắt buộc
+## 7. Năm file giữ nguyên và hai shim Modal
 
 | Script | Lý do giữ nguyên |
 | :--- | :--- |
 | [`eval_vprg_benchmark.py`](eval_vprg_benchmark.py) | Khóa **SHA-256** (`a849b5b8e000b26abf585d80081f074609ca175722ac9d43ec43f572578c0972`); không sửa nội dung hoặc xuống dòng |
 | [`extract_vprg_pel_features.py`](extract_vprg_pel_features.py) | Khóa **SHA-256** (`bfcf324c24753137f66edc1d87d5ed3246a88037bf8c450907aa96e9034bbdb7`); không sửa nội dung hoặc xuống dòng |
-| [`modal_app_functions.py`](modal_app_functions.py) | Mount remote `/root/scripts` trên Modal; chứa `build_modal_app()` (đã gỡ cycle) |
-| [`modal_videntra_worker.py`](modal_videntra_worker.py) | Worker GPU/CPU Modal `L4`/`L40S` (độc lập, không còn import `modal_app_functions`) |
+| [`modal_app_functions.py`](modal_app_functions.py) | Shim của [`ops/modal_app.py`](../src/videntra/ops/modal_app.py), nơi khai báo app và tài nguyên Modal |
+| [`modal_videntra_worker.py`](modal_videntra_worker.py) | Shim của [`ops/modal_worker.py`](../src/videntra/ops/modal_worker.py), giữ import cũ của extractor VPRG |
 | [`kaggle_multimodal_offline_worker.py`](kaggle_multimodal_offline_worker.py) | Bundle độc lập cho GPU Kaggle (OCR/ASR/Florence-2/embeddings) |
 | [`kaggle_videoprism_worker.py`](kaggle_videoprism_worker.py) | Bundle độc lập cho Kaggle `VideoPrism-LvT-B` |
 | [`offline_processor.py`](offline_processor.py) | [`tests/indexing/test_offline_processor_safety.py`](../tests/indexing/test_offline_processor_safety.py) đọc trực tiếp `Path("scripts/offline_processor.py").read_text()` |

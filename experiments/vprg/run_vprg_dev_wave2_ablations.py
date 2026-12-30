@@ -537,7 +537,7 @@ def _infer_anchor_once(
     peak_alloc = round(torch.cuda.max_memory_allocated() / (2**20), 2) if is_cuda else 0.0
     peak_res = round(torch.cuda.max_memory_reserved() / (2**20), 2) if is_cuda else 0.0
 
-    del grounder
+    grounder = None
     gc.collect()
     if is_cuda:
         torch.cuda.empty_cache()
@@ -931,7 +931,8 @@ def _run_anchor_ablations(
             )
 
     # Free anchor signals from RAM
-    del signals_by_q, preds_by_q, ms_map_by_q
+    del signals_by_q, preds_by_q
+    ms_map_by_q = None
     gc.collect()
 
     return {

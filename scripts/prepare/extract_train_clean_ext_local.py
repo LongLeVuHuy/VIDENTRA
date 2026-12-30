@@ -21,16 +21,16 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.modal_videntra_worker import (
+from videntra.ops.modal_worker import (
     DEFAULT_EXTRACTION_BACKBONES,
-    _extract_dense_embeddings_on_gpu,
+    extract_dense_embeddings_on_gpu,
     normalize_media_key,
 )
 from videntra.benchmarks.activitynet_stage1 import (
     collect_blinded_split_items as _collect_blinded_split_items,
     save_text_vocab as _save_text_vocab,
 )
-from scripts.run_activitynet_videocomp_pipeline import (
+from videntra.benchmarks.activitynet_extraction import (
     DEFAULT_DATASETS_ROOT,
     DEFAULT_HF_CACHE_ROOT,
     DEFAULT_WORK_ROOT,
@@ -244,7 +244,7 @@ def run_pilot(
     npz_p = pilot_dir / f"{sid}.npz"
     rc_p = pilot_dir / f"{sid}_receipt.json"
     t0 = time.perf_counter()
-    res = _extract_dense_embeddings_on_gpu(
+    res = extract_dense_embeddings_on_gpu(
         vol_root=work_root / "local_vol",
         run_id="extract_train_clean_ext_pilot",
         gpu_tag="RTX3060",
@@ -402,7 +402,7 @@ def run_full_extraction(
     if pending and use_modal:
         os.environ["VIDENTRA_MODAL_MAX_CONTAINERS"] = str(max(1, int(max_containers)))
         import modal  # type: ignore
-        from scripts.modal_app_functions import (
+        from videntra.ops.modal_app import (
             app as modal_app,
             run_h100_extract_shard,
             run_l40s_extract_shard,
@@ -459,7 +459,7 @@ def run_full_extraction(
     elif pending:
         t_fresh_start = time.perf_counter()
         for s_idx, sid, v_chunk in pending:
-            res = _extract_dense_embeddings_on_gpu(
+            res = extract_dense_embeddings_on_gpu(
                 vol_root=work_root / "local_vol",
                 run_id="extract_train_clean_ext",
                 gpu_tag="RTX3060",
