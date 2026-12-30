@@ -118,7 +118,7 @@ jobs:
         run: python -m videntra doctor
 
       - name: Run automated test suite
-        run: python -m pytest -q
+        run: python -u -m pytest -v -o faulthandler_timeout=60
 
   merge:
     needs: [propose, test]

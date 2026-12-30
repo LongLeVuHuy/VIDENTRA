@@ -9,6 +9,7 @@ from __future__ import annotations
 from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
+from multiprocessing import get_context
 from pathlib import Path
 from typing import Any
 
@@ -437,7 +438,8 @@ def test_p0_2_concurrent_lock_race_allows_only_one_process(tmp_path: Path) -> No
     lock_sha = "a" * 64
     ckpt_sha = "b" * 64
 
-    with ProcessPoolExecutor(max_workers=2) as pool:
+    # Avoid inheriting native thread pools initialized by earlier model tests.
+    with ProcessPoolExecutor(max_workers=2, mp_context=get_context("spawn")) as pool:
         f1 = pool.submit(_concurrent_acquire_worker, str(state_dir), str(out_1), lock_sha, ckpt_sha)
         f2 = pool.submit(_concurrent_acquire_worker, str(state_dir), str(out_2), lock_sha, ckpt_sha)
         results = sorted([f1.result(timeout=30), f2.result(timeout=30)])

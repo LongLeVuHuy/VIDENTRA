@@ -2,6 +2,8 @@
 
 ## 30/12/2026 — Review độc lập P7–P12 trước khi push
 
+- Hủy lượt CI 52706963051 khi log dừng ở 4% sau gần 9 phút chạy pytest. Bật log từng test và dump stack sau 60 giây. Dùng `spawn` cho test hai tiến trình tranh khóa để tránh kế thừa thread pool khi fork trên Linux. Log cũ chưa đủ xác định nguyên nhân.
+
 - Đo lại bằng cùng scanner trên `b4d4162` và `9f0eb38`. Số cặp phụ thuộc tĩnh giữa runner giảm 66 → 16, số lần import tên nội bộ giảm 39 → 8. Không phát hiện vòng tĩnh hoặc import ngược từ thư viện. Ngoài đồ thị còn có import `scripts.train_tvr_vcmr_v4` trong chuỗi Python chạy bằng subprocess ở `experiments/tvr/run_tvr_h6_continuation.py`. Các ngoại lệ ActivityNet, Modal và VPRG còn được liệt kê trong test kiến trúc.
 - Bản `git archive 9f0eb38` trên Windows CPU với evaluator TVR đã xác minh hash đạt 1.588 passed, 6 skipped, 4 warnings. Tái hiện và sửa lỗi thiếu `import time` ở worker huấn luyện Modal bằng mock trước lúc đọc dữ liệu. Không chạy cloud hoặc train. Sau sửa, 47 test kiến trúc, characterization và CI đạt. Lượt PR do bot tạo vẫn có thể bị GitHub giữ trước khi xét điều kiện job.
 
