@@ -266,7 +266,7 @@ def build_chronological_storyboard_with_meta(
         with av.open(str(video_path)) as container:
             stream = next(s for s in container.streams if s.index == pr.selected_video_stream_index)
             try:
-                stream.thread_type = "AUTO"
+                stream.codec_context.thread_type = "AUTO"
             except Exception:
                 pass
             tb = float(stream.time_base) if stream.time_base is not None else 0.0
@@ -304,7 +304,7 @@ def build_chronological_storyboard_with_meta(
     with av.open(str(video_path)) as container:
         stream = next(s for s in container.streams if s.index == pr.selected_video_stream_index)
         try:
-            stream.thread_type = "AUTO"
+            stream.codec_context.thread_type = "AUTO"
         except Exception:
             pass
         for cur_ord, frame in enumerate(container.decode(stream)):

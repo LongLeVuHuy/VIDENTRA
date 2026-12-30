@@ -224,8 +224,8 @@ def _probe_and_sample_one(
         fps = float(v_stream.average_rate or 25.0) if v_stream else 25.0
         tb_num = v_stream.time_base.numerator if v_stream and v_stream.time_base else 1
         tb_den = v_stream.time_base.denominator if v_stream and v_stream.time_base else 1000
-        w = int(v_stream.width or 0) if v_stream else 0
-        h = int(v_stream.height or 0) if v_stream else 0
+        w = int(v_stream.codec_context.width or 0) if v_stream else 0
+        h = int(v_stream.codec_context.height or 0) if v_stream else 0
         t_frames = int(v_stream.frames) if v_stream and v_stream.frames else int(fps * (dur_ms / 1000.0))
         has_audio = 1 if a_stream is not None else 0
 

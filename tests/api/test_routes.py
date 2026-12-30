@@ -272,9 +272,9 @@ def _create_tiny_mp4(path: Path, num_frames: int = 5) -> None:
     container = av.open(str(path), mode="w")
     try:
         stream = container.add_stream("mpeg4", rate=25)
-        stream.width = 64
-        stream.height = 64
-        stream.pix_fmt = "yuv420p"
+        stream.codec_context.width = 64
+        stream.codec_context.height = 64
+        stream.codec_context.pix_fmt = "yuv420p"
         for i in range(num_frames):
             arr = np.full((64, 64, 3), fill_value=(i * 40) % 255, dtype=np.uint8)
             frame = av.VideoFrame.from_ndarray(arr, format="rgb24")

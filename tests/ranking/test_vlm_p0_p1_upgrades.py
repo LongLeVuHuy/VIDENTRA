@@ -24,9 +24,9 @@ def _make_synthetic_mp4(path: Path, *, num_frames: int = 24, fps: int = 2) -> No
     path.parent.mkdir(parents=True, exist_ok=True)
     with av.open(str(path), mode="w") as container:
         stream = container.add_stream("mpeg4", rate=fps)
-        stream.width = 64
-        stream.height = 48
-        stream.pix_fmt = "yuv420p"
+        stream.codec_context.width = 64
+        stream.codec_context.height = 48
+        stream.codec_context.pix_fmt = "yuv420p"
         for i in range(num_frames):
             arr = np.full((48, 64, 3), fill_value=(i * 10) % 255, dtype=np.uint8)
             frame = av.VideoFrame.from_ndarray(arr, format="rgb24")

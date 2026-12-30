@@ -712,7 +712,10 @@ class CrossVideoSetReranker(nn.Module):
             batch_first=True,
             norm_first=True,
         )
-        self.encoder = nn.TransformerEncoder(enc_layer, num_layers=self.n_layers)
+        # Pre-norm layers cannot use the nested tensor fast path.
+        self.encoder = nn.TransformerEncoder(
+            enc_layer, num_layers=self.n_layers, enable_nested_tensor=False
+        )
         self.head = nn.Sequential(
             nn.LayerNorm(self.d_model),
             nn.Linear(self.d_model, self.d_model // 2),

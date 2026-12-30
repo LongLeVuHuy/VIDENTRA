@@ -290,9 +290,9 @@ def test_offline_processor_pts_preservation_cli_compare_and_api_ts(tmp_path: Pat
         tb = Fraction(1, 1000)
         with av.open(str(mp4_path), mode="w") as container:
             v_stream = container.add_stream("mpeg4", rate=5)
-            v_stream.width = 64
-            v_stream.height = 48
-            v_stream.pix_fmt = "yuv420p"
+            v_stream.codec_context.width = 64
+            v_stream.codec_context.height = 48
+            v_stream.codec_context.pix_fmt = "yuv420p"
             v_stream.time_base = tb
             for idx in range(5):
                 arr = np.full((48, 64, 3), 24, dtype=np.uint8)

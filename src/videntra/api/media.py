@@ -56,8 +56,8 @@ def render_h264_clip_bytes(
                         in_c.seek(int(max(0.0, st_req - 1.5) * av.time_base))
                     except Exception:
                         pass
-                w = int(v_in.width or 640)
-                h = int(v_in.height or 360)
+                w = int(v_in.codec_context.width or 640)
+                h = int(v_in.codec_context.height or 360)
                 if w > max_width:
                     h = int(round(h * (float(max_width) / float(w))))
                     w = int(max_width)
@@ -69,11 +69,11 @@ def render_h264_clip_bytes(
                 out_c = av.open(tmp_name, mode="w", format="mp4", options={"movflags": "+faststart"})
                 try:
                     v_out = out_c.add_stream("libx264", rate=rate)
-                    v_out.width = w
-                    v_out.height = h
-                    v_out.pix_fmt = "yuv420p"
+                    v_out.codec_context.width = w
+                    v_out.codec_context.height = h
+                    v_out.codec_context.pix_fmt = "yuv420p"
                     v_out.time_base = Fraction(1, 1000)
-                    v_out.options = {"preset": "ultrafast", "crf": str(crf)}
+                    v_out.codec_context.options = {"preset": "ultrafast", "crf": str(crf)}
 
                     first_t: float | None = None
                     last_pts = -1
