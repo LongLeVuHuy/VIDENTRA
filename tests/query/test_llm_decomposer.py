@@ -615,29 +615,51 @@ def test_single_executor_and_busy_infer_lock_prevents_zombie_threads(tmp_path: P
         backend.close()
 
 
-def test_cpu_dynamic_int8_quantization_and_safe_fallback():
+def test_cpu_transformers_preserves_fp32_logits(tmp_path, monkeypatch):
     import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    tiny = torch.nn.Sequential(torch.nn.Linear(8, 4))
-    quantized = LocalSmallLLMBackend._quantize_cpu_model(tiny, torch)
-    assert isinstance(quantized[0], torch.ao.nn.quantized.dynamic.Linear)
-    output = quantized(torch.ones(1, 8))
+    # A small logit gap and an outlier make accidental requantization visible.
+    model = torch.nn.Sequential(torch.nn.Linear(2, 4, bias=False))
+    with torch.no_grad():
+        model[0].weight.copy_(torch.tensor([[0.01, 0], [0.02, 0], [0, 100], [0, -100]]))
+    inputs = torch.tensor([[1.0, 0.0]])
+    reference = model(inputs).detach().clone()
+
+    def load_model(*args, **kwargs):
+        assert kwargs.get("dtype", kwargs.get("torch_dtype")) == torch.float32
+        return model
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: object())
+    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", load_model)
+    backend = LocalSmallLLMBackend(model_path=tmp_path, backend="transformers", enabled=True)
+    assert backend.preload()
+    output = backend._hf_model(inputs)
     assert output.shape == (1, 4)
     assert torch.isfinite(output).all()
+    torch.testing.assert_close(output, reference, rtol=0, atol=0)
+    assert output.argmax().item() == 1
+    assert backend._loaded_quant == "fp32"
 
-    # Safe fallback if quantize_dynamic raises
-    class BrokenTorch:
-        qint8 = torch.qint8
-        nn = torch.nn
 
-        class ao:
-            class quantization:
-                @staticmethod
-                def quantize_dynamic(*_args, **_kwargs):
-                    raise RuntimeError("quantization unsupported")
-
-    fallback_model = LocalSmallLLMBackend._quantize_cpu_model(tiny, BrokenTorch)
-    assert fallback_model is tiny
+@pytest.mark.parametrize("raw", [
+    "1. A dog runs across a yard.\n2. The dog jumps over a fence.",
+    '{"events":["A dog runs across a yard","The dog jumps over a fence"]}',
+])
+def test_unrelated_prompt_example_never_reaches_search_or_disk_cache(tmp_path, raw):
+    query = "A man opens the door. He picks up a red bag and walks outside."
+    cache = tmp_path / "plans.jsonl"
+    decomposer = AdaptiveQueryDecomposer(
+        llm_backend=LocalSmallLLMBackend(generate_fn=lambda _: raw),
+        prompt_version="event-chunk-v1", enable_disk_cache=True, cache_path=cache,
+    )
+    plan = decomposer.decompose(query, mode="force_llm")
+    assert plan.routing_mode == "fallback"
+    assert plan.original_query == query
+    assert "red bag" in " ".join(plan.visual_clauses)
+    assert "dog" not in " ".join(plan.visual_clauses)
+    assert not cache.exists()
 
 
 # ---------------------------------------------------------------------------
