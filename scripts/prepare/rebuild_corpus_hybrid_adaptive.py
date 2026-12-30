@@ -145,8 +145,8 @@ def _probe_via_pyav(video_path: Path) -> tuple[ProbeResult, float, int]:
             codec_type="video",
             time_base_num=tb_num,
             time_base_den=tb_den,
-            width=int(v_stream.width or 0),
-            height=int(v_stream.height or 0),
+            width=int(v_stream.codec_context.width or 0),
+            height=int(v_stream.codec_context.height or 0),
             avg_frame_rate=f"{avg_rate:.6f}",
             nb_frames=total_frames,
         )
@@ -541,7 +541,7 @@ def decode_video_keyframes(vid: str):
     found = {}
     with av.open(str(mp4_index[vid])) as container:
         stream = container.streams.video[0]
-        stream.thread_type = "AUTO"
+        stream.codec_context.thread_type = "AUTO"
         ordinal = 0
         for frame in container.decode(stream):
             if ordinal in wanted:

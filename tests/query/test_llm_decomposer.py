@@ -621,6 +621,9 @@ def test_cpu_dynamic_int8_quantization_and_safe_fallback():
     tiny = torch.nn.Sequential(torch.nn.Linear(8, 4))
     quantized = LocalSmallLLMBackend._quantize_cpu_model(tiny, torch)
     assert isinstance(quantized[0], torch.ao.nn.quantized.dynamic.Linear)
+    output = quantized(torch.ones(1, 8))
+    assert output.shape == (1, 4)
+    assert torch.isfinite(output).all()
 
     # Safe fallback if quantize_dynamic raises
     class BrokenTorch:

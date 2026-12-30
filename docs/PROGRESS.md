@@ -1,5 +1,12 @@
 # Tiến độ triển khai VIDENTRA
 
+## 30/12/2026 — Xử lý cảnh báo PyAV và Transformer trên CI
+
+- [CI trước khi sửa](https://github.com/LongLeVuHuy/VIDENTRA/actions/runs/52710184209) ghi nhận 137 cảnh báo PyAV, 1 cảnh báo nested tensor và 3 cảnh báo INT8. Truy cập thuộc tính codec qua `stream.codec_context`, kể cả khi không có ffprobe. Giữ nguyên PTS, time base và cấu hình codec.
+- Đặt `enable_nested_tensor=False` cho encoder pre-norm vốn đã không dùng tối ưu này. Pytest coi hai nhóm cảnh báo đã sửa là lỗi nếu tái xuất hiện.
+- Giữ hiển thị 3 cảnh báo PyTorch về API INT8 cũ. Bổ sung kiểm tra forward CPU, kích thước và giá trị hữu hạn. Cần kiểm chứng tương thích model trước khi đổi backend lượng tử hóa.
+- Windows CPU, Python 3.12, chạy 58 test liên quan trên cả PyAV 19.0.2 và 19.1.0 đều đạt. Bản sao sạch với PyAV 19.1.0 chạy `python -m videntra doctor` thành công và `python -m pytest -q --tb=short` đạt 1.592, bỏ qua 6, còn 3 cảnh báo.
+
 ## 30/12/2026 — Tách các phụ thuộc còn lại của ActivityNet, TVR và Modal
 
 - Chuyển phần trích xuất và đánh giá vào [thư viện](../PROJECT.md). Subprocess TVR gọi trực tiếp API đánh giá. Hai import Modal cũ chuyển tiếp vào `videntra.ops`. Giữ nguyên nội dung hai file VPRG khóa SHA-256.

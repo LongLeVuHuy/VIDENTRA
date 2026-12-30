@@ -119,7 +119,8 @@ def _probe_media_via_pyav(
             tb = s.time_base
             tb_num = int(tb.numerator) if tb is not None else 1
             tb_den = int(tb.denominator) if tb is not None else 1000
-            codec_name = str(getattr(getattr(s, "codec_context", None), "name", None) or "unknown")
+            codec = s.codec_context
+            codec_name = str(getattr(codec, "name", None) or "unknown")
             start_pts = int(s.start_time) if getattr(s, "start_time", None) is not None else None
             duration_pts = int(s.duration) if getattr(s, "duration", None) is not None else None
 
@@ -134,16 +135,16 @@ def _probe_media_via_pyav(
                     time_base_den=tb_den,
                     start_pts=start_pts,
                     duration_pts=duration_pts,
-                    width=int(s.width) if getattr(s, "width", None) else None,
-                    height=int(s.height) if getattr(s, "height", None) else None,
+                    width=int(codec.width) if getattr(codec, "width", None) else None,
+                    height=int(codec.height) if getattr(codec, "height", None) else None,
                     avg_frame_rate=avg_rate,
                     r_frame_rate=base_rate,
                     nb_frames=int(s.frames) if getattr(s, "frames", None) else None,
                 )
                 video_streams_by_idx[idx] = info
             elif ctype == "audio":
-                sample_rate = getattr(s, "sample_rate", None) or getattr(getattr(s, "codec_context", None), "sample_rate", None)
-                channels = getattr(s, "channels", None) or getattr(getattr(s, "codec_context", None), "channels", None)
+                sample_rate = getattr(codec, "sample_rate", None)
+                channels = getattr(codec, "channels", None)
                 info = StreamInfo(
                     index=idx,
                     codec_name=codec_name,

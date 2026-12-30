@@ -27,9 +27,9 @@ def _build_fixtures_pyav(destination: Path, include_extended: bool = False) -> d
         tb = Fraction(1, 1000)
         with av.open(str(out_path), mode="w") as container:
             v_stream = container.add_stream(codec_name, rate=rate)
-            v_stream.width = 64
-            v_stream.height = 48
-            v_stream.pix_fmt = "yuv420p"
+            v_stream.codec_context.width = 64
+            v_stream.codec_context.height = 48
+            v_stream.codec_context.pix_fmt = "yuv420p"
             v_stream.time_base = tb
             if b_frames and codec_name == "libx264":
                 v_stream.codec_context.max_b_frames = 2

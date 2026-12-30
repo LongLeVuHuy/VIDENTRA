@@ -171,8 +171,8 @@ def build_audio_map(
 
     stream = streams[0]
     tb = stream.time_base or Fraction(probe_result.audio_stream.time_base_num, probe_result.audio_stream.time_base_den)
-    sample_rate = stream.rate or probe_result.audio_stream.sample_rate or 16000
-    channels = stream.channels or probe_result.audio_stream.channels or 1
+    sample_rate = stream.codec_context.rate or probe_result.audio_stream.sample_rate or 16000
+    channels = stream.codec_context.channels or probe_result.audio_stream.channels or 1
 
     entries = []
     first_pts: int | None = None

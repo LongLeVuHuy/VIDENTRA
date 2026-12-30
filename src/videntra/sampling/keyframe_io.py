@@ -68,7 +68,7 @@ def extract_video_keyframes(
         if not container.streams.video:
             return 0
         stream = container.streams.video[0]
-        stream.thread_type = "AUTO"
+        stream.codec_context.thread_type = "AUTO"
 
         for f_idx, frame in enumerate(container.decode(stream)):
             if f_idx in needed:

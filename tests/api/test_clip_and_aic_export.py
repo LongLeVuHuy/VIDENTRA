@@ -17,9 +17,9 @@ def _make_mpeg4_sample_video(path: Path, *, duration_sec: float = 10.0, fps: int
     total_frames = int(round(duration_sec * fps))
     with av.open(str(path), mode="w", format="mp4") as container:
         stream = container.add_stream("mpeg4", rate=fps)
-        stream.width = 96
-        stream.height = 64
-        stream.pix_fmt = "yuv420p"
+        stream.codec_context.width = 96
+        stream.codec_context.height = 64
+        stream.codec_context.pix_fmt = "yuv420p"
         for i in range(total_frames):
             img = np.full((64, 96, 3), fill_value=(i * 2) % 255, dtype=np.uint8)
             frame = av.VideoFrame.from_ndarray(img, format="rgb24")

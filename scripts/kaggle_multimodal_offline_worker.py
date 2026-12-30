@@ -1476,8 +1476,8 @@ def main(argv: list[str] | None = None):
                     "fps": fps,
                     "time_base_num": tb_num,
                     "time_base_den": tb_den,
-                    "width": v_stream.width if v_stream else 1280,
-                    "height": v_stream.height if v_stream else 720,
+                    "width": v_stream.codec_context.width if v_stream else 1280,
+                    "height": v_stream.codec_context.height if v_stream else 720,
                     "has_audio": 1 if a_stream is not None else 0,
                 }
 

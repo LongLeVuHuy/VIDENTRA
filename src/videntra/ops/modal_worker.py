@@ -590,7 +590,7 @@ def _decode_presentation_order_bin_frames(
         if not v_streams:
             raise ValueError(f"No video stream in {video_path}")
         stream = v_streams[0]
-        stream.thread_type = "AUTO"
+        stream.codec_context.thread_type = "AUTO"
         tb = float(stream.time_base) if stream.time_base is not None else 0.0
         for cur_ord, frame in enumerate(container.decode(stream)):
             ts = float(frame.pts * tb) if (frame.pts is not None and tb > 0.0) else None
@@ -616,7 +616,7 @@ def _decode_presentation_order_bin_frames(
     imgs_by_ord: dict[int, Any] = {}
     with av.open(str(video_path)) as container:
         stream = [s for s in container.streams if s.type == "video"][0]
-        stream.thread_type = "AUTO"
+        stream.codec_context.thread_type = "AUTO"
         for cur_ord, frame in enumerate(container.decode(stream)):
             if cur_ord in target_set and cur_ord not in imgs_by_ord:
                 rgb = frame.to_ndarray(format="rgb24")

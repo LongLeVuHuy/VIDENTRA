@@ -44,9 +44,9 @@ def _write_synthetic_mp4(path: Path, num_frames: int = 8, width: int = 160, heig
     path.parent.mkdir(parents=True, exist_ok=True)
     with av.open(str(path), mode="w") as container:
         stream = container.add_stream("mpeg4", rate=fps)
-        stream.width = width
-        stream.height = height
-        stream.pix_fmt = "yuv420p"
+        stream.codec_context.width = width
+        stream.codec_context.height = height
+        stream.codec_context.pix_fmt = "yuv420p"
         for i in range(num_frames):
             rgb = np.zeros((height, width, 3), dtype=np.uint8)
             rgb[:, :, 0] = (i * 30) % 255
